@@ -5,7 +5,7 @@
 #   sh eval/survey.sh <target> [harness...]
 #
 # Writes results/<target>/survey-<harness>.tsv (outside build/, so `sbx vault --harvest` brings it
-# back) and a summary on stderr. Mutants killed only by a timeout are run again alone with a
+# back) and a summary on stderr. MUTANTS overrides the mutant list (default: out/mutants.tsv). Mutants killed only by a timeout are run again alone with a
 # longer timeout, because the host may be loaded.
 set -eu
 ROOT=$(pwd)
@@ -17,6 +17,7 @@ RES="$ROOT/results/$T"
 HARNESSES=${*:-$TF_HARNESSES}
 SHARDS=${SHARDS:-$(nproc)}
 SEED_TIMEOUT=${SEED_TIMEOUT:-10}
+MUTANTS=${MUTANTS:-$OUT/mutants.tsv}
 mkdir -p "$RES"
 export ASAN_OPTIONS="exitcode=86:detect_leaks=0:allocator_may_return_null=1:handle_abort=0"
 export UBSAN_OPTIONS="exitcode=87:halt_on_error=1:print_stacktrace=0"
@@ -29,7 +30,7 @@ for h in $HARNESSES; do
   start=$(date +%s)
   k=1
   while [ "$k" -le "$SHARDS" ]; do
-    "$bin" -t "$SEED_TIMEOUT" -s "$k/$SHARDS" "$OUT/mutants.tsv" "$OUT/seeds/$h.list" >"$work/out.$k" 2>"$work/err.$k" &
+    "$bin" -t "$SEED_TIMEOUT" -s "$k/$SHARDS" "$MUTANTS" "$OUT/seeds/$h.list" >"$work/out.$k" 2>"$work/err.$k" &
     k=$((k + 1))
   done
   wait
