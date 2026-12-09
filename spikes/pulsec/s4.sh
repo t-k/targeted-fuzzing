@@ -58,7 +58,7 @@ if [ -n "\$art" ]; then
       "$OUT/kill" -timeout=10 "\$art" >"\$d/orig.log" 2>&1; then
     case \$art in
       */timeout-*) result=timeout ;;
-      *) if grep -q 'AddressSanitizer\|runtime error' "\$d/log"; then result=sanitizer; else result=output; fi ;;
+      *) if grep -q 'ERROR: AddressSanitizer\|runtime error:' "\$d/log"; then result=sanitizer; else result=output; fi ;;
     esac
   else
     result=original-crash
