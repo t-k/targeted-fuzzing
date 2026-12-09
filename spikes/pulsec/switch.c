@@ -176,6 +176,11 @@ int main(int argc, char **argv) {
   printf("# site\trule\top_or_mode\tstatus\treached\tinfected\tkilled\tswitch_back_diff\tfirst_kill\tlabel\n");
   fflush(stdout);
 
+  /* Read every mutant before the first fork: a child that dies through a path that flushes stdio
+   * (fflush on an input stream seeks the shared descriptor back) would otherwise rewind the
+   * parent's read position, and the parent would read mutants again or read spliced lines. */
+  mutant_line *mutants = NULL;
+  size_t nmutants = 0, cap = 0;
   FILE *mf = fopen(argv[1], "r");
   if (!mf) return 1;
   char line[1024];
@@ -183,24 +188,37 @@ int main(int argc, char **argv) {
     mutant_line m = { 0 };
     if (sscanf(line, "%u\t%u\t%u\t%llx\t%255[^\n]", &m.site, &m.rule, &m.op_or_mode,
                (unsigned long long *)&m.param, m.label) < 4) continue;
+    if (nmutants == cap) {
+      cap = cap ? cap * 2 : 64;
+      mutant_line *grown = realloc(mutants, cap * sizeof *mutants);
+      if (!grown) return 1;
+      mutants = grown;
+    }
+    mutants[nmutants++] = m;
+  }
+  fclose(mf);
+
+  for (size_t k = 0; k < nmutants; k++) {
+    const mutant_line *m = &mutants[k];
     /* A mutant may read out of bounds (ASan aborts) or never finish: one child per mutant. */
+    fflush(NULL);
     pid_t pid = fork();
     if (pid < 0) return 1;
     if (pid == 0) {
       alarm(60);
-      if (!spike_rt_set_mutant(m.site, m.rule, m.op_or_mode, m.param)) _exit(3);
-      _exit(run_mutant(&m, seeds, expected, nseeds));
+      if (!spike_rt_set_mutant(m->site, m->rule, m->op_or_mode, m->param)) _exit(3);
+      _exit(run_mutant(m, seeds, expected, nseeds));
     }
     int status = 0;
     if (waitpid(pid, &status, 0) < 0) return 1;
     if (WIFSIGNALED(status) || (WIFEXITED(status) && WEXITSTATUS(status) != 0)) {
-      printf("%u\t%u\t%u\t%s%d\t-\t-\t-\t-\t-\t%s\n", m.site, m.rule, m.op_or_mode,
+      printf("%u\t%u\t%u\t%s%d\t-\t-\t-\t-\t-\t%s\n", m->site, m->rule, m->op_or_mode,
              WIFSIGNALED(status) ? "signal" : "exit", WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status),
-             m.label);
+             m->label);
       fflush(stdout);
     }
   }
-  fclose(mf);
+  free(mutants);
   for (size_t i = 0; i < nseeds; i++) free(seeds[i].data);
   free(seeds);
   free(expected);

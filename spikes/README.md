@@ -32,3 +32,10 @@ Outputs go to `build/spikes/`.
 - libFuzzer reads `-seed_inputs=@file` as one comma-separated line. A newline-separated list loads nothing and libFuzzer does not complain.
 - Corpus directories are avoided: on a loaded macOS host each corpus file write took about 45 ms, which made the distance-fed S2 variant look seven times slower than it was.
 - Homebrew clang may pin an SDK that is not installed; `common.sh` passes `-isysroot $(xcrun --show-sdk-path)`.
+- The S3 switch harness reads the whole mutant list before its first `fork`. Reading it line by line while forking broke the first run: a child that died through a path flushing stdio sought the shared descriptor back, and the parent read mutants again or read spliced lines.
+
+## Results (2026-12-09, macOS arm64, Homebrew clang 22.1.8, targeted-mutation-c 0.4.0, pulsec a4c1fd6)
+
+- S1: `lowering.c` with 1346 probe sites linked into pulsec's fuzz target with `-fsanitize=fuzzer,address,undefined`. From 3055 seeds, 30,000 executions each without probes, with TMT-C's runtime (control and `TMT_C_MUTANT` replay) and with the spike runtime: no crash, no libFuzzer error. Probes add about 17% inline 8-bit counters (the inline gate's branches) and about 8 to 10% CPU time with every mutant off.
+- S2: libFuzzer loaded the runtime's 2080 counters as a second module. Two chained 64-bit equalities were found in 5 of 5 trials with distance written to the counters (1.04M to 1.81M executions) and in 0 of 5 without (3M each). Plain libFuzzer with its comparison tracing and `-use_value_profile=1` found it in 15k to 337k executions, because it writes compared constants into the input; distance alone does not beat it.
+- S3: 1289 comparison mutants of `lowering.c` over 3056 seeds, one forked child per mutant, switched on and then off inside that child. Originals were deterministic and matched after switching back in every child. 345 mutants were unreached, 245 reached but never changed their comparison, 150 changed it without changing the output, 493 changed the output, 47 stopped in ASan or UBSan and 9 ran past 60 s.
