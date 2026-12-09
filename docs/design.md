@@ -143,6 +143,7 @@ Manages many targets in one campaign: picks the active target, gives each target
 
 Target states: `queued → reaching → reached → infected → killed`, plus `equivalent-candidate`, `stalled` (no progress within its budget) and `original-bug`. A stalled target returns to the queue with a smaller budget.
 
+- Persistence (`tla/TfCampaign.tla`): every change of a target's state or budget level is appended to a journal in the same step; a kill or an original bug first writes its output file, then journals the state, and resume treats a target with an output file as finished whatever the journal says. Only the running target's progress is lost in a crash, and it runs again from the queue.
 - Implementation: the state machine is modeled in TLA+ and checked with TLC (no lost target, no double kill, resume reaches the same states as an uninterrupted run, every queued target is eventually scheduled under fairness). The budget allocation is a pure F* function. The controller loop is C with PAL.
 - Verified (F*): no target starves; the sum of budgets equals the campaign budget.
 
