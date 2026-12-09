@@ -177,8 +177,8 @@ fi
 # Site IDs must agree across flavors.
 for fl in $FLAVORS; do
   if [ "$fl" != lf ] && [ -f "$TF_OUT/sites-lf.tsv" ]; then
-    cut -f2,14,15,21 "$TF_OUT/sites-lf.tsv" >"$TF_OUT/.ids-lf"
-    cut -f2,14,15,21 "$TF_OUT/sites-$fl.tsv" >"$TF_OUT/.ids-$fl"
+    cut -f2,14,15,21 "$TF_OUT/sites-lf.tsv" | sort -n >"$TF_OUT/.ids-lf"
+    cut -f2,14,15,21 "$TF_OUT/sites-$fl.tsv" | sort -n >"$TF_OUT/.ids-$fl"
     cmp -s "$TF_OUT/.ids-lf" "$TF_OUT/.ids-$fl" || { echo "site IDs differ between lf and $fl" >&2; exit 1; }
   fi
 done

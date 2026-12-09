@@ -74,7 +74,10 @@ case \$v in
   afl*)
     cmplog=""
     [ "\$v" = afl_cmplog ] && cmplog="-c $OUT/tf_kill_cmplog_$H"
-    AFL_BENCH_UNTIL_CRASH=1 AFL_NO_UI=1 AFL_SKIP_CPUFREQ=1 AFL_NO_AFFINITY=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 \\
+    # afl-fuzz refuses ASan settings that do not abort on an error or that symbolize.
+    ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1:abort_on_error=1:symbolize=0 \\
+      UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:symbolize=0 \\
+      AFL_BENCH_UNTIL_CRASH=1 AFL_NO_UI=1 AFL_SKIP_CPUFREQ=1 AFL_NO_AFFINITY=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 \\
       AFL_SKIP_CRASHES=1 AFL_NO_STARTUP_CALIBRATION=1 \\
       afl-fuzz -i "$D/corpus.\$t" -o "\$d/afl" -s \$s -V $SECS -E $RUNS -m none -t 10000 -G $MAX_LEN \$cmplog \\
       -- "$OUT/tf_kill_afl_$H" >"\$d/log" 2>&1
@@ -84,6 +87,12 @@ case \$v in
     ;;
 esac
 end=\$(date +%s)
+# A run that ends at once without a finding failed to start: keep its log (build/ does not survive
+# the sandbox).
+if [ -z "\$art" ] && [ \$((end - start)) -lt 3 ]; then
+  mkdir -p "$RES/errors"
+  tail -n 40 "\$d/log" >"$RES/errors/\$t-\$v-\$s.log"
+fi
 result=none
 if [ -n "\$art" ]; then
   # Classify with the libFuzzer binary: the original alone, then both.
@@ -113,5 +122,5 @@ while [ "$t" -lt "$n" ]; do
     done
   done
   t=$((t + 1))
-done | xargs -n 3 -P "$JOBS" "$D/trial.sh" >"$RES/trials.tsv"
+done | xargs -r -n 3 -P "$JOBS" "$D/trial.sh" >"$RES/trials.tsv"
 echo "trials: $(wc -l <"$RES/trials.tsv") lines in $RES/trials.tsv" >&2
