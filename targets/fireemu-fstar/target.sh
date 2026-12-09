@@ -2,7 +2,8 @@
 TF_REPO=$HOME/work/fireemu-fstar
 TF_COMMIT=7e446a61aa1f66a49a30527c36eb0ce7646bbe6a
 TF_PATHS="native test Makefile tmt.toml"
-TF_CFLAGS="-std=c11"
+# -std=c11 hides POSIX names such as O_CLOEXEC on glibc (fireemu-fstar is built on macOS).
+TF_CFLAGS="-std=c11 -D_GNU_SOURCE"
 TF_LDLIBS="-lm -pthread"
 TF_HARNESSES="json http1 h2_grpc grpc_dispatch re2 cel functions ws pubsub"
 for _h in $TF_HARNESSES; do

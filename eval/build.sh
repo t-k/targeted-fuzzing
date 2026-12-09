@@ -163,7 +163,9 @@ if echo " $FLAVORS " | grep -q ' lf '; then
   rm -rf "$obj"
   mkdir -p "$obj"
   BASE="-g -O1 -fno-omit-frame-pointer -fno-sanitize-recover=undefined -fsanitize=fuzzer,address,undefined"
-  for f in $LIB_SRCS; do
+  # TF_PLAIN_SRCS: sources only this build needs, which the probe runtime provides to the others
+  # (targeted-mutation-c's own code calls the runtime's rank functions).
+  for f in $LIB_SRCS ${TF_PLAIN_SRCS:-}; do
     # shellcheck disable=SC2086
     clang $BASE $TF_CFLAGS $TF_CPPFLAGS -c "$f" -o "$obj/$(echo "$f" | tr '/' '_' | sed 's/\.c$//').o"
   done

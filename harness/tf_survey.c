@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -136,11 +137,44 @@ static int child_mutant(const mutant_line *m, size_t from) {
   return 0;
 }
 
-static int kind_of_status(int status) {
-  if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM) return KILL_TIMEOUT;
+static int kind_of_status(int status, bool watchdog) {
+  if (watchdog || (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM)) return KILL_TIMEOUT;
   if (WIFEXITED(status) && (WEXITSTATUS(status) == TF_ASAN_EXIT || WEXITSTATUS(status) == TF_UBSAN_EXIT))
     return KILL_SANITIZER;
   return KILL_CRASH;
+}
+
+static double now_seconds(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+/* Waits for the child, and kills it when its current seed has not changed for twice the seed
+ * timeout plus 5 s. The child's own alarm() does not end every hang: a sanitizer report, for
+ * example, runs after the seed's code, and a survey shard stopped for an hour there. */
+static int wait_child(pid_t pid, int *status, bool *watchdog) {
+  const double limit = 2.0 * g_seed_timeout + 5.0;
+  size_t last = g_pass->current;
+  double since = now_seconds();
+  for (;;) {
+    pid_t r = waitpid(pid, status, WNOHANG);
+    if (r == pid) return 0;
+    if (r < 0) return -1;
+    size_t cur = g_pass->current;
+    double t = now_seconds();
+    if (cur != last) {
+      last = cur;
+      since = t;
+    } else if (t - since > limit) {
+      fprintf(stderr, "tf_survey: watchdog: seed %zu made no progress for %.0f s; killing the pass\n", cur, t - since);
+      kill(pid, SIGKILL);
+      if (waitpid(pid, status, 0) < 0) return -1;
+      *watchdog = true;
+      return 0;
+    }
+    usleep(20000);
+  }
 }
 
 /* Runs one pass (the original when m is NULL) to the end, restarting after each failing seed.
@@ -154,7 +188,8 @@ static int run_pass(const mutant_line *m) {
     if (pid < 0) return -1;
     if (pid == 0) _exit(m ? child_mutant(m, from) : child_original(from));
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0) return -1;
+    bool watchdog = false;
+    if (wait_child(pid, &status, &watchdog) < 0) return -1;
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
     size_t at = g_pass->current;
     if (at == SIZE_MAX || (WIFEXITED(status) && (WEXITSTATUS(status) == 3 || WEXITSTATUS(status) == 4))) return -1;
@@ -164,7 +199,7 @@ static int run_pass(const mutant_line *m) {
        * loaded host; survey.sh reruns timeouts.) */
       g_pass->reached++;
       g_pass->infected++;
-      note_kill(kind_of_status(status), at);
+      note_kill(kind_of_status(status, watchdog), at);
     } else {
       g_status[at] = SEED_EXCLUDED;
     }

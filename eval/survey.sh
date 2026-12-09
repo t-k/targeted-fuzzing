@@ -5,8 +5,14 @@
 #   sh eval/survey.sh <target> [harness...]
 #
 # Writes results/<target>/survey-<harness>.tsv (outside build/, so `sbx vault --harvest` brings it
-# back) and a summary on stderr. MUTANTS overrides the mutant list (default: out/mutants.tsv). Mutants killed only by a timeout are run again alone with a
-# longer timeout, because the host may be loaded.
+# back) and a summary on stderr. MUTANTS overrides the mutant list (default: out/mutants.tsv).
+# Mutants killed only by a timeout are run again alone with a longer timeout, because the host may
+# be loaded.
+#
+# The mutants are split into SHARDS (default 8 per CPU) shards run JOBS (default nproc) at a time,
+# so that slow mutants do not leave CPUs idle at the end. BUDGET (seconds, default 0: none) stops
+# the survey of a harness after that long; unfinished mutants are left out of the TSV and counted
+# in the summary, and the script still exits 0 so that `--harvest` brings the rest back.
 set -eu
 ROOT=$(pwd)
 T=$1
@@ -15,11 +21,13 @@ OUT="$ROOT/build/eval/$T/out"
 RES="$ROOT/results/$T"
 . "$ROOT/targets/$T/target.sh"
 HARNESSES=${*:-$TF_HARNESSES}
-SHARDS=${SHARDS:-$(nproc)}
+JOBS=${JOBS:-$(nproc)}
+SHARDS=${SHARDS:-$((JOBS * 8))}
+BUDGET=${BUDGET:-0}
 SEED_TIMEOUT=${SEED_TIMEOUT:-10}
 MUTANTS=${MUTANTS:-$OUT/mutants.tsv}
 mkdir -p "$RES"
-export ASAN_OPTIONS="exitcode=86:detect_leaks=0:allocator_may_return_null=1:handle_abort=0"
+export ASAN_OPTIONS="exitcode=86:detect_leaks=0:allocator_may_return_null=1:handle_abort=0:symbolize=0"
 export UBSAN_OPTIONS="exitcode=87:halt_on_error=1:print_stacktrace=0"
 
 for h in $HARNESSES; do
@@ -28,21 +36,34 @@ for h in $HARNESSES; do
   rm -rf "$work"
   mkdir -p "$work"
   start=$(date +%s)
-  k=1
-  while [ "$k" -le "$SHARDS" ]; do
-    "$bin" -t "$SEED_TIMEOUT" -s "$k/$SHARDS" "$MUTANTS" "$OUT/seeds/$h.list" >"$work/out.$k" 2>"$work/err.$k" &
-    k=$((k + 1))
-  done
-  wait
+  deadline=0
+  [ "$BUDGET" -gt 0 ] && deadline=$((start + BUDGET))
+  # One shard per job; each writes its rows as it goes, so a shard stopped at the deadline keeps
+  # the mutants it finished. Shards that start after the deadline are skipped.
+  seq 1 "$SHARDS" | xargs -P "$JOBS" -I{} sh -c '
+    left=0
+    if [ "$7" -gt 0 ]; then
+      left=$(( $7 - $(date +%s) ))
+      [ "$left" -gt 0 ] || { echo "shard {} skipped (budget)" >>"$6/failed"; exit 0; }
+    fi
+    rc=0
+    if [ "$left" -gt 0 ]; then
+      timeout -s KILL "$left" "$1" -t "$2" -s "{}/$3" "$4" "$5" >"$6/out.{}" 2>"$6/err.{}" || rc=$?
+    else
+      "$1" -t "$2" -s "{}/$3" "$4" "$5" >"$6/out.{}" 2>"$6/err.{}" || rc=$?
+    fi
+    [ "$rc" -eq 0 ] || echo "shard {} exited $rc" >>"$6/failed"
+  ' sh "$bin" "$SEED_TIMEOUT" "$SHARDS" "$MUTANTS" "$OUT/seeds/$h.list" "$work" "$deadline"
+  [ -f "$work/failed" ] && { echo "survey $T/$h:" >&2; cat "$work/failed" >&2; }
   # Timeouts alone: once more with four times the time.
   cat "$work"/out.* | awk -F'\t' '!/^#/ && $8 > 0 && $8 == $11' | cut -f1-5,14 >"$work/timeouts.tsv"
   : >"$work/out.retry"
-  if [ -s "$work/timeouts.tsv" ]; then
+  if [ -s "$work/timeouts.tsv" ] && { [ "$deadline" -eq 0 ] || [ "$(date +%s)" -lt "$deadline" ]; }; then
     "$bin" -t $((SEED_TIMEOUT * 4)) "$work/timeouts.tsv" "$OUT/seeds/$h.list" >"$work/out.retry" 2>"$work/err.retry" || true
   fi
   {
-    grep -h '^# seeds' "$work/out.1"
-    grep -h '^# id' "$work/out.1"
+    grep -h '^# seeds' "$work"/out.[0-9]* | head -n 1
+    grep -h '^# id' "$work"/out.[0-9]* | head -n 1
     # A retried mutant's second line replaces its first.
     cat "$work"/out.[0-9]* | grep -v '^#' | awk -F'\t' 'FILENAME != "-" { if ($0 !~ /^#/) retry[$1] = $0; next }
       { print ($1 in retry) ? retry[$1] : $0 }' "$work/out.retry" -
@@ -55,6 +76,6 @@ for h in $HARNESSES; do
     $7 == 0 { noinf++; next }
     $8 == 0 { inf++; next }
     { killed++; if ($8 <= 2) few++ }
-    END { printf "%s: %d mutants in %d s: unreached %d, reached not infected %d, infected not killed %d, killed %d (by <= 2 seeds %d), errors %d\n",
-          h, n, secs, unreached, noinf, inf, killed, few, err }' "$RES/survey-$h.tsv" >&2
+    END { printf "%s: %d of %d mutants in %d s: unreached %d, reached not infected %d, infected not killed %d, killed %d (by <= 2 seeds %d), errors %d\n",
+          h, n, total, secs, unreached, noinf, inf, killed, few, err }' total="$(grep -vc '^#' "$MUTANTS")" "$RES/survey-$h.tsv" >&2
 done

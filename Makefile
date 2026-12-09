@@ -15,8 +15,9 @@ build/test_infect: test/test_infect.c runtime/tf_rt.c runtime/tf_rt.h runtime/ge
 	$(CC) $(SAN) -Iruntime -Iruntime/generated -I$(RT) test/test_infect.c runtime/generated/TfInfect.c runtime/tf_rt.c \
 	  $(RT)/tmt_c_rt_core.c -o $@
 
-test: build/test_infect
+test: build/test_infect | stage-tmtc
 	./build/test_infect test/infect.tsv
+	sh test/test_survey_watchdog.sh
 
 verify-fstar: stage-tmtc
 	sh fstar/verify.sh
