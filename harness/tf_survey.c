@@ -1,0 +1,289 @@
+/*
+ * Survey: run every seed against every mutant of a target, with each mutant switched on inside
+ * the same process as the original, and classify the mutants. Generalized from spike S3.
+ *
+ *   tf_survey [-t <seconds per seed>] [-s K/N] <mutants.tsv> <seed-list>
+ *
+ * mutants.tsv: "<id>\t<site>\t<rule>\t<op_or_mode>\t<param hex>\t<label>" per line ("#" comments).
+ * seed-list:   one seed path per line.
+ *
+ * The originals run first, each seed twice (a target that keeps state between runs gives two
+ * digests and fails the survey). Seeds whose original run fails are left out and listed. Sites
+ * that no seed reaches are recorded, and mutants at those sites are reported without running.
+ *
+ * Every pass runs in a forked child. When the child dies on a seed (a sanitizer report, a failed
+ * property check, a timeout), the parent records that seed and starts a new child at the next one,
+ * so every seed is counted for every mutant.
+ *
+ * Output, one TSV line per mutant (shard K of N takes every N-th mutant from K-1):
+ *   id, site, rule, op_or_mode, param, reached, infected, killed (total), by output, by crash,
+ *   by timeout, by sanitizer, up to three killing seed indexes (comma separated, or -), label
+ * A "# seeds" line lists the seed indexes left out.
+ */
+#define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "tf_harness.h"
+#include "tf_rt.h"
+#include "tmt_c_rt.h"
+
+/* Exit codes the sanitizers are told to use (see eval/survey.sh), to tell their reports apart
+ * from other crashes. */
+#define TF_ASAN_EXIT 86
+#define TF_UBSAN_EXIT 87
+
+typedef struct {
+  uint8_t *data;
+  size_t size;
+} seed_input;
+
+typedef struct {
+  char id[40];
+  uint32_t site, rule, op_or_mode;
+  uint64_t param;
+  char label[512];
+} mutant_line;
+
+enum { SEED_OK = 0, SEED_EXCLUDED = 1 };
+enum { KILL_OUTPUT, KILL_CRASH, KILL_TIMEOUT, KILL_SANITIZER, KILL_KINDS };
+
+/* State shared between the parent and the child of one pass. */
+typedef struct {
+  volatile size_t current; /* seed the child is running */
+  size_t reached, infected, killed[KILL_KINDS];
+  size_t first_kill[3];
+  size_t nkills_listed;
+} pass_state;
+
+static seed_input *g_seeds;
+static uint64_t *g_expected;
+static uint8_t *g_status;
+static uint8_t *g_reached_site; /* shared: sites any seed reached, written by the original pass */
+static size_t g_nseeds;
+static unsigned g_seed_timeout = 10;
+static pass_state *g_pass;
+
+static bool read_file(const char *path, seed_input *s) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return false;
+  bool ok = false;
+  if (fseek(f, 0, SEEK_END) == 0) {
+    long n = ftell(f);
+    if (n >= 0 && fseek(f, 0, SEEK_SET) == 0) {
+      s->data = malloc(n ? (size_t)n : 1u);
+      if (s->data && fread(s->data, 1, (size_t)n, f) == (size_t)n) {
+        s->size = (size_t)n;
+        ok = true;
+      }
+    }
+  }
+  fclose(f);
+  return ok;
+}
+
+static void note_kill(int kind, size_t seed) {
+  g_pass->killed[kind]++;
+  if (g_pass->nkills_listed < 3) g_pass->first_kill[g_pass->nkills_listed++] = seed;
+}
+
+/* The original pass: each seed twice, observing every site. */
+static int child_original(size_t from) {
+  for (size_t i = from; i < g_nseeds; i++) {
+    g_pass->current = i;
+    if (g_status[i] != SEED_OK) continue;
+    alarm(g_seed_timeout);
+    tf_rt_set_observe();
+    tf_rt_begin_run();
+    uint64_t first = tf_run_digest(g_seeds[i].data, g_seeds[i].size);
+    for (uint32_t s = 0; s < TMT_RT_MAX_SITES; s++)
+      if (tf_rt_reach_count(s)) g_reached_site[s] = 1;
+    tf_rt_set_off();
+    uint64_t second = tf_run_digest(g_seeds[i].data, g_seeds[i].size);
+    alarm(0);
+    g_expected[i] = first;
+    if (first != second) {
+      fprintf(stderr, "tf_survey: seed %zu gives different outputs on two runs\n", i);
+      _exit(4);
+    }
+  }
+  return 0;
+}
+
+static int child_mutant(const mutant_line *m, size_t from) {
+  if (!tf_rt_set_mutant(m->site, m->rule, m->op_or_mode, m->param)) _exit(3);
+  for (size_t i = from; i < g_nseeds; i++) {
+    g_pass->current = i;
+    if (g_status[i] != SEED_OK) continue;
+    alarm(g_seed_timeout);
+    tf_rt_begin_run();
+    uint64_t got = tf_run_digest(g_seeds[i].data, g_seeds[i].size);
+    alarm(0);
+    if (tf_rt_reach_count(m->site)) g_pass->reached++;
+    if (tf_rt_infected()) g_pass->infected++;
+    if (got != g_expected[i]) note_kill(KILL_OUTPUT, i);
+  }
+  return 0;
+}
+
+static int kind_of_status(int status) {
+  if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM) return KILL_TIMEOUT;
+  if (WIFEXITED(status) && (WEXITSTATUS(status) == TF_ASAN_EXIT || WEXITSTATUS(status) == TF_UBSAN_EXIT))
+    return KILL_SANITIZER;
+  return KILL_CRASH;
+}
+
+/* Runs one pass (the original when m is NULL) to the end, restarting after each failing seed.
+ * Returns -1 when a child fails outside a seed (setup, nondeterminism). */
+static int run_pass(const mutant_line *m) {
+  size_t from = 0;
+  for (;;) {
+    g_pass->current = SIZE_MAX;
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) _exit(m ? child_mutant(m, from) : child_original(from));
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return -1;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
+    size_t at = g_pass->current;
+    if (at == SIZE_MAX || (WIFEXITED(status) && (WEXITSTATUS(status) == 3 || WEXITSTATUS(status) == 4))) return -1;
+    if (m) {
+      /* The original passed this seed, and a mutant changes nothing until its site gives a
+       * different result, so the site was reached and infected. (A timeout may also come from a
+       * loaded host; survey.sh reruns timeouts.) */
+      g_pass->reached++;
+      g_pass->infected++;
+      note_kill(kind_of_status(status), at);
+    } else {
+      g_status[at] = SEED_EXCLUDED;
+    }
+    from = at + 1;
+  }
+}
+
+static void *shared_alloc(size_t n) {
+  void *p = mmap(NULL, n ? n : 1u, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+  if (p == MAP_FAILED) {
+    perror("mmap");
+    exit(1);
+  }
+  return p;
+}
+
+static char *trim_line(char *line) {
+  size_t n = strlen(line);
+  while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+  return line;
+}
+
+int main(int argc, char **argv) {
+  unsigned shard_k = 1, shard_n = 1;
+  int opt;
+  while ((opt = getopt(argc, argv, "t:s:")) != -1) {
+    if (opt == 't') g_seed_timeout = (unsigned)strtoul(optarg, NULL, 10);
+    else if (opt == 's' && sscanf(optarg, "%u/%u", &shard_k, &shard_n) == 2 && shard_k >= 1 && shard_k <= shard_n) {
+    } else {
+      fprintf(stderr, "usage: %s [-t seconds] [-s K/N] <mutants.tsv> <seed-list>\n", argv[0]);
+      return 2;
+    }
+  }
+  if (argc - optind != 2) {
+    fprintf(stderr, "usage: %s [-t seconds] [-s K/N] <mutants.tsv> <seed-list>\n", argv[0]);
+    return 2;
+  }
+  tf_init_target(&argc, &argv);
+
+  /* Read every seed and mutant before the first fork: see spikes/pulsec/switch.c. */
+  FILE *sf = fopen(argv[optind + 1], "r");
+  if (!sf) return 1;
+  size_t cap = 0;
+  char path[4096];
+  while (fgets(path, sizeof path, sf)) {
+    trim_line(path);
+    if (!path[0]) continue;
+    if (g_nseeds == cap) {
+      cap = cap ? 2 * cap : 256;
+      g_seeds = realloc(g_seeds, cap * sizeof *g_seeds);
+      if (!g_seeds) return 1;
+    }
+    seed_input s = { NULL, 0 };
+    if (!read_file(path, &s)) {
+      fprintf(stderr, "tf_survey: cannot read %s\n", path);
+      return 1;
+    }
+    g_seeds[g_nseeds++] = s;
+  }
+  fclose(sf);
+
+  mutant_line *mutants = NULL;
+  size_t nmutants = 0, mcap = 0, index = 0;
+  FILE *mf = fopen(argv[optind], "r");
+  if (!mf) return 1;
+  char line[2048];
+  while (fgets(line, sizeof line, mf)) {
+    if (line[0] == '#') continue;
+    mutant_line m;
+    memset(&m, 0, sizeof m);
+    unsigned long long param = 0;
+    if (sscanf(trim_line(line), "%39[^\t]\t%u\t%u\t%u\t%llx\t%511[^\n]", m.id, &m.site, &m.rule, &m.op_or_mode, &param,
+               m.label) < 5)
+      continue;
+    m.param = param;
+    if (index++ % shard_n != shard_k - 1) continue;
+    if (nmutants == mcap) {
+      mcap = mcap ? 2 * mcap : 256;
+      mutants = realloc(mutants, mcap * sizeof *mutants);
+      if (!mutants) return 1;
+    }
+    mutants[nmutants++] = m;
+  }
+  fclose(mf);
+
+  g_expected = shared_alloc(g_nseeds * sizeof *g_expected);
+  g_status = shared_alloc(g_nseeds);
+  g_reached_site = shared_alloc(TMT_RT_MAX_SITES);
+  g_pass = shared_alloc(sizeof *g_pass);
+
+  if (run_pass(NULL) != 0) {
+    fprintf(stderr, "tf_survey: the original pass failed\n");
+    return 1;
+  }
+  printf("# seeds=%zu excluded=", g_nseeds);
+  bool any = false;
+  for (size_t i = 0; i < g_nseeds; i++)
+    if (g_status[i] != SEED_OK) printf("%s%zu", any ? "," : "", i), any = true;
+  printf("%s\n", any ? "" : "-");
+  printf("# id\tsite\trule\top_or_mode\tparam\treached\tinfected\tkilled\toutput\tcrash\ttimeout\tsanitizer\tkills\tlabel\n");
+  fflush(stdout);
+
+  for (size_t k = 0; k < nmutants; k++) {
+    const mutant_line *m = &mutants[k];
+    memset(g_pass, 0, sizeof *g_pass);
+    if (m->site < TMT_RT_MAX_SITES && g_reached_site[m->site] && run_pass(m) != 0) {
+      printf("%s\t%u\t%u\t%u\t%llx\terror\t-\t-\t-\t-\t-\t-\t-\t%s\n", m->id, m->site, m->rule, m->op_or_mode,
+             (unsigned long long)m->param, m->label);
+      continue;
+    }
+    size_t total = 0;
+    for (int kind = 0; kind < KILL_KINDS; kind++) total += g_pass->killed[kind];
+    char kills[64] = "-";
+    for (size_t j = 0, len = 0; j < g_pass->nkills_listed; j++)
+      len += (size_t)snprintf(kills + len, sizeof kills - len, "%s%zu", j ? "," : "", g_pass->first_kill[j]);
+    printf("%s\t%u\t%u\t%u\t%llx\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t%s\t%s\n", m->id, m->site, m->rule, m->op_or_mode,
+           (unsigned long long)m->param, g_pass->reached, g_pass->infected, total, g_pass->killed[KILL_OUTPUT],
+           g_pass->killed[KILL_CRASH], g_pass->killed[KILL_TIMEOUT], g_pass->killed[KILL_SANITIZER], kills, m->label);
+    fflush(stdout);
+  }
+  return 0;
+}

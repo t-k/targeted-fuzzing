@@ -1,0 +1,280 @@
+/*
+ * Probe runtime for the TMT-C probe ABI v1. See tf_rt.h.
+ *
+ * All integer comparisons are evaluated on order-preserving ranks (tmt_rt_rank_i64 from TMT-C's
+ * PAL-verified core for signed values, the value itself for unsigned ones), so one code path
+ * serves every integer domain.
+ */
+#include "tf_rt.h"
+
+#include <string.h>
+
+#include "tmt_c_rt.h"
+
+/* libFuzzer's registration hooks, the ones a -fsanitize-coverage=inline-8bit-counters,pc-table
+ * module constructor calls. Each call pair registers one module; counters and PC table must have
+ * the same length and be registered back to back so libFuzzer pairs them. */
+void __sanitizer_cov_8bit_counters_init(uint8_t *start, uint8_t *stop);
+void __sanitizer_cov_pcs_init(const uintptr_t *pcs_beg, const uintptr_t *pcs_end);
+
+enum { MODE_OFF, MODE_OBSERVE, MODE_MUTANT };
+
+#define TF_COUNTERS (TF_MAX_TARGETS * TF_BANKS * TF_LEVELS)
+
+static uint8_t g_counters[TF_COUNTERS];
+static uintptr_t g_pcs[2u * TF_COUNTERS];
+
+static int g_mode = MODE_OFF;
+static bool g_feedback = false;
+static tmt_rt_mutant_spec g_mutant;
+static uint32_t g_registered_sites = 0;
+
+static uint8_t g_slot_of_site[TMT_RT_MAX_SITES]; /* target slot + 1, 0 when not a target */
+static uint32_t g_target_count = 0;
+
+static uint32_t g_run_gen = 1;
+static uint32_t g_reach_gen[TMT_RT_MAX_SITES];
+static uint64_t g_reach_count[TMT_RT_MAX_SITES];
+static int8_t g_best_level[TF_MAX_TARGETS];
+static bool g_infected = false;
+static tf_obs g_obs[TF_MAX_TARGETS][TF_MAX_OBS];
+static uint32_t g_obs_count[TF_MAX_TARGETS];
+
+uint32_t tmt_rt_fast_active_site = TMT_RT_FAST_OFF;
+
+__attribute__((constructor)) static void tf_rt_register_counters(void) {
+  memset(g_best_level, -1, sizeof g_best_level);
+  for (size_t i = 0; i < TF_COUNTERS; i++) {
+    /* Distinct non-zero fake PCs. libFuzzer only symbolizes them when asked to print PCs. */
+    g_pcs[2u * i] = (uintptr_t)&g_counters[i];
+    g_pcs[2u * i + 1u] = i % TF_LEVELS == 0 ? 1u : 0u; /* flag 1: function entry */
+  }
+  __sanitizer_cov_8bit_counters_init(g_counters, g_counters + TF_COUNTERS);
+  __sanitizer_cov_pcs_init(g_pcs, g_pcs + 2u * TF_COUNTERS);
+}
+
+void tf_rt_set_off(void) {
+  g_mode = MODE_OFF;
+  memset(&g_mutant, 0, sizeof g_mutant);
+  __atomic_store_n(&tmt_rt_fast_active_site, TMT_RT_FAST_OFF, __ATOMIC_RELEASE);
+}
+
+void tf_rt_set_observe(void) {
+  g_mode = MODE_OBSERVE;
+  memset(&g_mutant, 0, sizeof g_mutant);
+  __atomic_store_n(&tmt_rt_fast_active_site, TMT_RT_FAST_SLOWPATH, __ATOMIC_RELEASE);
+}
+
+void tf_rt_set_observe_site(uint32_t site) {
+  g_mode = MODE_OBSERVE;
+  memset(&g_mutant, 0, sizeof g_mutant);
+  __atomic_store_n(&tmt_rt_fast_active_site, site < TMT_RT_MAX_SITES ? site : TMT_RT_FAST_SLOWPATH, __ATOMIC_RELEASE);
+}
+
+int tf_rt_set_mutant(uint32_t site, uint32_t rule, uint32_t op_or_mode, uint64_t param) {
+  if (site >= TMT_RT_MAX_SITES || rule < TMT_RULE_CMP_BOUNDARY || rule > TMT_RULE_PR_REVERT) return 0;
+  memset(&g_mutant, 0, sizeof g_mutant);
+  g_mutant.active = 1;
+  g_mutant.site_id = site;
+  g_mutant.rule = rule;
+  g_mutant.op_or_mode = op_or_mode;
+  g_mutant.param_u64 = param;
+  g_mode = MODE_MUTANT;
+  __atomic_store_n(&tmt_rt_fast_active_site, site, __ATOMIC_RELEASE);
+  return 1;
+}
+
+int tf_rt_add_target(uint32_t site) {
+  if (site >= TMT_RT_MAX_SITES || g_target_count >= TF_MAX_TARGETS) return 0;
+  if (!g_slot_of_site[site]) g_slot_of_site[site] = (uint8_t)(++g_target_count);
+  return 1;
+}
+
+void tf_rt_enable_feedback(bool on) { g_feedback = on; }
+
+void tf_rt_begin_run(void) {
+  g_run_gen++;
+  g_infected = false;
+  memset(g_best_level, -1, sizeof g_best_level);
+  memset(g_obs_count, 0, sizeof g_obs_count);
+}
+
+size_t tf_rt_observations(uint32_t site, tf_obs *out, size_t max) {
+  if (site >= TMT_RT_MAX_SITES || !g_slot_of_site[site]) return 0;
+  uint32_t slot = g_slot_of_site[site] - 1u;
+  size_t n = g_obs_count[slot] < max ? g_obs_count[slot] : max;
+  memcpy(out, g_obs[slot], n * sizeof *out);
+  return n;
+}
+
+uint64_t tf_rt_reach_count(uint32_t site) {
+  return site < TMT_RT_MAX_SITES && g_reach_gen[site] == g_run_gen ? g_reach_count[site] : 0;
+}
+
+bool tf_rt_infected(void) { return g_infected; }
+
+int tf_rt_best_level(uint32_t site) {
+  if (site >= TMT_RT_MAX_SITES || !g_slot_of_site[site]) return -1;
+  return g_best_level[g_slot_of_site[site] - 1u];
+}
+
+uint32_t tf_rt_registered_sites(void) { return g_registered_sites; }
+
+void tmt_rt_register_build(uint64_t build_id, uint32_t site_count) {
+  (void)build_id;
+  if (site_count > g_registered_sites) g_registered_sites = site_count;
+}
+
+static void note_reach(uint32_t site) {
+  if (site >= TMT_RT_MAX_SITES) return;
+  if (g_reach_gen[site] != g_run_gen) {
+    g_reach_gen[site] = g_run_gen;
+    g_reach_count[site] = 0;
+  }
+  g_reach_count[site]++;
+}
+
+static unsigned closeness_log(uint64_t lr, uint64_t rr) {
+  uint64_t d = lr > rr ? lr - rr : rr - lr;
+  return d == 0 ? 64u : (unsigned)__builtin_clzll(d);
+}
+
+static unsigned closeness_hamming(uint64_t lr, uint64_t rr) {
+  return 64u - (unsigned)__builtin_popcountll(lr ^ rr);
+}
+
+static void feed_distance(uint32_t site, uint32_t dom, uint64_t lr, uint64_t rr) {
+  uint8_t slot1 = g_slot_of_site[site];
+  if (!slot1) return;
+  uint32_t slot = slot1 - 1u;
+  uint32_t n = g_obs_count[slot];
+  bool seen = false;
+  for (uint32_t i = 0; i < n && !seen; i++) seen = g_obs[slot][i].lhs_rank == lr && g_obs[slot][i].rhs_rank == rr;
+  if (!seen && n < TF_MAX_OBS) {
+    g_obs[slot][n] = (tf_obs){ lr, rr, dom };
+    g_obs_count[slot] = n + 1u;
+  }
+  unsigned lg = closeness_log(lr, rr), hm = closeness_hamming(lr, rr);
+  if ((int)lg > g_best_level[slot]) g_best_level[slot] = (int8_t)lg;
+  if (!g_feedback) return;
+  g_counters[(slot * TF_BANKS + 0u) * TF_LEVELS + lg] = 1;
+  g_counters[(slot * TF_BANKS + 1u) * TF_LEVELS + hm] = 1;
+}
+
+static int eval_rank(uint32_t op, uint64_t l, uint64_t r) {
+  switch (op) {
+    case TMT_OP_LT: return l < r;
+    case TMT_OP_LE: return l <= r;
+    case TMT_OP_GT: return l > r;
+    case TMT_OP_GE: return l >= r;
+    case TMT_OP_EQ: return l == r;
+    case TMT_OP_NE: return l != r;
+    default: return 0;
+  }
+}
+
+/* The mutated result at the active site, on ranks. dmin/dmax are the domain's rank bounds. */
+static int mutant_result(uint32_t op, uint64_t lr, uint64_t rr, uint64_t dmin, uint64_t dmax,
+                         uint64_t (*rank_param)(uint64_t), int orig) {
+  switch (g_mutant.rule) {
+    case TMT_RULE_CMP_BOUNDARY:
+    case TMT_RULE_CMP_NEGATION:
+      return eval_rank(g_mutant.op_or_mode, lr, rr);
+    case TMT_RULE_INT_THRESHOLD:
+      return eval_rank(op, lr, rank_param(g_mutant.param_u64));
+    case TMT_RULE_CMP_MARGIN:
+      if (g_mutant.op_or_mode == 1u) return rr == dmin ? orig : eval_rank(op, lr, rr - 1u);
+      if (g_mutant.op_or_mode == 2u) return rr == dmax ? orig : eval_rank(op, lr, rr + 1u);
+      return orig;
+    default:
+      return orig;
+  }
+}
+
+static uint64_t rank_param_i32(uint64_t p) { return tmt_rt_rank_i64((int64_t)(int32_t)(int64_t)p); }
+static uint64_t rank_param_i64(uint64_t p) { return tmt_rt_rank_i64((int64_t)p); }
+static uint64_t rank_param_u32(uint64_t p) { return (uint64_t)(uint32_t)p; }
+static uint64_t rank_param_u64(uint64_t p) { return p; }
+
+static int probe_int(uint32_t site, uint32_t dom, uint32_t op, uint64_t lr, uint64_t rr, uint64_t dmin, uint64_t dmax,
+                     uint64_t (*rank_param)(uint64_t)) {
+  int orig = eval_rank(op, lr, rr);
+  if (g_mode == MODE_OFF) return orig;
+  note_reach(site);
+  if (g_mode == MODE_OBSERVE) {
+    if (site < TMT_RT_MAX_SITES) feed_distance(site, dom, lr, rr);
+    return orig;
+  }
+  if (site != g_mutant.site_id) return orig;
+  int res = mutant_result(op, lr, rr, dmin, dmax, rank_param, orig);
+  if (res != orig) g_infected = true;
+  return res;
+}
+
+#define I32_MIN_RANK 0x7FFFFFFF80000000ULL /* tmt_rt_rank_i64(INT32_MIN) */
+#define I32_MAX_RANK 0x800000007FFFFFFFULL /* tmt_rt_rank_i64(INT32_MAX) */
+
+int tmt_rt_cmp_i32(uint32_t site, int32_t lhs, int32_t rhs, uint32_t op) {
+  return probe_int(site, TMT_DOM_I32, op, tmt_rt_rank_i64(lhs), tmt_rt_rank_i64(rhs), I32_MIN_RANK, I32_MAX_RANK,
+                   rank_param_i32);
+}
+
+int tmt_rt_cmp_u32(uint32_t site, uint32_t lhs, uint32_t rhs, uint32_t op) {
+  return probe_int(site, TMT_DOM_U32, op, lhs, rhs, 0u, UINT32_MAX, rank_param_u32);
+}
+
+int tmt_rt_cmp_i64(uint32_t site, int64_t lhs, int64_t rhs, uint32_t op) {
+  return probe_int(site, TMT_DOM_I64, op, tmt_rt_rank_i64(lhs), tmt_rt_rank_i64(rhs), 0u, UINT64_MAX, rank_param_i64);
+}
+
+int tmt_rt_cmp_u64(uint32_t site, uint64_t lhs, uint64_t rhs, uint32_t op) {
+  return probe_int(site, TMT_DOM_U64, op, lhs, rhs, 0u, UINT64_MAX, rank_param_u64);
+}
+
+static int eval_f64(uint32_t op, double l, double r) {
+  switch (op) {
+    case TMT_OP_LT: return l < r;
+    case TMT_OP_LE: return l <= r;
+    case TMT_OP_GT: return l > r;
+    case TMT_OP_GE: return l >= r;
+    case TMT_OP_EQ: return l == r;
+    case TMT_OP_NE: return l != r;
+    default: return 0;
+  }
+}
+
+int tmt_rt_cmp_f64(uint32_t site, double lhs, double rhs, uint32_t op) {
+  int orig = eval_f64(op, lhs, rhs);
+  if (g_mode == MODE_OFF) return orig;
+  note_reach(site);
+  if (g_mode != MODE_MUTANT || site != g_mutant.site_id) return orig;
+  int res = orig;
+  if (g_mutant.rule == TMT_RULE_CMP_BOUNDARY || g_mutant.rule == TMT_RULE_CMP_NEGATION) {
+    res = eval_f64(g_mutant.op_or_mode, lhs, rhs);
+  }
+  if (res != orig) g_infected = true;
+  return res;
+}
+
+int tmt_rt_cmp_ptr(uint32_t site, const void *lhs, const void *rhs, uint32_t op) {
+  int orig = op == TMT_OP_EQ ? lhs == rhs : op == TMT_OP_NE ? lhs != rhs : 0;
+  if (g_mode == MODE_OFF) return orig;
+  note_reach(site);
+  if (g_mode != MODE_MUTANT || site != g_mutant.site_id) return orig;
+  int res = orig;
+  if (g_mutant.rule == TMT_RULE_CMP_NEGATION) res = !orig;
+  if (res != orig) g_infected = true;
+  return res;
+}
+
+uint32_t tmt_rt_logic_mode(uint32_t site) {
+  if (g_mode == MODE_OFF) return 0u;
+  note_reach(site);
+  if (g_mode != MODE_MUTANT || site != g_mutant.site_id) return 0u;
+  /* A logical mutant always takes effect when reached; whether the result changes is decided
+   * by the instrumented expression, which this runtime does not see. */
+  g_infected = true;
+  return g_mutant.op_or_mode;
+}
+
+void tmt_rt_mark_reached(uint32_t site) { (void)tmt_rt_logic_mode(site); }
