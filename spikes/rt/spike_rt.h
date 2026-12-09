@@ -19,6 +19,8 @@
 void spike_rt_set_off(void);
 /* Every site calls the runtime and records reach counts; target sites feed distance counters. */
 void spike_rt_set_observe(void);
+/* Only `site` calls the runtime (every other site stays inline); it is observed as in observe mode. */
+void spike_rt_set_observe_site(uint32_t site);
 /* One site evaluates its mutant; every other site the original. Returns 0 on a bad rule. */
 int spike_rt_set_mutant(uint32_t site, uint32_t rule, uint32_t op_or_mode, uint64_t param);
 
@@ -33,6 +35,14 @@ uint64_t spike_rt_reach_count(uint32_t site);
 bool spike_rt_infected(void);
 /* Best closeness seen at a target site in this run (0..64), or -1 when not reached. */
 int spike_rt_best_level(uint32_t site);
+
+/* Operand values seen at a target site in this run, as ranks, with the TMT domain. */
+typedef struct {
+  uint64_t lhs_rank, rhs_rank;
+  uint32_t dom;
+} spike_obs;
+#define SPIKE_MAX_OBS 32u
+size_t spike_rt_observations(uint32_t site, spike_obs *out, size_t max);
 
 uint32_t spike_rt_registered_sites(void);
 #endif

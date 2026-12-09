@@ -5,6 +5,7 @@
 #   fuzz_spike   pulsec's own fuzz target + the spike runtime, probes off (S1)
 #   fuzz_plain   pulsec's own fuzz target without probes (S1 reference)
 #   switch       the S3 switch harness + the spike runtime
+#   kill         the S4 kill-search libFuzzer harness + the spike runtime
 #
 #   PULSEC_DIR=~/work/pulsec sh spikes/pulsec/build.sh
 # pulsec's working tree is only read through `git archive HEAD`.
@@ -47,6 +48,8 @@ O="$OUT/obj"
   "$SPIKE_CC" $CFLAGS $SAN $RTINC -c "$TMT_RT_SNAPSHOT/tmt_c_rt_core.c" -o "$O/tmt_c_rt_core.o"
   "$SPIKE_CC" $CFLAGS $SAN $RTINC -c "$SPIKES_DIR/rt/spike_rt.c" -o "$O/spike_rt.o"
   "$SPIKE_CC" $CFLAGS $SAN $DEFS $INC $RTINC -c "$HERE/switch.c" -o "$O/switch.o"
+  "$SPIKE_CC" $CFLAGS $SAN $DEFS $INC $RTINC -c "$HERE/emit_digest.c" -o "$O/emit_digest.o"
+  "$SPIKE_CC" $CFLAGS $FUZZ $DEFS $INC $RTINC -c "$HERE/kill.c" -o "$O/kill.o"
 
   PARSER_O="$O/$(basename "$PARSER" .c).o"
   COMMON="$O/fuzz.o $O/fast-strip.o $O/dts.o $O/TmtPulseValidator.o $PARSER_O"
@@ -56,8 +59,10 @@ O="$OUT/obj"
   "$SPIKE_CC" $SDK_FLAGS $FUZZ $COMMON "$O/lowering_plain.o" -o "$OUT/fuzz_plain"
   # The switch harness has its own main and no libFuzzer; the sanitizer runtime supplies the
   # coverage callbacks that the fuzzer-instrumented objects call.
-  "$SPIKE_CC" $SDK_FLAGS $SAN "$O/switch.o" "$O/lowering_tmt.o" "$O/fast-strip.o" "$O/dts.o" \
+  "$SPIKE_CC" $SDK_FLAGS $SAN "$O/switch.o" "$O/emit_digest.o" "$O/lowering_tmt.o" "$O/fast-strip.o" "$O/dts.o" \
     "$O/TmtPulseValidator.o" "$PARSER_O" "$O/spike_rt.o" "$O/tmt_c_rt_core.o" -o "$OUT/switch"
+  "$SPIKE_CC" $SDK_FLAGS $FUZZ "$O/kill.o" "$O/emit_digest.o" "$O/lowering_tmt.o" "$O/fast-strip.o" "$O/dts.o" \
+    "$O/TmtPulseValidator.o" "$PARSER_O" "$O/spike_rt.o" "$O/tmt_c_rt_core.o" -o "$OUT/kill"
 )
 cp "$O/lowering_tmt.sites.tsv" "$OUT/lowering.sites.tsv"
 awk -F'\t' '$1 == "SITE2"' "$OUT/lowering.sites.tsv" | wc -l | sed 's/^ */probe sites: /' >&2

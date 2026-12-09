@@ -37,6 +37,8 @@ static uint32_t g_reach_gen[TMT_RT_MAX_SITES];
 static uint64_t g_reach_count[TMT_RT_MAX_SITES];
 static int8_t g_best_level[SPIKE_MAX_TARGETS];
 static bool g_infected = false;
+static spike_obs g_obs[SPIKE_MAX_TARGETS][SPIKE_MAX_OBS];
+static uint32_t g_obs_count[SPIKE_MAX_TARGETS];
 
 uint32_t tmt_rt_fast_active_site = TMT_RT_FAST_OFF;
 
@@ -61,6 +63,12 @@ void spike_rt_set_observe(void) {
   g_mode = MODE_OBSERVE;
   memset(&g_mutant, 0, sizeof g_mutant);
   __atomic_store_n(&tmt_rt_fast_active_site, TMT_RT_FAST_SLOWPATH, __ATOMIC_RELEASE);
+}
+
+void spike_rt_set_observe_site(uint32_t site) {
+  g_mode = MODE_OBSERVE;
+  memset(&g_mutant, 0, sizeof g_mutant);
+  __atomic_store_n(&tmt_rt_fast_active_site, site < TMT_RT_MAX_SITES ? site : TMT_RT_FAST_SLOWPATH, __ATOMIC_RELEASE);
 }
 
 int spike_rt_set_mutant(uint32_t site, uint32_t rule, uint32_t op_or_mode, uint64_t param) {
@@ -88,6 +96,15 @@ void spike_rt_begin_run(void) {
   g_run_gen++;
   g_infected = false;
   memset(g_best_level, -1, sizeof g_best_level);
+  memset(g_obs_count, 0, sizeof g_obs_count);
+}
+
+size_t spike_rt_observations(uint32_t site, spike_obs *out, size_t max) {
+  if (site >= TMT_RT_MAX_SITES || !g_slot_of_site[site]) return 0;
+  uint32_t slot = g_slot_of_site[site] - 1u;
+  size_t n = g_obs_count[slot] < max ? g_obs_count[slot] : max;
+  memcpy(out, g_obs[slot], n * sizeof *out);
+  return n;
 }
 
 uint64_t spike_rt_reach_count(uint32_t site) {
@@ -126,10 +143,17 @@ static unsigned closeness_hamming(uint64_t lr, uint64_t rr) {
   return 64u - (unsigned)__builtin_popcountll(lr ^ rr);
 }
 
-static void feed_distance(uint32_t site, uint64_t lr, uint64_t rr) {
+static void feed_distance(uint32_t site, uint32_t dom, uint64_t lr, uint64_t rr) {
   uint8_t slot1 = g_slot_of_site[site];
   if (!slot1) return;
   uint32_t slot = slot1 - 1u;
+  uint32_t n = g_obs_count[slot];
+  bool seen = false;
+  for (uint32_t i = 0; i < n && !seen; i++) seen = g_obs[slot][i].lhs_rank == lr && g_obs[slot][i].rhs_rank == rr;
+  if (!seen && n < SPIKE_MAX_OBS) {
+    g_obs[slot][n] = (spike_obs){ lr, rr, dom };
+    g_obs_count[slot] = n + 1u;
+  }
   unsigned lg = closeness_log(lr, rr), hm = closeness_hamming(lr, rr);
   if ((int)lg > g_best_level[slot]) g_best_level[slot] = (int8_t)lg;
   if (!g_feedback) return;
@@ -172,13 +196,13 @@ static uint64_t rank_param_i64(uint64_t p) { return tmt_rt_rank_i64((int64_t)p);
 static uint64_t rank_param_u32(uint64_t p) { return (uint64_t)(uint32_t)p; }
 static uint64_t rank_param_u64(uint64_t p) { return p; }
 
-static int probe_int(uint32_t site, uint32_t op, uint64_t lr, uint64_t rr, uint64_t dmin, uint64_t dmax,
+static int probe_int(uint32_t site, uint32_t dom, uint32_t op, uint64_t lr, uint64_t rr, uint64_t dmin, uint64_t dmax,
                      uint64_t (*rank_param)(uint64_t)) {
   int orig = eval_rank(op, lr, rr);
   if (g_mode == MODE_OFF) return orig;
   note_reach(site);
   if (g_mode == MODE_OBSERVE) {
-    if (site < TMT_RT_MAX_SITES) feed_distance(site, lr, rr);
+    if (site < TMT_RT_MAX_SITES) feed_distance(site, dom, lr, rr);
     return orig;
   }
   if (site != g_mutant.site_id) return orig;
@@ -191,20 +215,20 @@ static int probe_int(uint32_t site, uint32_t op, uint64_t lr, uint64_t rr, uint6
 #define I32_MAX_RANK 0x800000007FFFFFFFULL /* tmt_rt_rank_i64(INT32_MAX) */
 
 int tmt_rt_cmp_i32(uint32_t site, int32_t lhs, int32_t rhs, uint32_t op) {
-  return probe_int(site, op, tmt_rt_rank_i64(lhs), tmt_rt_rank_i64(rhs), I32_MIN_RANK, I32_MAX_RANK,
+  return probe_int(site, TMT_DOM_I32, op, tmt_rt_rank_i64(lhs), tmt_rt_rank_i64(rhs), I32_MIN_RANK, I32_MAX_RANK,
                    rank_param_i32);
 }
 
 int tmt_rt_cmp_u32(uint32_t site, uint32_t lhs, uint32_t rhs, uint32_t op) {
-  return probe_int(site, op, lhs, rhs, 0u, UINT32_MAX, rank_param_u32);
+  return probe_int(site, TMT_DOM_U32, op, lhs, rhs, 0u, UINT32_MAX, rank_param_u32);
 }
 
 int tmt_rt_cmp_i64(uint32_t site, int64_t lhs, int64_t rhs, uint32_t op) {
-  return probe_int(site, op, tmt_rt_rank_i64(lhs), tmt_rt_rank_i64(rhs), 0u, UINT64_MAX, rank_param_i64);
+  return probe_int(site, TMT_DOM_I64, op, tmt_rt_rank_i64(lhs), tmt_rt_rank_i64(rhs), 0u, UINT64_MAX, rank_param_i64);
 }
 
 int tmt_rt_cmp_u64(uint32_t site, uint64_t lhs, uint64_t rhs, uint32_t op) {
-  return probe_int(site, op, lhs, rhs, 0u, UINT64_MAX, rank_param_u64);
+  return probe_int(site, TMT_DOM_U64, op, lhs, rhs, 0u, UINT64_MAX, rank_param_u64);
 }
 
 static int eval_f64(uint32_t op, double l, double r) {

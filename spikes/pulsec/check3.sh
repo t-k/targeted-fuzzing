@@ -4,13 +4,13 @@
 # (rule 1), `==`/`!=` the negation (rule 2).
 #
 #   sh spikes/pulsec/check3.sh [every-nth-site] [jobs]
-# Writes build/spikes/pulsec/check3/results.tsv and prints a summary.
+# Writes build/spikes/check3/results.tsv and prints a summary.
 . "$(dirname "$0")/../common.sh"
 
 STEP=${1:-8}
 JOBS=${2:-4}
 OUT="$BUILD_ROOT/pulsec"
-D="$OUT/check3"
+D="$BUILD_ROOT/check3"  # outside $OUT, which build.sh recreates
 rm -rf "$D"
 mkdir -p "$D"
 
