@@ -1,9 +1,10 @@
 #ifndef TF_I2S_H
 #define TF_I2S_H
 /*
- * Input-to-state mutation: write operand values observed at the target site over the bytes of
- * the other operand in the input. This C version comes from spike S4; the design (docs/design.md,
- * 4.5) replaces it with a Pulse implementation.
+ * Input-to-state mutation: write the nearest value that infects the target mutant (recorded by the
+ * runtime with each observation) over the bytes of the observed left operand in the input. This
+ * C version comes from spike S4; the design (docs/design.md, 4.5) replaces it with a Pulse
+ * implementation.
  */
 #include <stddef.h>
 #include <stdint.h>

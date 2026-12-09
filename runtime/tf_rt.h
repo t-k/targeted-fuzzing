@@ -26,6 +26,10 @@ int tf_rt_set_mutant(uint32_t site, uint32_t rule, uint32_t op_or_mode, uint64_t
 
 /* Sites whose branch distance is written to the libFuzzer counters in observe mode. */
 int tf_rt_add_target(uint32_t site);
+/* The mutant a target site is searched for. With it, the distance is measured to the set of left
+ * operands for which that mutant changes the comparison (fstar/TfInfect.fst); without it, to the
+ * right operand. Returns 0 when the site is not a target. */
+int tf_rt_set_target_mutant(uint32_t site, uint32_t rule, uint32_t op_or_mode, uint64_t param);
 void tf_rt_enable_feedback(bool on);
 
 /* Per-run results. tf_rt_begin_run clears them. */
@@ -36,9 +40,10 @@ bool tf_rt_infected(void);
 /* Best closeness seen at a target site in this run (0..64), or -1 when not reached. */
 int tf_rt_best_level(uint32_t site);
 
-/* Operand values seen at a target site in this run, as ranks, with the TMT domain. */
+/* Operand values seen at a target site in this run, as ranks, with the TMT domain, and the
+ * infecting left operand nearest to lhs (lhs itself when it infects or no mutant is set). */
 typedef struct {
-  uint64_t lhs_rank, rhs_rank;
+  uint64_t lhs_rank, rhs_rank, target_rank;
   uint32_t dom;
 } tf_obs;
 #define TF_MAX_OBS 32u

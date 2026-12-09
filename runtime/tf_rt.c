@@ -9,6 +9,7 @@
 
 #include <string.h>
 
+#include "TfInfect.h"
 #include "tmt_c_rt.h"
 
 /* libFuzzer's registration hooks, the ones a -fsanitize-coverage=inline-8bit-counters,pc-table
@@ -31,6 +32,13 @@ static uint32_t g_registered_sites = 0;
 
 static uint8_t g_slot_of_site[TMT_RT_MAX_SITES]; /* target slot + 1, 0 when not a target */
 static uint32_t g_target_count = 0;
+
+typedef struct {
+  bool set;
+  uint32_t rule, op_or_mode;
+  uint64_t param;
+} target_mutant;
+static target_mutant g_target_mutant[TF_MAX_TARGETS];
 
 static uint32_t g_run_gen = 1;
 static uint32_t g_reach_gen[TMT_RT_MAX_SITES];
@@ -90,6 +98,12 @@ int tf_rt_add_target(uint32_t site) {
   return 1;
 }
 
+int tf_rt_set_target_mutant(uint32_t site, uint32_t rule, uint32_t op_or_mode, uint64_t param) {
+  if (site >= TMT_RT_MAX_SITES || !g_slot_of_site[site]) return 0;
+  g_target_mutant[g_slot_of_site[site] - 1u] = (target_mutant){ true, rule, op_or_mode, param };
+  return 1;
+}
+
 void tf_rt_enable_feedback(bool on) { g_feedback = on; }
 
 void tf_rt_begin_run(void) {
@@ -134,27 +148,32 @@ static void note_reach(uint32_t site) {
   g_reach_count[site]++;
 }
 
-static unsigned closeness_log(uint64_t lr, uint64_t rr) {
-  uint64_t d = lr > rr ? lr - rr : rr - lr;
-  return d == 0 ? 64u : (unsigned)__builtin_clzll(d);
-}
-
-static unsigned closeness_hamming(uint64_t lr, uint64_t rr) {
-  return 64u - (unsigned)__builtin_popcountll(lr ^ rr);
-}
-
-static void feed_distance(uint32_t site, uint32_t dom, uint64_t lr, uint64_t rr) {
+/* Records the operands at a target site and writes the closeness to the counters. The distance
+ * is to the infection set of the target's mutant (TfInfect), or to rhs without a mutant. */
+static void feed_distance(uint32_t site, uint32_t dom, uint32_t op, uint64_t lr, uint64_t rr, uint64_t dmin,
+                          uint64_t dmax, uint64_t (*rank_param)(uint64_t)) {
   uint8_t slot1 = g_slot_of_site[site];
   if (!slot1) return;
   uint32_t slot = slot1 - 1u;
+  uint64_t target = rr, d;
+  const target_mutant *m = &g_target_mutant[slot];
+  if (m->set) {
+    TfInfect_ivs set = TfInfect_infect_set(m->rule, m->op_or_mode, op, rr, rank_param(m->param), dmin, dmax);
+    if (set.n == 0) return; /* this mutant cannot change the comparison for this rhs */
+    d = TfInfect_distance(lr, set);
+    target = TfInfect_nearest(lr, set);
+  } else {
+    d = lr > rr ? lr - rr : rr - lr;
+  }
   uint32_t n = g_obs_count[slot];
   bool seen = false;
   for (uint32_t i = 0; i < n && !seen; i++) seen = g_obs[slot][i].lhs_rank == lr && g_obs[slot][i].rhs_rank == rr;
   if (!seen && n < TF_MAX_OBS) {
-    g_obs[slot][n] = (tf_obs){ lr, rr, dom };
+    g_obs[slot][n] = (tf_obs){ lr, rr, target, dom };
     g_obs_count[slot] = n + 1u;
   }
-  unsigned lg = closeness_log(lr, rr), hm = closeness_hamming(lr, rr);
+  unsigned lg = d == 0 ? 64u : (unsigned)__builtin_clzll(d);
+  unsigned hm = 64u - (unsigned)__builtin_popcountll(lr ^ target);
   if ((int)lg > g_best_level[slot]) g_best_level[slot] = (int8_t)lg;
   if (!g_feedback) return;
   g_counters[(slot * TF_BANKS + 0u) * TF_LEVELS + lg] = 1;
@@ -202,7 +221,7 @@ static int probe_int(uint32_t site, uint32_t dom, uint32_t op, uint64_t lr, uint
   if (g_mode == MODE_OFF) return orig;
   note_reach(site);
   if (g_mode == MODE_OBSERVE) {
-    if (site < TMT_RT_MAX_SITES) feed_distance(site, dom, lr, rr);
+    if (site < TMT_RT_MAX_SITES) feed_distance(site, dom, op, lr, rr, dmin, dmax, rank_param);
     return orig;
   }
   if (site != g_mutant.site_id) return orig;

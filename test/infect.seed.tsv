@@ -1,0 +1,7 @@
+Rule	Op	Domain	YPos	ParamPos
+margin_minus	lt	u64	min	none
+margin_plus	gt	i32	max	none
+boundary	lt	i32	mid	none
+threshold	ge	u32	mid	below1
+threshold	eq	i64	mid	above1
+negation	ne	u64	max	none

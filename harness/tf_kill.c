@@ -47,7 +47,8 @@ int LLVMFuzzerInitialize(int *argc, char ***argv) {
   g_param = env_u64("TF_PARAM", 0, 16);
   g_i2s = env_u64("TF_I2S", 0, 10) == 1;
   g_orig_only = env_u64("TF_ORIG_ONLY", 0, 10) == 1;
-  if (!tf_rt_add_target(g_site) || !tf_rt_set_mutant(g_site, g_rule, g_op, g_param)) {
+  if (!tf_rt_add_target(g_site) || !tf_rt_set_target_mutant(g_site, g_rule, g_op, g_param) ||
+      !tf_rt_set_mutant(g_site, g_rule, g_op, g_param)) {
     fprintf(stderr, "TF: bad mutant site=%u rule=%u\n", g_site, g_rule);
     abort();
   }

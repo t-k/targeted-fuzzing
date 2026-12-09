@@ -1,0 +1,12 @@
+# Infection-set cross-check (test/test_infect.c): which mutant, operator, domain and operand
+# positions the extracted TfInfect set is compared with the runtime on.
+Rule:     boundary, negation, threshold, margin_minus, margin_plus
+Op:       lt, le, gt, ge, eq, ne
+Domain:   i32, u32, i64, u64
+YPos:     min, min1, mid, max1, max
+ParamPos: none, below1, above1, equal, far
+
+IF [Rule] = "boundary" THEN [Op] IN {"lt", "le", "gt", "ge"};
+IF [Rule] = "threshold" THEN [ParamPos] <> "none" ELSE [ParamPos] = "none";
+IF [Rule] = "threshold" AND [YPos] = "min" THEN [ParamPos] <> "below1";
+IF [Rule] = "threshold" AND [YPos] = "max" THEN [ParamPos] <> "above1";

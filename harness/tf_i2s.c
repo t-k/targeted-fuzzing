@@ -96,12 +96,12 @@ size_t tf_i2s_mutate(uint8_t *data, size_t size, size_t max_size, unsigned seed)
   const tf_obs *o = &e->obs[(seed >> 8) % e->n];
   unsigned w = 8;
   uint64_t lhs = raw_value(o->lhs_rank, o->dom, &w), rhs = raw_value(o->rhs_rank, o->dom, &w);
-  /* Boundary and negation mutants change the result when lhs == rhs; margin and threshold
-   * mutants when lhs is one away from rhs. So the target is the other operand, or one off. */
-  bool swap = seed & 1u;
-  uint64_t from = swap ? rhs : lhs, other = swap ? lhs : rhs;
-  static const int64_t deltas[] = { 0, -1, 1 };
-  uint64_t to = other + (uint64_t)deltas[((seed >> 1) & 3u) % 3u];
+  uint64_t target = raw_value(o->target_rank, o->dom, &w);
+  /* Mostly write the nearest infecting value (fstar/TfInfect.fst) over the left operand; else
+   * copy the left operand over the right one, which infects boundary mutants from that side. */
+  bool from_rhs = (seed & 3u) == 3u;
+  uint64_t from = from_rhs ? rhs : lhs, to = from_rhs ? lhs : target;
+  if (from == to) return 0;
   size_t start = size ? (seed >> 12) % size : 0;
   static const unsigned widths[] = { 1, 2, 4, 8 };
   for (unsigned i = 0; i < 4; i++) {
