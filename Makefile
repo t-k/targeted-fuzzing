@@ -3,9 +3,9 @@ CC ?= /usr/bin/clang
 RT := build/eval/tmt-c/src/src/runtime
 SAN := -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
-.PHONY: test verify-fstar verify-pict stage-tmtc all
+.PHONY: test verify-fstar verify-pict verify-tla stage-tmtc all
 
-all: verify-fstar verify-pict test
+all: verify-fstar verify-pict verify-tla test
 
 stage-tmtc:
 	@test -f $(RT)/tmt_c_rt.h || sh eval/stage.sh
@@ -25,3 +25,8 @@ verify-fstar: stage-tmtc
 verify-pict:
 	pict test/infect.pict /o:3 /e:test/infect.seed.tsv | cmp -s - test/infect.tsv || { echo "test/infect.tsv is stale" >&2; exit 1; }
 	pict-check test/infect.pict test/infect.seed.tsv test/infect.tsv
+
+# The campaign controller model (docs/design.md 4.8), and broken variants that it must reject.
+verify-tla:
+	cd tla && tla2tools -workers 4 -metadir $(CURDIR)/build/tla-states TfCampaign.tla -config TfCampaign.cfg | grep -q 'No error has been found'
+	sh tla/check-mutants.sh
