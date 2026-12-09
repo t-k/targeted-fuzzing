@@ -40,3 +40,22 @@ Outputs go to `build/spikes/`.
 - S2: libFuzzer loaded the runtime's 2080 counters as a second module. Two chained 64-bit equalities were found in 5 of 5 trials with distance written to the counters (1.04M to 1.81M executions) and in 0 of 5 without (3M each). Plain libFuzzer with its comparison tracing and `-use_value_profile=1` found it in 15k to 337k executions, because it writes compared constants into the input; distance alone does not beat it.
 - S3: 1289 comparison mutants of `lowering.c` over 3056 seeds, one forked child per mutant, switched on and then off inside that child. Originals were deterministic and matched after switching back in every child. 345 mutants were unreached, 245 reached but never changed their comparison, 150 changed it without changing the output, 493 changed the output, 47 stopped in ASan or UBSan and 9 ran past 60 s.
 - S4 (`pulsec/kill.c`, `pulsec/s4.sh`): kill search for five mutants that only one or two seeds killed in S3, with those seeds left out; 5 trials of up to 300 s or 2M executions per variant. `byte < 32` (L710): plain 2/5, distance 2/5, distance with input-to-state 5/5 at 8k to 12k executions. `digit >= base` (L332): 3/5 for every variant. `at - whole > 16` (L695): plain 3/5, distance 1/5, distance with input-to-state 0/5. L331 and L2097: no variant killed them; L331 had its comparison changed hundreds of times without the output changing. Input-to-state helps where the input byte is compared directly; distance alone did not help, the site was reached in about 0.1% of executions, and an infection often did not reach the output.
+
+## S5: CBMC equivalence triage of one function (2026-12-10)
+
+`spikes/cbmc-triage/`: `triage_write_bytes.c` includes the tmt-cc instrumented `lowering.c` with a CBMC model of the probe runtime (`tf_cbmc_rt.h`), runs `write_bytes` twice from the same symbolic writer state (capacity at most 4, at most 4 bytes written), first with the mutant off and then on, and asserts that the two writers agree.
+
+| Mutant | Result | Reading |
+|---|---|---|
+| site 1 `size > limit - length` to `>=` | differs | fails exactly at the limit |
+| site 2 `end > capacity` to `>=` | differs in `capacity` only | same bytes; only the internal capacity grows earlier |
+| site 3 `capacity > limit` to `>=` | equivalent | at equality both set `capacity = limit` |
+| site 4 `capacity < end` to `<=` | equivalent | at equality both set `capacity = end`; S4 had already suspected it |
+
+Each run takes about 1 s.
+
+Lessons:
+
+- The environment must be the same in both runs. CBMC's `realloc` fails nondeterministically and independently per call, so the first attempt reported spurious differences (one run's `realloc` failed, the other's did not). The model makes allocation always succeed, as in the fuzzer's runs.
+- What counts as observable decides the verdict. Site 2 differs only in internal state that the output never shows. Triage needs, per target, a projection of the state to compare (the analogue of `tf_target_observe`), or a harness over a longer call sequence that ends in the output.
+- Name nondeterministic functions `nondet_*`; other bodyless functions are reported as `no body` failures.
