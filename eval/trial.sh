@@ -45,7 +45,14 @@ while IFS="$(printf '\t')" read -r id site rule op param leave label; do
   case $id in ''|'#'*) continue ;; esac
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$site" "$rule" "$op" "$param" "$label" >"$D/target.$n"
   echo "$leave" | tr ',' '\n' | grep -v '^-*$' | awk '{ print $1 + 1 }' >"$D/leave.$n" || true
-  awk 'NR == FNR { skip[$1] = 1; next } !(FNR in skip)' "$D/leave.$n" "$OUT/seeds/$H.list" >"$D/seeds.$n"
+  # Not NR == FNR: with nothing to leave out the first file is empty, and the seed list itself
+  # would be read as the indexes to skip (every hard and infection trial ran without seeds).
+  awk 'FILENAME == ARGV[1] { skip[$1] = 1; next } !(FNR in skip)' "$D/leave.$n" "$OUT/seeds/$H.list" >"$D/seeds.$n"
+  kept=$(wc -l <"$D/seeds.$n") left=$(grep -c . "$D/leave.$n" || true)
+  if [ "$kept" -ne $(($(wc -l <"$OUT/seeds/$H.list") - left)) ]; then
+    echo "trial.sh: target $n keeps $kept seeds, expected all but $left" >&2
+    exit 1
+  fi
   paste -sd, "$D/seeds.$n" >"$D/seeds.$n.csv"
   mkdir -p "$D/corpus.$n"
   i=0
