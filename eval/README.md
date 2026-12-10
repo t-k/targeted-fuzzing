@@ -37,6 +37,14 @@ python3 eval/report.py results/pulsec/b1-killable/trials.tsv lf_plain
 
 - Site IDs come from the order in which `eval/build.sh` compiles the instrumented sources; every
   flavor compiles them in the same order and the script checks that the site tables agree.
+  Each source's first ID is recorded in `results/<target>/site-bases.tsv` (it comes back with
+  `--harvest`; `build/` does not). With a record that matches the tmt-cc commit, the flags and the
+  sources, the sources compile in parallel, each from its recorded ID, and the result is checked
+  against the record; on a difference the flavor is compiled again one source after another.
+  Measured on 2026-12-10 (8 CPUs, busy host): pulsec lf+afl 263 s to 124 s, fireemu-fstar lf 286 s
+  to 162 s, with identical site tables and mutant lists.
+- The kill search keeps the inputs it ran in `history.bin` (harness/tf_history.c); `eval/trial.sh`
+  replays them to classify a kill that depends on earlier inputs as `stateful`.
 - Mutants are TMT-C's own list (`tmtc list`) joined with the site table by file, line and column
   (`eval/mutants.py`). Only probe-eligible mutants are used.
 - The killable set is chosen from mutants that the target's own seeds kill. This favours

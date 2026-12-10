@@ -54,8 +54,41 @@ is_instrumented() {
   return 1
 }
 
-# compile_lib <flavor> <cc> <flags>: every library source, probes on TF_INSTRUMENT, sequentially
-# (site IDs are handed out in compile order).
+# Site IDs are handed out in compile order (tmt-cc reserves them from a counter in the work dir),
+# so the instrumented sources were compiled one after another. Their first IDs are recorded in
+# results/<target>/site-bases.tsv (it comes back from the sandbox with the results), keyed by the
+# tmt-cc commit, the flags and the instrumented sources. With a matching record every source
+# compiles at once, each in its own work dir whose counter starts at the recorded ID; the site
+# table is then checked against the record (same first ID and count per source), and on any
+# difference the flavor is compiled again one after another. Before: pulsec lf took 117 s, 70 s
+# of them in tmt-cc on three sources in a row.
+BASES="$ROOT/results/$T/site-bases.tsv"
+bases_key() {
+  {
+    cat "$TMTC/src/.commit"
+    echo "$TF_CFLAGS $TF_CPPFLAGS $TF_INSTRUMENT"
+    for f in $TF_INSTRUMENT; do sha256sum "$f"; done
+  } | sha256sum | cut -c1-16
+}
+
+lib_obj() { echo "$1/$(echo "$2" | tr '/' '_' | sed 's/\.c$//').o"; }
+
+# collect_sites <work> <flavor>: the SITE2 rows of every instrumented source, by ID.
+collect_sites() {
+  find "$1" -name '*.sites.tsv' -path '*/objs/*' | xargs cat | awk -F'\t' '$1 == "SITE2"' | sort -t "$(printf '\t')" -k2,2n \
+    >"$TF_OUT/sites-$2.tsv"
+}
+
+# bases_match <flavor>: every source's sites start at its recorded ID and number as recorded (a
+# source without sites has no rows).
+bases_match() {
+  awk -F'\t' 'NR == FNR { if ($1 !~ /^#/) { base[$1] = $2; count[$1] = $3 } next }
+    { f = $21; n[f]++; if (!(f in lo) || $2 < lo[f]) lo[f] = $2 }
+    END { for (f in base) if (count[f] > 0 && (lo[f] != base[f] || n[f] != count[f])) exit 1
+          for (f in n) if (!(f in base)) exit 1 }' "$BASES" "$TF_OUT/sites-$1.tsv"
+}
+
+# compile_lib <flavor> <cc> <flags>: every library source, probes on TF_INSTRUMENT.
 compile_lib() {
   fl=$1 cc=$2
   shift 2
@@ -64,19 +97,63 @@ compile_lib() {
   rm -rf "$obj" "$work"
   mkdir -p "$obj" "$work"
   for i in $TF_INSTRUMENT; do printf 'I\t%s\n' "$i"; done >"$work/targets.tsv"
+  key=$(bases_key)
+  if [ -f "$BASES" ] && [ "$(head -n 1 "$BASES")" = "# $key" ]; then
+    k=0
+    for f in $LIB_SRCS; do
+      o=$(lib_obj "$obj" "$f")
+      (
+        if is_instrumented "$f"; then
+          w="$work/f$k"
+          mkdir -p "$w"
+          cp "$work/targets.tsv" "$w/targets.tsv"
+          awk -F'\t' -v f="$f" '$1 == f { print $2 }' "$BASES" >"$w/site_counter.dat"
+          # shellcheck disable=SC2086
+          env TMT_WORK_DIR="$w" TMT_PROJECT_ROOT="$SRC" TMT_RUNTIME_DIR="$RT" TMT_TARGETS_FILE="$w/targets.tsv" \
+            TMT_REAL_CC="$cc" "$TMT_CC" "$@" $TF_CFLAGS $TF_CPPFLAGS -c "$f" -o "$o"
+        else
+          # shellcheck disable=SC2086
+          "$cc" "$@" $TF_CFLAGS $TF_CPPFLAGS -c "$f" -o "$o"
+        fi
+        echo $? >"$o.rc"
+      ) &
+      k=$((k + 1))
+      # At most JOBS at a time, in batches (POSIX sh has no wait -n).
+      [ $((k % JOBS)) -ne 0 ] || wait
+    done
+    wait
+    for f in $LIB_SRCS; do
+      o=$(lib_obj "$obj" "$f")
+      [ "$(cat "$o.rc")" = 0 ] || { echo "compile failed: $f" >&2; exit 1; }
+      rm -f "$o.rc"
+      echo "$o"
+    done >"$obj.list"
+    collect_sites "$work" "$fl"
+    if bases_match "$fl"; then return 0; fi
+    echo "site IDs differ from $BASES: compiling $fl one source after another" >&2
+    rm -rf "$obj" "$work"
+    mkdir -p "$obj" "$work"
+    for i in $TF_INSTRUMENT; do printf 'I\t%s\n' "$i"; done >"$work/targets.tsv"
+  fi
+  : >"$work/bases.tsv"
   for f in $LIB_SRCS; do
-    o="$obj/$(echo "$f" | tr '/' '_' | sed 's/\.c$//').o"
+    o=$(lib_obj "$obj" "$f")
     if is_instrumented "$f"; then
+      first=$(cat "$work/site_counter.dat" 2>/dev/null || echo 0)
       # shellcheck disable=SC2086
       env TMT_WORK_DIR="$work" TMT_PROJECT_ROOT="$SRC" TMT_RUNTIME_DIR="$RT" TMT_TARGETS_FILE="$work/targets.tsv" \
         TMT_REAL_CC="$cc" "$TMT_CC" "$@" $TF_CFLAGS $TF_CPPFLAGS -c "$f" -o "$o"
+      next=$(cat "$work/site_counter.dat" 2>/dev/null || echo 0)
+      printf '%s\t%s\t%s\n' "$f" "$first" $((next - first)) >>"$work/bases.tsv"
     else
       # shellcheck disable=SC2086
       "$cc" "$@" $TF_CFLAGS $TF_CPPFLAGS -c "$f" -o "$o"
     fi
     echo "$o"
   done >"$obj.list"
-  find "$work" -name '*.sites.tsv' -path '*/objs/*' | sort | xargs cat | awk -F'\t' '$1 == "SITE2"' >"$TF_OUT/sites-$fl.tsv"
+  collect_sites "$work" "$fl"
+  mkdir -p "$(dirname "$BASES")"
+  { echo "# $key"; cat "$work/bases.tsv"; } >"$BASES"
 }
 
 # compile_tf <flavor> <cc> <flags>: our runtime and harness pieces. Not coverage-instrumented, so
@@ -167,11 +244,19 @@ if echo " $FLAVORS " | grep -q ' lf '; then
   rm -rf "$obj"
   mkdir -p "$obj"
   BASE="-g -O1 -fno-omit-frame-pointer -fno-sanitize-recover=undefined -ftrivial-auto-var-init=pattern -fsanitize=fuzzer,address,undefined"
+  k=0
   # TF_PLAIN_SRCS: sources only this build needs, which the probe runtime provides to the others
   # (targeted-mutation-c's own code calls the runtime's rank functions).
   for f in $LIB_SRCS ${TF_PLAIN_SRCS:-}; do
     # shellcheck disable=SC2086
-    clang $BASE $TF_CFLAGS $TF_CPPFLAGS -c "$f" -o "$obj/$(echo "$f" | tr '/' '_' | sed 's/\.c$//').o"
+    (clang $BASE $TF_CFLAGS $TF_CPPFLAGS -c "$f" -o "$(lib_obj "$obj" "$f")"; echo $? >"$(lib_obj "$obj" "$f").rc") &
+    k=$((k + 1))
+    [ $((k % JOBS)) -ne 0 ] || wait
+  done
+  wait
+  for f in $LIB_SRCS ${TF_PLAIN_SRCS:-}; do
+    [ "$(cat "$(lib_obj "$obj" "$f").rc")" = 0 ] || { echo "compile failed: $f" >&2; exit 1; }
+    rm -f "$(lib_obj "$obj" "$f").rc"
   done
   for h in $TF_HARNESSES; do
     "tf_harness_$h"
