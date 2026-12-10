@@ -71,6 +71,7 @@ Outcomes:
 A mutant that is locally distinguishable can still be globally equivalent, because callers may never produce the distinguishing state. So triage only orders targets and never removes one, except for an equivalence candidate with complete bounds.
 
 - Implementation: the product harness includes the tmt-cc instrumented translation unit and links the fuzzer's own probe runtime (`runtime/tf_rt.c`). The original run has the runtime off; the mutant run sets the mutant with `tf_rt_set_mutant`. The mutant semantics are therefore the fuzzer's by construction, and no separate model of the mutant needs to be generated or verified (spike S6). Function preconditions come from PAL contracts where the code has them; otherwise the entry state is unconstrained within the bounds, which can only add spurious "differs" verdicts, never spurious equivalences. CBMC is TCB.
+- Scope: triage is local to one function. A harness over a whole entry point does not scale: `tmt_fast_strip_module` with a 3-byte symbolic source did not finish building its formula in 10 minutes, and a 39-byte seed with only 2 symbolic bytes did not finish in 15 (spike S7; the concrete seed alone takes 25 s). Functions taking large parser states (`fs_t`, `lowering`) need an entry-state builder before they can be triaged; in pulsec about half of the survivors are in functions whose arguments are scalars, byte arrays with a length or the input tape, which a generator can build directly.
 - Every harness first runs a reachability check (an `assert(0)` that must fail), and a verdict counts only when the equality assertion is the sole failure: in S6, an under-unwound constructor loop in the runtime made every check pass vacuously.
 
 ### 4.3 Local goals from counterexamples
@@ -136,6 +137,10 @@ A mutant is killed when, for the same input, any of these differs between the or
 An input that makes the original run fail is a real bug report, not a kill. It is minimized and reported first.
 
 Harnesses must be deterministic and must not keep state between runs, because each input runs twice in one process. Ingest checks this by running each seed twice with mutants off and comparing digests (as S3 did).
+
+The output digest comes from a per-target output adapter (`targets/<target>/observe.c`, compiled once per harness with `TF_HARNESS_<NAME>`), which repeats the harness's library calls and folds every result the calls return. The existing harnesses only check properties, so without an adapter a mutant can be killed only by a property, a crash, a timeout or a sanitizer. Until 2026-12-10 only pulsec had an adapter, and it left out two of the three components the harness calls (fast-strip and dts), where the largest numbers of survivors were. An adapter may call more of the library than the harness does (pulsetok's encodes with the loaded vocabulary), and must leave out anything time- or randomness-derived (fireemu-fstar's services generate IDs).
+
+Oracle gaps are detected rather than assumed away: a survivor that the survey shows infected on many seeds and that triage (4.2) shows locally distinguishable is a candidate for an output the adapter does not report. That is how the pulsec gap was found (spike S6: `lead < 0x80` to `>= 0x80` in the UTF-8 check, infected on 94 seeds, never killed).
 
 ### 4.8 Campaign controller
 
