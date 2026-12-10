@@ -80,7 +80,9 @@ void tf_rt_set_observe_site(uint32_t site) {
 }
 
 int tf_rt_set_mutant(uint32_t site, uint32_t rule, uint32_t op_or_mode, uint64_t param) {
-  if (site >= TMT_RT_MAX_SITES || rule < TMT_RULE_CMP_BOUNDARY || rule > TMT_RULE_PR_REVERT) return 0;
+  if (site >= TMT_RT_MAX_SITES || ((rule < TMT_RULE_CMP_BOUNDARY || rule > TMT_RULE_PR_REVERT) && rule != TF_RULE_FLIP)) {
+    return 0;
+  }
   memset(&g_mutant, 0, sizeof g_mutant);
   g_mutant.active = 1;
   g_mutant.site_id = site;
@@ -210,6 +212,12 @@ static int mutant_result(uint32_t op, uint64_t lr, uint64_t rr, uint64_t dmin, u
   }
 }
 
+/* TF_RULE_FLIP at the active site: call after note_reach, so the reach count is this evaluation's index. */
+static int flip_result(uint32_t site, int orig) {
+  uint64_t k = g_mutant.param_u64;
+  return k == 0u || g_reach_count[site] == k ? !orig : orig;
+}
+
 static uint64_t rank_param_i32(uint64_t p) { return tmt_rt_rank_i64((int64_t)(int32_t)(int64_t)p); }
 static uint64_t rank_param_i64(uint64_t p) { return tmt_rt_rank_i64((int64_t)p); }
 static uint64_t rank_param_u32(uint64_t p) { return (uint64_t)(uint32_t)p; }
@@ -225,7 +233,7 @@ static int probe_int(uint32_t site, uint32_t dom, uint32_t op, uint64_t lr, uint
     return orig;
   }
   if (site != g_mutant.site_id) return orig;
-  int res = mutant_result(op, lr, rr, dmin, dmax, rank_param, orig);
+  int res = g_mutant.rule == TF_RULE_FLIP ? flip_result(site, orig) : mutant_result(op, lr, rr, dmin, dmax, rank_param, orig);
   if (res != orig) g_infected = true;
   return res;
 }
@@ -268,7 +276,9 @@ int tmt_rt_cmp_f64(uint32_t site, double lhs, double rhs, uint32_t op) {
   note_reach(site);
   if (g_mode != MODE_MUTANT || site != g_mutant.site_id) return orig;
   int res = orig;
-  if (g_mutant.rule == TMT_RULE_CMP_BOUNDARY || g_mutant.rule == TMT_RULE_CMP_NEGATION) {
+  if (g_mutant.rule == TF_RULE_FLIP) {
+    res = flip_result(site, orig);
+  } else if (g_mutant.rule == TMT_RULE_CMP_BOUNDARY || g_mutant.rule == TMT_RULE_CMP_NEGATION) {
     res = eval_f64(g_mutant.op_or_mode, lhs, rhs);
   }
   if (res != orig) g_infected = true;
@@ -281,7 +291,8 @@ int tmt_rt_cmp_ptr(uint32_t site, const void *lhs, const void *rhs, uint32_t op)
   note_reach(site);
   if (g_mode != MODE_MUTANT || site != g_mutant.site_id) return orig;
   int res = orig;
-  if (g_mutant.rule == TMT_RULE_CMP_NEGATION) res = !orig;
+  if (g_mutant.rule == TF_RULE_FLIP) res = flip_result(site, orig);
+  else if (g_mutant.rule == TMT_RULE_CMP_NEGATION) res = !orig;
   if (res != orig) g_infected = true;
   return res;
 }
@@ -289,7 +300,7 @@ int tmt_rt_cmp_ptr(uint32_t site, const void *lhs, const void *rhs, uint32_t op)
 uint32_t tmt_rt_logic_mode(uint32_t site) {
   if (g_mode == MODE_OFF) return 0u;
   note_reach(site);
-  if (g_mode != MODE_MUTANT || site != g_mutant.site_id) return 0u;
+  if (g_mode != MODE_MUTANT || site != g_mutant.site_id || g_mutant.rule == TF_RULE_FLIP) return 0u;
   /* A logical mutant always takes effect when reached; whether the result changes is decided
    * by the instrumented expression, which this runtime does not see. */
   g_infected = true;

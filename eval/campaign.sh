@@ -7,6 +7,9 @@
 #   sh eval/campaign.sh trials <target> <harness> <set> <max> <run name> [variants]
 #       lf, afl and cmplog builds, eval/select.py over results/<target>/survey-<harness>.tsv, and
 #       eval/trial.sh (TRIALS, RUNS, SECS, JOBS apply)
+#   sh eval/campaign.sh flips <target> [harness...]
+#       lf build, flip pseudo-mutants (eval/flips.py) at the sites of each harness's survivors,
+#       their survey (results/<target>/flip-<harness>.tsv) and eval/flips_report.py
 set -eu
 ROOT=$(pwd)
 mode=$1
@@ -41,5 +44,18 @@ case $mode in
     sh "$ROOT/eval/trial.sh" "$t" "$h" "$ROOT/results/$t/$run/selected.tsv" "$run" "$@"
     python3 "$ROOT/eval/report.py" "$ROOT/results/$t/$run/trials.tsv" lf_plain >"$ROOT/results/$t/$run/report.txt"
     ;;
-  *) echo "usage: campaign.sh survey|trials ..." >&2; exit 2 ;;
+  flips)
+    t=$1
+    shift
+    . "$ROOT/targets/$t/target.sh"
+    build "$t" lf
+    for h in ${*:-$TF_HARNESSES}; do
+      python3 "$ROOT/eval/flips.py" "$ROOT/results/$t/survey-$h.tsv" >"$ROOT/results/$t/flips-$h.tsv"
+      log "flips $t $h: $(wc -l <"$ROOT/results/$t/flips-$h.tsv") pseudo-mutants"
+      MUTANTS="$ROOT/results/$t/flips-$h.tsv" NAME=flip sh "$ROOT/eval/survey.sh" "$t" "$h"
+      python3 "$ROOT/eval/flips_report.py" "$ROOT/results/$t/survey-$h.tsv" "$ROOT/results/$t/flip-$h.tsv" \
+        >"$ROOT/results/$t/flips-report-$h.txt"
+    done
+    ;;
+  *) echo "usage: campaign.sh survey|trials|flips ..." >&2; exit 2 ;;
 esac

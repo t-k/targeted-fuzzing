@@ -4,6 +4,7 @@ RT := build/eval/tmt-c/src/src/runtime
 # The sandbox's clone carries the host's build/, so binaries are kept per platform.
 PLAT := $(shell uname -sm | tr ' ' -)
 INFECT := build/$(PLAT)/test_infect
+FLIP := build/$(PLAT)/test_flip
 SAN := -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
 .PHONY: test verify-fstar verify-pict verify-tla stage-tmtc all
@@ -18,8 +19,14 @@ $(INFECT): test/test_infect.c runtime/tf_rt.c runtime/tf_rt.h runtime/generated/
 	$(CC) $(SAN) -Iruntime -Iruntime/generated -I$(RT) test/test_infect.c runtime/generated/TfInfect.c runtime/tf_rt.c \
 	  $(RT)/tmt_c_rt_core.c -o $@
 
-test: $(INFECT) | stage-tmtc
+$(FLIP): test/test_flip.c runtime/tf_rt.c runtime/tf_rt.h runtime/generated/TfInfect.c | stage-tmtc
+	@mkdir -p build/$(PLAT)
+	$(CC) $(SAN) -Iruntime -Iruntime/generated -I$(RT) test/test_flip.c runtime/generated/TfInfect.c runtime/tf_rt.c \
+	  $(RT)/tmt_c_rt_core.c -o $@
+
+test: $(INFECT) $(FLIP) | stage-tmtc
 	./$(INFECT) test/infect.tsv
+	./$(FLIP)
 	sh test/test_survey_watchdog.sh
 	sh test/test_survey_retry.sh
 	sh test/test_survey_timeout_cap.sh

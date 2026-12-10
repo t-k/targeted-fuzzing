@@ -24,6 +24,15 @@ void tf_rt_set_observe_site(uint32_t site);
 /* One site evaluates its mutant; every other site the original. Returns 0 on a bad rule. */
 int tf_rt_set_mutant(uint32_t site, uint32_t rule, uint32_t op_or_mode, uint64_t param);
 
+/* A pseudo rule for tf_rt_set_mutant: the comparison at the site gives the opposite of the
+ * original result at its param-th evaluation in the run (1-based), or at every evaluation when
+ * param is 0. op_or_mode is ignored. Any comparison mutant that changes the result at a set of
+ * evaluations behaves like flipping exactly those, so whether a flip changes the output bounds
+ * whether any mutant of the site can be killed through those evaluations: it separates "no input
+ * changes the comparison" (infection) from "the change does not reach the output" (propagation,
+ * oracle). Logical-operator sites are not flipped. */
+#define TF_RULE_FLIP 100u
+
 /* Sites whose branch distance is written to the libFuzzer counters in observe mode. */
 int tf_rt_add_target(uint32_t site);
 /* The mutant a target site is searched for. With it, the distance is measured to the set of left

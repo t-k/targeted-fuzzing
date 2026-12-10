@@ -5,7 +5,8 @@
 #   sh eval/survey.sh <target> [harness...]
 #
 # Writes results/<target>/survey-<harness>.tsv (outside build/, so `sbx vault --harvest` brings it
-# back) and a summary on stderr. MUTANTS overrides the mutant list (default: out/mutants.tsv).
+# back) and a summary on stderr. MUTANTS overrides the mutant list (default: out/mutants.tsv), and
+# NAME the output name (default survey: results/<target>/<NAME>-<harness>.tsv).
 # Mutants killed only by a timeout are run again with a longer timeout, because the host may be
 # loaded; each such retry is capped at RETRY_CAP seconds (default 600).
 #
@@ -28,6 +29,7 @@ SEED_TIMEOUT=${SEED_TIMEOUT:-10}
 RETRY_CAP=${RETRY_CAP:-600}
 MAX_TIMEOUTS=${MAX_TIMEOUTS:-3}
 MUTANTS=${MUTANTS:-$OUT/mutants.tsv}
+NAME=${NAME:-survey}
 mkdir -p "$RES"
 # max_malloc_fill_size: fresh heap blocks up to 1 MiB are filled (0xbe), not left with what earlier inputs wrote.
 export ASAN_OPTIONS="exitcode=86:detect_leaks=0:allocator_may_return_null=1:max_malloc_fill_size=1048576:handle_abort=0:symbolize=0"
@@ -35,7 +37,7 @@ export UBSAN_OPTIONS="exitcode=87:halt_on_error=1:print_stacktrace=0"
 
 for h in $HARNESSES; do
   bin="$OUT/tf_survey_$h"
-  work="$OUT/survey-$h"
+  work="$OUT/$NAME-$h"
   rm -rf "$work"
   mkdir -p "$work"
   start=$(date +%s)
@@ -91,7 +93,7 @@ for h in $HARNESSES; do
       $1 == "# truncated" { if (!($2 in retry)) print; next }
       /^#/ { next }
       { print ($1 in retry) ? retry[$1] : $0; if (($1 in retry) && ($1 in tr)) print "# truncated\t" $1 }' "$work/out.retry" -
-  } >"$RES/survey-$h.tsv"
+  } >"$RES/$NAME-$h.tsv"
   awk -F'\t' -v h="$h" -v secs=$(( $(date +%s) - start )) '
     /^# truncated/ { trunc++; next }
     /^#/ { next }
@@ -102,5 +104,5 @@ for h in $HARNESSES; do
     $8 == 0 { inf++; next }
     { killed++; if ($8 <= 2) few++ }
     END { printf "%s: %d of %d mutants in %d s: unreached %d, reached not infected %d, infected not killed %d, killed %d (by <= 2 seeds %d, truncated after %d timeouts %d), errors %d\n",
-          h, n, total, secs, unreached, noinf, inf, killed, few, maxt, trunc, err }' total="$(grep -vc '^#' "$MUTANTS")" maxt="$MAX_TIMEOUTS" "$RES/survey-$h.tsv" >&2
+          h, n, total, secs, unreached, noinf, inf, killed, few, maxt, trunc, err }' total="$(grep -vc '^#' "$MUTANTS")" maxt="$MAX_TIMEOUTS" "$RES/$NAME-$h.tsv" >&2
 done
