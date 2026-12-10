@@ -2,7 +2,7 @@
  * Survey: run every seed against every mutant of a target, with each mutant switched on inside
  * the same process as the original, and classify the mutants. Generalized from spike S3.
  *
- *   tf_survey [-t <seconds per seed>] [-s K/N] <mutants.tsv> <seed-list>
+ *   tf_survey [-t <seconds per seed>] [-T <max timeouts>] [-s K/N] <mutants.tsv> <seed-list>
  *
  * mutants.tsv: "<id>\t<site>\t<rule>\t<op_or_mode>\t<param hex>\t<label>" per line ("#" comments).
  * seed-list:   one seed path per line.
@@ -13,7 +13,9 @@
  *
  * Every pass runs in a forked child. When the child dies on a seed (a sanitizer report, a failed
  * property check, a timeout), the parent records that seed and starts a new child at the next one,
- * so every seed is counted for every mutant.
+ * so every seed is counted for every mutant. The exception: after -T timeouts (default 3, 0: no
+ * limit) a mutant's pass stops, since a mutant that hangs on every seed would otherwise take seeds
+ * x timeout; its line is followed by "# truncated\t<id>", and its counts are lower bounds.
  *
  * Output, one TSV line per mutant (shard K of N takes every N-th mutant from K-1):
  *   id, site, rule, op_or_mode, param, reached, infected, killed (total), by output, by crash,
@@ -68,6 +70,7 @@ typedef struct {
   size_t reached, infected, killed[KILL_KINDS];
   size_t first_kill[3];
   size_t nkills_listed;
+  bool truncated; /* stopped after g_max_timeouts timeouts: the counts are lower bounds */
 } pass_state;
 
 static seed_input *g_seeds;
@@ -76,6 +79,7 @@ static uint8_t *g_status;
 static uint8_t *g_reached_site; /* shared: sites any seed reached, written by the original pass */
 static size_t g_nseeds;
 static unsigned g_seed_timeout = 10;
+static size_t g_max_timeouts = 3;
 static pass_state *g_pass;
 
 static bool read_file(const char *path, seed_input *s) {
@@ -213,7 +217,13 @@ static int run_pass(const mutant_line *m) {
        * loaded host; survey.sh reruns timeouts.) */
       g_pass->reached++;
       g_pass->infected++;
-      note_kill(kind_of_status(status, watchdog), at);
+      int kind = kind_of_status(status, watchdog);
+      note_kill(kind, at);
+      /* A mutant that hangs on every seed would take seeds x timeout: its kill is established. */
+      if (kind == KILL_TIMEOUT && g_max_timeouts && g_pass->killed[KILL_TIMEOUT] >= g_max_timeouts) {
+        g_pass->truncated = true;
+        return 0;
+      }
     } else {
       g_status[at] = SEED_EXCLUDED;
     }
@@ -239,16 +249,17 @@ static char *trim_line(char *line) {
 int main(int argc, char **argv) {
   unsigned shard_k = 1, shard_n = 1;
   int opt;
-  while ((opt = getopt(argc, argv, "t:s:")) != -1) {
+  while ((opt = getopt(argc, argv, "t:s:T:")) != -1) {
     if (opt == 't') g_seed_timeout = (unsigned)strtoul(optarg, NULL, 10);
+    else if (opt == 'T') g_max_timeouts = (size_t)strtoul(optarg, NULL, 10);
     else if (opt == 's' && sscanf(optarg, "%u/%u", &shard_k, &shard_n) == 2 && shard_k >= 1 && shard_k <= shard_n) {
     } else {
-      fprintf(stderr, "usage: %s [-t seconds] [-s K/N] <mutants.tsv> <seed-list>\n", argv[0]);
+      fprintf(stderr, "usage: %s [-t seconds] [-T max timeouts, 0: no limit] [-s K/N] <mutants.tsv> <seed-list>\n", argv[0]);
       return 2;
     }
   }
   if (argc - optind != 2) {
-    fprintf(stderr, "usage: %s [-t seconds] [-s K/N] <mutants.tsv> <seed-list>\n", argv[0]);
+    fprintf(stderr, "usage: %s [-t seconds] [-T max timeouts, 0: no limit] [-s K/N] <mutants.tsv> <seed-list>\n", argv[0]);
     return 2;
   }
   tf_init_target(&argc, &argv);
@@ -332,6 +343,7 @@ int main(int argc, char **argv) {
     printf("%s\t%u\t%u\t%u\t%llx\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t%zu\t%s\t%s\n", m->id, m->site, m->rule, m->op_or_mode,
            (unsigned long long)m->param, g_pass->reached, g_pass->infected, total, g_pass->killed[KILL_OUTPUT],
            g_pass->killed[KILL_CRASH], g_pass->killed[KILL_TIMEOUT], g_pass->killed[KILL_SANITIZER], kills, m->label);
+    if (g_pass->truncated) printf("# truncated\t%s\n", m->id);
     fflush(stdout);
   }
   free(mutants);

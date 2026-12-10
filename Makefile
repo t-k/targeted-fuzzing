@@ -19,6 +19,7 @@ test: build/test_infect | stage-tmtc
 	./build/test_infect test/infect.tsv
 	sh test/test_survey_watchdog.sh
 	sh test/test_survey_retry.sh
+	sh test/test_survey_timeout_cap.sh
 
 verify-fstar: stage-tmtc
 	sh fstar/verify.sh

@@ -26,6 +26,7 @@ SHARDS=${SHARDS:-$((JOBS * 8))}
 BUDGET=${BUDGET:-0}
 SEED_TIMEOUT=${SEED_TIMEOUT:-10}
 RETRY_CAP=${RETRY_CAP:-600}
+MAX_TIMEOUTS=${MAX_TIMEOUTS:-3}
 MUTANTS=${MUTANTS:-$OUT/mutants.tsv}
 mkdir -p "$RES"
 export ASAN_OPTIONS="exitcode=86:detect_leaks=0:allocator_may_return_null=1:handle_abort=0:symbolize=0"
@@ -43,7 +44,7 @@ for h in $HARNESSES; do
   # the command to 255 bytes); each writes its rows as it goes, so a shard stopped at the deadline keeps
   # the mutants it finished. Shards that start after the deadline are skipped.
   seq 1 "$SHARDS" | xargs -P "$JOBS" -n 1 sh -c '
-    k=$8
+    k=${10}
     left=0
     if [ "$7" -gt 0 ]; then
       left=$(( $7 - $(date +%s) ))
@@ -51,12 +52,12 @@ for h in $HARNESSES; do
     fi
     rc=0
     if [ "$left" -gt 0 ]; then
-      timeout -s KILL "$left" "$1" -t "$2" -s "$k/$3" "$4" "$5" >"$6/out.$k" 2>"$6/err.$k" || rc=$?
+      timeout -s KILL "$left" "$1" -t "$2" -T "$9" -s "$k/$3" "$4" "$5" >"$6/out.$k" 2>"$6/err.$k" || rc=$?
     else
-      "$1" -t "$2" -s "$k/$3" "$4" "$5" >"$6/out.$k" 2>"$6/err.$k" || rc=$?
+      "$1" -t "$2" -T "$9" -s "$k/$3" "$4" "$5" >"$6/out.$k" 2>"$6/err.$k" || rc=$?
     fi
     [ "$rc" -eq 0 ] || echo "shard $k exited $rc" >>"$6/failed"
-  ' sh "$bin" "$SEED_TIMEOUT" "$SHARDS" "$MUTANTS" "$OUT/seeds/$h.list" "$work" "$deadline"
+  ' sh "$bin" "$SEED_TIMEOUT" "$SHARDS" "$MUTANTS" "$OUT/seeds/$h.list" "$work" "$deadline" - "$MAX_TIMEOUTS"
   # Timeouts alone: once more with four times the time, one mutant per job. A retry that runs past
   # RETRY_CAP seconds (or the budget) is stopped and the mutant keeps its first-pass row: a mutant
   # that hangs on every seed would otherwise take seeds x 4 x SEED_TIMEOUT alone.
@@ -66,7 +67,7 @@ for h in $HARNESSES; do
   if [ -s "$work/timeouts.tsv" ]; then
     awk -v d="$work/retry" '{ f = d "/m." NR ".tsv"; print > f; close(f) }' "$work/timeouts.tsv"
     find "$work/retry" -name 'm.*.tsv' | sort | xargs -P "$JOBS" -n 1 sh -c '
-      f=$7
+      f=$8
       cap=$5
       if [ "$4" -gt 0 ]; then
         left=$(( $4 - $(date +%s) ))
@@ -74,20 +75,24 @@ for h in $HARNESSES; do
         [ "$left" -lt "$cap" ] && cap=$left
       fi
       rc=0
-      timeout -s KILL "$cap" "$1" -t "$2" "$f" "$3" >"$f.out" 2>"$f.err" || rc=$?
+      timeout -s KILL "$cap" "$1" -t "$2" -T "$7" "$f" "$3" >"$f.out" 2>"$f.err" || rc=$?
       if [ "$rc" -ne 0 ]; then echo "retry $f exited $rc" >>"$6/failed"; rm -f "$f.out"; fi
-    ' sh "$bin" $((SEED_TIMEOUT * 4)) "$OUT/seeds/$h.list" "$deadline" "$RETRY_CAP" "$work"
+    ' sh "$bin" $((SEED_TIMEOUT * 4)) "$OUT/seeds/$h.list" "$deadline" "$RETRY_CAP" "$work" "$MAX_TIMEOUTS"
   fi
   find "$work/retry" -name '*.out' -exec cat {} + >"$work/out.retry"
   [ -f "$work/failed" ] && { echo "survey $T/$h:" >&2; cat "$work/failed" >&2; }
   {
     grep -h '^# seeds' "$work"/out.[0-9]* | head -n 1
     grep -h '^# id' "$work"/out.[0-9]* | head -n 1
-    # A retried mutant's second line replaces its first.
-    cat "$work"/out.[0-9]* | grep -v '^#' | awk -F'\t' 'FILENAME != "-" { if ($0 !~ /^#/) retry[$1] = $0; next }
-      { print ($1 in retry) ? retry[$1] : $0 }' "$work/out.retry" -
+    # A retried mutant's second line replaces its first. "# truncated" lines (tf_survey -T) follow
+    # the line they belong to, so they are kept with whichever line is used.
+    cat "$work"/out.[0-9]* | awk -F'\t' 'FILENAME != "-" { if ($1 == "# truncated") tr[$2] = 1; else if ($0 !~ /^#/) retry[$1] = $0; next }
+      $1 == "# truncated" { if (!($2 in retry)) print; next }
+      /^#/ { next }
+      { print ($1 in retry) ? retry[$1] : $0; if (($1 in retry) && ($1 in tr)) print "# truncated\t" $1 }' "$work/out.retry" -
   } >"$RES/survey-$h.tsv"
   awk -F'\t' -v h="$h" -v secs=$(( $(date +%s) - start )) '
+    /^# truncated/ { trunc++; next }
     /^#/ { next }
     { n++ }
     $6 == "error" { err++; next }
@@ -95,6 +100,6 @@ for h in $HARNESSES; do
     $7 == 0 { noinf++; next }
     $8 == 0 { inf++; next }
     { killed++; if ($8 <= 2) few++ }
-    END { printf "%s: %d of %d mutants in %d s: unreached %d, reached not infected %d, infected not killed %d, killed %d (by <= 2 seeds %d), errors %d\n",
-          h, n, total, secs, unreached, noinf, inf, killed, few, err }' total="$(grep -vc '^#' "$MUTANTS")" "$RES/survey-$h.tsv" >&2
+    END { printf "%s: %d of %d mutants in %d s: unreached %d, reached not infected %d, infected not killed %d, killed %d (by <= 2 seeds %d, truncated after %d timeouts %d), errors %d\n",
+          h, n, total, secs, unreached, noinf, inf, killed, few, maxt, trunc, err }' total="$(grep -vc '^#' "$MUTANTS")" maxt="$MAX_TIMEOUTS" "$RES/survey-$h.tsv" >&2
 done
