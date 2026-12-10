@@ -34,6 +34,9 @@
 #include <time.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 #include "tf_harness.h"
 #include "tf_rt.h"
@@ -173,7 +176,7 @@ static int wait_child(pid_t pid, int *status, bool *watchdog) {
       *watchdog = true;
       return 0;
     }
-    usleep(20000);
+    nanosleep(&(struct timespec){.tv_sec = 0, .tv_nsec = 20000000}, NULL);
   }
 }
 
@@ -184,9 +187,20 @@ static int run_pass(const mutant_line *m) {
   for (;;) {
     g_pass->current = SIZE_MAX;
     fflush(NULL);
+    pid_t parent = getpid();
     pid_t pid = fork();
     if (pid < 0) return -1;
-    if (pid == 0) _exit(m ? child_mutant(m, from) : child_original(from));
+    if (pid == 0) {
+#ifdef __linux__
+      /* A survey stopped by survey.sh's `timeout -s KILL` must not leave a spinning child behind
+       * (the watchdog that would kill it dies with the parent). */
+      prctl(PR_SET_PDEATHSIG, SIGKILL);
+      if (getppid() != parent) _exit(5);
+#else
+      (void)parent;
+#endif
+      _exit(m ? child_mutant(m, from) : child_original(from));
+    }
     int status = 0;
     bool watchdog = false;
     if (wait_child(pid, &status, &watchdog) < 0) return -1;
@@ -320,5 +334,6 @@ int main(int argc, char **argv) {
            g_pass->killed[KILL_CRASH], g_pass->killed[KILL_TIMEOUT], g_pass->killed[KILL_SANITIZER], kills, m->label);
     fflush(stdout);
   }
+  free(mutants);
   return 0;
 }

@@ -18,6 +18,7 @@ build/test_infect: test/test_infect.c runtime/tf_rt.c runtime/tf_rt.h runtime/ge
 test: build/test_infect | stage-tmtc
 	./build/test_infect test/infect.tsv
 	sh test/test_survey_watchdog.sh
+	sh test/test_survey_retry.sh
 
 verify-fstar: stage-tmtc
 	sh fstar/verify.sh

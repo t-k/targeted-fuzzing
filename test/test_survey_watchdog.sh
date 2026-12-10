@@ -23,3 +23,21 @@ grep -q 'watchdog: seed 1' "$W/err" || { echo "FAIL: no watchdog message"; cat "
 grep -q '^# seeds=3 excluded=1$' "$W/out" || { echo "FAIL: seed 1 not left out"; cat "$W/out"; exit 1; }
 [ "$secs" -le 30 ] || { echo "FAIL: took $secs s"; exit 1; }
 echo "test_survey_watchdog: ok ($secs s)"
+
+# A survey killed from outside (survey.sh's `timeout -s KILL`) must not leave its child spinning
+# on the hanging seed: on Linux the child dies with the parent (PR_SET_PDEATHSIG).
+if [ "$(uname)" = Linux ]; then
+  printf '%s\n' "$W/s1" >"$W/hang-seeds"
+  "$W/survey" -t 30 "$W/mutants.tsv" "$W/hang-seeds" >/dev/null 2>&1 &
+  sp=$!
+  sleep 3
+  kids=$(pgrep -P "$sp" || true)
+  [ -n "$kids" ] || { echo "FAIL: no child running on the hanging seed"; kill -KILL "$sp"; exit 1; }
+  kill -KILL "$sp"
+  wait "$sp" 2>/dev/null || true
+  sleep 1
+  for k in $kids; do
+    if kill -0 "$k" 2>/dev/null; then echo "FAIL: child $k outlived the killed survey"; kill -KILL "$k"; exit 1; fi
+  done
+  echo "test_survey_watchdog: orphan ok"
+fi
