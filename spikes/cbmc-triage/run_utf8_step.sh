@@ -33,7 +33,7 @@ while IFS="$(printf '\t')" read -r id site rule op param reached infected killed
   hs=$(awk -F'\t' -v k="$lc" '$1 == k { print $2; exit }' "$W/linecol.tsv")
   start=$(date +%s)
   rc=0
-  cbmc_run "$hs" "$rule" "$op" "$param" "$W/cbmc.$id.log" || rc=$?
+  cbmc_run "$hs" "$rule" "$op" "$param" "$W/cbmc.$id.log" --trace || rc=$?
   secs=$(( $(date +%s) - start ))
   v="error($rc)"
   [ "$rc" -eq 0 ] && v=equivalent
