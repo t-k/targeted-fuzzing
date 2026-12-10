@@ -8,6 +8,12 @@ metric: execs (default) or seconds. A trial without a kill is censored: it ranks
 (">budget" when half or more of the trials found nothing), and against the baseline variant the
 Vargha-Delaney A12 (probability that the variant needs less than the baseline, ties counting half)
 and the two-sided Mann-Whitney U p-value (normal approximation with tie correction).
+
+Across targets, per variant: the mean A12, total kills, and the two-sided Wilcoxon signed-rank
+p-value of A12 - 0.5 over the targets (targets where A12 is exactly 0.5, such as those no variant
+kills, are left out; exact distribution by enumeration of signs when at most 20 remain, normal
+approximation otherwise). Ten trials a target rarely give p < 0.05 for one target; the pooled test
+asks whether a variant is better on targets in general.
 """
 import math
 import sys
@@ -54,6 +60,42 @@ def mann_whitney_p(xs, ys):
     return math.erfc(max(z, 0) / math.sqrt(2))
 
 
+def wilcoxon_p(ds):
+    """Two-sided signed-rank p-value of the differences ds (zeros dropped, average ranks for ties)."""
+    ds = [d for d in ds if abs(d) > 1e-12]
+    n = len(ds)
+    if n == 0:
+        return 1.0
+    order = sorted(range(n), key=lambda i: abs(ds[i]))
+    ranks = [0.0] * n
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and abs(abs(ds[order[j + 1]]) - abs(ds[order[i]])) < 1e-12:
+            j += 1
+        for k in range(i, j + 1):
+            ranks[order[k]] = (i + j) / 2 + 1
+        i = j + 1
+    w = sum(r for r, d in zip(ranks, ds) if d > 0)
+    mean = n * (n + 1) / 4
+    if n <= 20:
+        # Exact: the statistic over all 2^n sign assignments, with ranks doubled to stay integral.
+        dist = {0: 1}
+        for r in ranks:
+            r2 = int(round(2 * r))
+            nxt = defaultdict(int)
+            for k, c in dist.items():
+                nxt[k] += c
+                nxt[k + r2] += c
+            dist = nxt
+        dev = abs(2 * w - 2 * mean)
+        extreme = sum(c for k, c in dist.items() if abs(k - 2 * mean) >= dev - 1e-9)
+        return min(1.0, extreme / 2**n)
+    var = n * (n + 1) * (2 * n + 1) / 24
+    z = (abs(w - mean) - 0.5) / math.sqrt(var)
+    return math.erfc(max(z, 0) / math.sqrt(2))
+
+
 def median(xs):
     s = sorted(xs)
     m = s[(len(s) - 1) // 2] if len(s) % 2 else (s[len(s) // 2 - 1] + s[len(s) // 2]) / 2
@@ -81,6 +123,7 @@ def main():
     print(f"metric: {metric}; baseline: {baseline}")
     print("target\tvariant\tkills\tmedian\tA12 vs baseline\tp")
     wins = defaultdict(lambda: [0, 0, 0])  # better, worse, no difference (p < 0.05)
+    a12s = defaultdict(list)
     for tid in sorted(data, key=lambda t: labels[t]):
         base = data[tid].get(baseline)
         for v in variants:
@@ -91,6 +134,7 @@ def main():
             cmp = ""
             if base and v != baseline:
                 a = a12(xs, base)
+                a12s[v].append(a)
                 p = mann_whitney_p(xs, base)
                 cmp = f"{a:.2f}\t{p:.3f}"
                 wins[v][0 if p < 0.05 and a > 0.5 else 1 if p < 0.05 else 2] += 1
@@ -100,6 +144,15 @@ def main():
     for v in variants:
         if v != baseline:
             print(f"{v}\t{wins[v][0]}\t{wins[v][1]}\t{wins[v][2]}")
+    print()
+    print("variant\ttargets\tmean A12\tkills\tWilcoxon p (A12 - 0.5 over targets)")
+    for v in variants:
+        kills = sum(1 for t in data.values() for x in t.get(v, []) if not math.isinf(x))
+        trials = sum(len(t.get(v, [])) for t in data.values())
+        if v == baseline:
+            print(f"{v}\t{len(data)}\t-\t{kills}/{trials}\t-")
+        elif a12s[v]:
+            print(f"{v}\t{len(a12s[v])}\t{sum(a12s[v]) / len(a12s[v]):.3f}\t{kills}/{trials}\t{wilcoxon_p([a - 0.5 for a in a12s[v]]):.3f}")
     print()
     print("variant\toutcomes")
     for v in variants:
