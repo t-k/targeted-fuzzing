@@ -39,6 +39,15 @@ static uint32_t g_site, g_rule, g_op;
 static uint64_t g_param;
 static bool g_i2s, g_orig_only;
 static uint64_t g_runs, g_reached, g_infected;
+static int g_best = -1; /* best closeness to the infection set seen at the site (0..64, 64: infects) */
+
+/* Progress for eval/trial.sh, which keeps the last line: at every power of two of runs (libFuzzer
+ * may end without running destructors) and at exit. */
+static void print_progress(void) {
+  fprintf(stderr, "TF: runs=%llu reached=%llu infected=%llu best=%d i2s_hits=%llu\n", (unsigned long long)g_runs,
+          (unsigned long long)g_reached, (unsigned long long)g_infected, g_best, (unsigned long long)tf_i2s_hits());
+}
+__attribute__((destructor)) static void print_progress_at_exit(void) { print_progress(); }
 
 static uint64_t env_u64(const char *name, uint64_t fallback, int base) {
   const char *v = getenv(name);
@@ -68,6 +77,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   tf_rt_begin_run();
   uint64_t original = tf_run_digest(data, size);
   g_runs++;
+  if (tf_rt_best_level(g_site) > g_best) g_best = tf_rt_best_level(g_site);
+  if ((g_runs & (g_runs - 1)) == 0) print_progress();
   if (!tf_rt_reach_count(g_site) || g_orig_only) {
     tf_history_push(data, size);
     return 0;

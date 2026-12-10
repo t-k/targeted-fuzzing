@@ -16,7 +16,9 @@
 #
 # Environment: TRIALS (10), RUNS (2000000), SECS (300), JOBS (nproc), MAX_LEN (8193).
 # Writes results/<target>/<run name>/trials.tsv, one line per trial:
-#   id, variant, trial, result, executions, reached, infected, seconds, label
+#   id, variant, trial, result, executions, reached, infected, seconds, label, best closeness
+# (reached and infected count runs; best closeness is 0..64 toward the mutant's infection set,
+# 64 when it infects, -1 when never reached)
 # result is output (outputs differ), property (a check or sanitizer fails only in the mutant run),
 # timeout, original (the original fails on the input: a bug of the target), stateful (outputs
 # differ only after some of the inputs run before it; the shortest such history is kept in
@@ -149,8 +151,10 @@ if [ -n "\$art" ]; then
 fi
 # The history is 32 MiB a run; only the kept files under stateful/ are needed afterwards.
 rm -f "\$d/history.bin" "\$d"/history-*
-prog=\$(sed -n 's/^TF: runs=[0-9]* reached=\\([0-9]*\\) infected=\\([0-9]*\\).*/\\1\\t\\2/p' "\$d/log" | tail -n 1)
-printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "\$id" "\$v" "\$s" "\$result" "\${execs:-?}" "\${prog:-?	?}" "\$((end - start))" "\$label"
+prog=\$(sed -n 's/^TF: runs=[0-9]* reached=\\([0-9]*\\) infected=\\([0-9]*\\) best=\\(-*[0-9]*\\).*/\\1\\t\\2\\t\\3/p' "\$d/log" | tail -n 1)
+best=\$(echo "\$prog" | cut -f3)
+prog=\$(echo "\$prog" | cut -f1,2)
+printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "\$id" "\$v" "\$s" "\$result" "\${execs:-?}" "\${prog:-?	?}" "\$((end - start))" "\$label" "\${best:-?}"
 EOF
 chmod +x "$D/trial.sh"
 
