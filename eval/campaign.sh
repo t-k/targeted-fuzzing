@@ -42,7 +42,12 @@ case $mode in
   trials)
     t=$1 h=$2 set=$3 max=$4 run=$5
     shift 5
-    build "$t" lf afl cmplog
+    # Only the flavors the variants use (all of them by default).
+    flavors=lf
+    case " ${*:-afl afl_cmplog} " in *" afl "*) flavors="$flavors afl" ;; esac
+    case " ${*:-afl afl_cmplog} " in *" afl_cmplog "*) flavors="$flavors cmplog" ;; esac
+    # shellcheck disable=SC2086
+    build "$t" $flavors
     mkdir -p "$ROOT/results/$t/$run"
     python3 "$ROOT/eval/select.py" "$ROOT/results/$t/survey-$h.tsv" "$set" "$max" >"$ROOT/results/$t/$run/selected.tsv"
     log "trials $t $h $run"
