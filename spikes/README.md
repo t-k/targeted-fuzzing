@@ -59,3 +59,23 @@ Lessons:
 - The environment must be the same in both runs. CBMC's `realloc` fails nondeterministically and independently per call, so the first attempt reported spurious differences (one run's `realloc` failed, the other's did not). The model makes allocation always succeed, as in the fuzzer's runs.
 - What counts as observable decides the verdict. Site 2 differs only in internal state that the output never shows. Triage needs, per target, a projection of the state to compare (the analogue of `tf_target_observe`), or a harness over a longer call sequence that ends in the output.
 - Name nondeterministic functions `nondet_*`; other bodyless functions are reported as `no body` failures.
+
+## S6: CBMC triage with the real probe runtime, one function, every survivor (2026-12-10)
+
+`spikes/cbmc-triage/triage_utf8_step.c` and `run_utf8_step.sh`: every pulsec survivor (reached, never killed by the 3055 seeds) in `tmt_dts_utf8_step` (`native/compiler/dts.c`), 64 mutants. Unlike S5, the harness links the fuzzer's own runtime (`runtime/tf_rt.c`, `TfInfect.c`, TMT-C's `tmt_c_rt_core.c`): the original run has the runtime off, and the mutant run sets the mutant with `tf_rt_set_mutant`, so the mutant semantics are the fuzzer's by construction for all four rules (S5's model covered only operator replacement). The precondition is the function's own PAL contract (`text._length == size && at < size`); the text is at most 8 symbolic bytes. Host and campaign builds number sites differently, so mutants are matched by line and column. Results: `spikes/cbmc-triage/results/s6-utf8-step.tsv`.
+
+| Survey class | Locally differs | Mutant reads out of bounds | Equivalent |
+|---|---|---|---|
+| Infected, not killed (36) | 33 | 3 | 0 |
+| Reached, not infected (28) | 24 | 3 | 1 |
+
+- 63 of 64 survivors are locally distinguishable, so for this function the fuzzer's failures are reach and propagation, not equivalence. Example: `lead < 0x80` to `lead >= 0x80` changes the comparison on 94 seeds and never changes the output.
+- The one equivalent mutant, `lead >= 0xf0` to `lead >= 239`, is masked by the earlier `(lead & 0xf0) == 0xe0` branch, which already returns for 0xef.
+- The six out-of-bounds mutants weaken a `size - at < n` guard; CBMC reports the read past `size`, a local kill by a memory error.
+- Time: median about 25 s per mutant on a loaded host (load average 15 to 30), 27 minutes in all, run one after another.
+
+Lessons:
+
+- CBMC runs `__attribute__((constructor))` functions during initialization. The runtime's counter registration loop (2080 iterations) cut at `--unwind 9` blocked every path, and every check passed vacuously: the first run called `lead < 0x80` to `<=` equivalent. The loop must be unwound fully (`--unwindset tf_rt_register_counters.0:2081`), the hooks it calls need bodies, and a reachability check (`TF_REACH`, an `assert(0)` that must fail) runs first.
+- Check setup calls with `assert`, not `__CPROVER_assume`: the harness first assumed `tf_rt_set_mutant(...) == 0`, but success returns 1.
+- A verdict counts only when the equality assertion is the sole failure; any other failure is classified separately.

@@ -1,0 +1,64 @@
+931603dae57bc500	differs	12	0	native/compiler/dts.c:24:7 tmt_dts_utf8_step: lead < 0x80 -> lead <= 0x80
+258a88bff9f3cdf4	differs	26	94	native/compiler/dts.c:24:7 tmt_dts_utf8_step: lead < 0x80 -> lead >= 0x80
+7ecd4917e09e4554	differs	17	0	native/compiler/dts.c:24:7 tmt_dts_utf8_step: lead < 0x80 -> lead < 127
+95892321817927c8	differs	15	0	native/compiler/dts.c:24:7 tmt_dts_utf8_step: lead < 0x80 -> lead < 129
+d55bc8be8c65e803	differs	14	9	native/compiler/dts.c:25:7 tmt_dts_utf8_step: lead >= 0xc2 -> lead > 0xc2
+31dcfe79c27ac2a4	differs	25	94	native/compiler/dts.c:25:7 tmt_dts_utf8_step: lead >= 0xc2 -> lead < 0xc2
+18720a9ba59d4f7e	differs	17	0	native/compiler/dts.c:25:7 tmt_dts_utf8_step: lead >= 0xc2 -> lead >= 193
+94047d377a232d45	differs	13	9	native/compiler/dts.c:25:7 tmt_dts_utf8_step: lead >= 0xc2 -> lead >= 195
+c30ec74f08a45e19	differs	28	0	native/compiler/dts.c:25:23 tmt_dts_utf8_step: lead <= 0xdf -> lead < 0xdf
+4f25c43774ccd4e8	differs	18	94	native/compiler/dts.c:25:23 tmt_dts_utf8_step: lead <= 0xdf -> lead > 0xdf
+68548fc104f2ac50	differs	10	0	native/compiler/dts.c:25:23 tmt_dts_utf8_step: lead <= 0xdf -> lead <= 222
+491ed0a2b5315bdd	differs	22	0	native/compiler/dts.c:25:23 tmt_dts_utf8_step: lead <= 0xdf -> lead <= 224
+1d424f3daf687df2	differs	30	1	native/compiler/dts.c:26:9 tmt_dts_utf8_step: size - at < 2 -> size - at <= 2
+68b1ed6ba5b8b850	error(10)	15	58	native/compiler/dts.c:26:9 tmt_dts_utf8_step: size - at < 2 -> size - at >= 2
+575a88d3e8707fbc	error(10)	10	0	native/compiler/dts.c:26:9 tmt_dts_utf8_step: size - at < 2 -> size - at < 1ULL
+2dc457c2ff27cd9a	differs	34	1	native/compiler/dts.c:26:9 tmt_dts_utf8_step: size - at < 2 -> size - at < 3ULL
+01f10749c8b65f12	differs	21	3	native/compiler/dts.c:28:13 tmt_dts_utf8_step: s >= 0x80 -> s > 0x80
+acb7d63a880fba0e	differs	11	58	native/compiler/dts.c:28:13 tmt_dts_utf8_step: s >= 0x80 -> s < 0x80
+c5e666fc69e18473	differs	26	0	native/compiler/dts.c:28:13 tmt_dts_utf8_step: s >= 0x80 -> s >= 127
+5c9364938113cac3	differs	33	3	native/compiler/dts.c:28:13 tmt_dts_utf8_step: s >= 0x80 -> s >= 129
+cd0b4b6e0a521eb7	differs	19	1	native/compiler/dts.c:28:26 tmt_dts_utf8_step: s <= 0xbf -> s < 0xbf
+f7b6685496103c0b	differs	17	58	native/compiler/dts.c:28:26 tmt_dts_utf8_step: s <= 0xbf -> s > 0xbf
+55ac5a90454f4eb6	differs	38	1	native/compiler/dts.c:28:26 tmt_dts_utf8_step: s <= 0xbf -> s <= 190
+910863ecff3cda0b	differs	24	0	native/compiler/dts.c:28:26 tmt_dts_utf8_step: s <= 0xbf -> s <= 192
+e899648be91dd69e	differs	14	52	native/compiler/dts.c:30:7 tmt_dts_utf8_step: (lead & 0xf0) == 0xe0 -> (lead & 0xf0) != 0xe0
+84eb9e89743957d2	differs	33	0	native/compiler/dts.c:31:9 tmt_dts_utf8_step: size - at < 3 -> size - at <= 3
+f02664b41a4dd17f	error(10)	21	48	native/compiler/dts.c:31:9 tmt_dts_utf8_step: size - at < 3 -> size - at >= 3
+7f00faab4094359b	error(10)	18	0	native/compiler/dts.c:31:9 tmt_dts_utf8_step: size - at < 3 -> size - at < 2ULL
+cfdd948b9b8d476f	differs	36	0	native/compiler/dts.c:31:9 tmt_dts_utf8_step: size - at < 3 -> size - at < 4ULL
+3d8c203618b03c32	differs	22	48	native/compiler/dts.c:33:25 tmt_dts_utf8_step: lead == 0xe0 -> lead != 0xe0
+b3a1da78b611bdfe	differs	20	48	native/compiler/dts.c:34:26 tmt_dts_utf8_step: lead == 0xed -> lead != 0xed
+87153b73cf2d2fb7	differs	43	23	native/compiler/dts.c:35:9 tmt_dts_utf8_step: s < low -> s <= low
+8f68725ad3987ad5	differs	23	48	native/compiler/dts.c:35:9 tmt_dts_utf8_step: s < low -> s >= low
+aa363deec8b33372	differs	26	0	native/compiler/dts.c:35:9 tmt_dts_utf8_step: s < low -> s < ((int)(low) - 1)
+fa0f91da987eadc9	differs	40	23	native/compiler/dts.c:35:9 tmt_dts_utf8_step: s < low -> s < ((int)(low) + 1)
+6bb02fff0b42456f	differs	27	4	native/compiler/dts.c:35:20 tmt_dts_utf8_step: s > high -> s >= high
+95c53504c60cf2a8	differs	29	48	native/compiler/dts.c:35:20 tmt_dts_utf8_step: s > high -> s <= high
+1a2c80d3d135bf1b	differs	29	4	native/compiler/dts.c:35:20 tmt_dts_utf8_step: s > high -> s > ((int)(high) - 1)
+93dcae5b2be92b37	differs	23	0	native/compiler/dts.c:35:20 tmt_dts_utf8_step: s > high -> s > ((int)(high) + 1)
+a3a78bc0c7ccf35c	differs	33	48	native/compiler/dts.c:36:13 tmt_dts_utf8_step: (text[at + 2] & 0xc0) == 0x80 -> (text[at + 2] & 0xc0) != 0x80
+80687350e0eaa1e3	differs	34	11	native/compiler/dts.c:38:7 tmt_dts_utf8_step: lead >= 0xf0 -> lead > 0xf0
+117476f95d6b250a	differs	28	11	native/compiler/dts.c:38:7 tmt_dts_utf8_step: lead >= 0xf0 -> lead < 0xf0
+b602afd7ecb37ca5	equivalent	46	0	native/compiler/dts.c:38:7 tmt_dts_utf8_step: lead >= 0xf0 -> lead >= 239
+d494eaaf2d56a329	differs	33	11	native/compiler/dts.c:38:7 tmt_dts_utf8_step: lead >= 0xf0 -> lead >= 241
+ad477899cb87b430	differs	32	0	native/compiler/dts.c:38:23 tmt_dts_utf8_step: lead <= 0xf4 -> lead < 0xf4
+267488e6c249c841	differs	38	11	native/compiler/dts.c:38:23 tmt_dts_utf8_step: lead <= 0xf4 -> lead > 0xf4
+6cf44d8d992c942a	differs	19	0	native/compiler/dts.c:38:23 tmt_dts_utf8_step: lead <= 0xf4 -> lead <= 243
+0f0ee5b033bac6eb	differs	25	0	native/compiler/dts.c:38:23 tmt_dts_utf8_step: lead <= 0xf4 -> lead <= 245
+735489a4ac5916f6	differs	33	0	native/compiler/dts.c:39:9 tmt_dts_utf8_step: size - at < 4 -> size - at <= 4
+bfc6b93e9c58f20c	error(10)	19	11	native/compiler/dts.c:39:9 tmt_dts_utf8_step: size - at < 4 -> size - at >= 4
+384634deb031a2e1	error(10)	40	0	native/compiler/dts.c:39:9 tmt_dts_utf8_step: size - at < 4 -> size - at < 3ULL
+ac331806c517c693	differs	27	0	native/compiler/dts.c:39:9 tmt_dts_utf8_step: size - at < 4 -> size - at < 5ULL
+ff0284abbff9c977	differs	24	11	native/compiler/dts.c:41:25 tmt_dts_utf8_step: lead == 0xf0 -> lead != 0xf0
+d9baf9e1c2fb5c56	differs	42	11	native/compiler/dts.c:42:26 tmt_dts_utf8_step: lead == 0xf4 -> lead != 0xf4
+17285f3360973ae2	differs	23	0	native/compiler/dts.c:43:9 tmt_dts_utf8_step: s < low -> s <= low
+52f0e48912065260	differs	29	11	native/compiler/dts.c:43:9 tmt_dts_utf8_step: s < low -> s >= low
+3796c46437a6ea6e	differs	35	0	native/compiler/dts.c:43:9 tmt_dts_utf8_step: s < low -> s < ((int)(low) - 1)
+b5ff7631a86126a8	differs	24	0	native/compiler/dts.c:43:9 tmt_dts_utf8_step: s < low -> s < ((int)(low) + 1)
+a5d3bb205bd202a3	differs	34	0	native/compiler/dts.c:43:20 tmt_dts_utf8_step: s > high -> s >= high
+c661a5163baef8ea	differs	20	11	native/compiler/dts.c:43:20 tmt_dts_utf8_step: s > high -> s <= high
+800497b33ba17388	differs	18	0	native/compiler/dts.c:43:20 tmt_dts_utf8_step: s > high -> s > ((int)(high) - 1)
+abc8556402f8a0cf	differs	32	0	native/compiler/dts.c:43:20 tmt_dts_utf8_step: s > high -> s > ((int)(high) + 1)
+377665344afea82a	differs	24	11	native/compiler/dts.c:44:9 tmt_dts_utf8_step: (text[at + 2] & 0xc0) != 0x80 -> (text[at + 2] & 0xc0) == 0x80
+ae6f496bd6d8f9ce	differs	23	11	native/compiler/dts.c:45:13 tmt_dts_utf8_step: (text[at + 3] & 0xc0) == 0x80 -> (text[at + 3] & 0xc0) != 0x80
