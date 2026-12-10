@@ -100,6 +100,10 @@ if [ -n "\$art" ]; then
   # Classify with the libFuzzer binary: the original alone, then both.
   if ! TF_ORIG_ONLY=1 "$OUT/tf_kill_$H" -timeout=30 "\$art" >"\$d/orig.log" 2>&1; then
     result=original
+    # A failure of the target itself: keep the input and the report (build/ does not survive).
+    mkdir -p "$RES/original"
+    cp "\$art" "$RES/original/\$t-\$v-\$s.input"
+    grep -m 1 -A 30 'ERROR\\|runtime error\\|deadly signal\\|fuzz invariant\\|Assertion' "\$d/orig.log" >"$RES/original/\$t-\$v-\$s.log" || tail -n 40 "\$d/orig.log" >"$RES/original/\$t-\$v-\$s.log"
   else
     "$OUT/tf_kill_$H" -timeout=30 "\$art" >"\$d/replay.log" 2>&1 || true
     if grep -q '^TF: kill by output' "\$d/replay.log"; then result=output

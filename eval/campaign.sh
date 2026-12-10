@@ -10,6 +10,9 @@
 #   sh eval/campaign.sh flips <target> [harness...]
 #       lf build, flip pseudo-mutants (eval/flips.py) at the sites of each harness's survivors,
 #       their survey (results/<target>/flip-<harness>.tsv) and eval/flips_report.py
+#   sh eval/campaign.sh plain <target> <harness> <seconds>
+#       lf build, libFuzzer on the harness without probes (plain_<harness>) from its seeds with
+#       JOBS workers; each failure found is replayed and kept in results/<target>/plain-<harness>/
 set -eu
 ROOT=$(pwd)
 mode=$1
@@ -57,5 +60,25 @@ case $mode in
         >"$ROOT/results/$t/flips-report-$h.txt"
     done
     ;;
-  *) echo "usage: campaign.sh survey|trials|flips ..." >&2; exit 2 ;;
+  plain)
+    t=$1 h=$2 secs=$3
+    build "$t" lf
+    out="$ROOT/build/eval/$t/out"
+    res="$ROOT/results/$t/plain-$h"
+    mkdir -p "$res" "$out/plain-corpus-$h"
+    log "plain $t $h: $secs s, ${JOBS:-$(nproc)} workers"
+    # Seeds are read from the list into a scratch corpus, which the workers extend.
+    while read -r s; do cp "$s" "$out/plain-corpus-$h/"; done <"$out/seeds/$h.list"
+    (cd "$res" && ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1 UBSAN_OPTIONS=halt_on_error=1 \
+      "$out/plain_$h" -fork="${JOBS:-$(nproc)}" -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
+      -max_total_time="$secs" -max_len=8193 -timeout=30 -rss_limit_mb=4096 -artifact_prefix="$res/" \
+      "$out/plain-corpus-$h" >"$res/fuzz.log" 2>&1) || true
+    for a in "$res"/crash-* "$res"/timeout-* "$res"/oom-*; do
+      [ -f "$a" ] || continue
+      ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1 UBSAN_OPTIONS=halt_on_error=1 \
+        "$out/plain_$h" -timeout=30 -rss_limit_mb=4096 "$a" >"$a.replay" 2>&1 || true
+    done
+    log "plain $t $h: $(find "$res" -name 'crash-*' ! -name '*.replay' | wc -l) crashes, $(find "$res" -name 'timeout-*' ! -name '*.replay' | wc -l) timeouts, $(find "$res" -name 'oom-*' ! -name '*.replay' | wc -l) ooms"
+    ;;
+  *) echo "usage: campaign.sh survey|trials|flips|plain ..." >&2; exit 2 ;;
 esac
