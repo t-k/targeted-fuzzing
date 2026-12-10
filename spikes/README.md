@@ -79,3 +79,16 @@ Lessons:
 - CBMC runs `__attribute__((constructor))` functions during initialization. The runtime's counter registration loop (2080 iterations) cut at `--unwind 9` blocked every path, and every check passed vacuously: the first run called `lead < 0x80` to `<=` equivalent. The loop must be unwound fully (`--unwindset tf_rt_register_counters.0:2081`), the hooks it calls need bodies, and a reachability check (`TF_REACH`, an `assert(0)` that must fail) runs first.
 - Check setup calls with `assert`, not `__CPROVER_assume`: the harness first assumed `tf_rt_set_mutant(...) == 0`, but success returns 1.
 - A verdict counts only when the equality assertion is the sole failure; any other failure is classified separately.
+
+## S7: entry-point triage does not scale (2026-12-10)
+
+`spikes/cbmc-triage/triage_fast_strip.c` runs pulsec's `tmt_fast_strip_module` (the instrumented `fast-strip.c`, 1255 sites) twice, runtime off and mutant on, and compares the result kind, length, edited flag and bytes, so that a counterexample would be a whole input. `seed_h.py` turns a seed into a header with chosen bytes left symbolic.
+
+| Source | Result |
+|---|---|
+| 3 symbolic bytes | formula not built in 10 minutes (`--dimacs`, `--unwind 6`; `fast_strip_body` recurses) |
+| 39-byte seed, all concrete | 25 s, end reached |
+| same seed, 2 symbolic bytes | not finished in 15 minutes |
+| same seed, 4 symbolic bytes | not finished in 15 minutes |
+
+Once a byte is symbolic, every later step of the tokenizer and every loop up to the unwinding bound becomes symbolic as well. Triage stays local to one function (S6), and a counterexample there is a function-entry state, not an input.
