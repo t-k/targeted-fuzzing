@@ -109,13 +109,6 @@ for fl in $FLAVORS; do
   obj="$TF_OUT/obj-$fl"
   LIB_OBJS=$(cat "$obj.list")
   TF_OBJS="$obj/tf_tf_rt.o $obj/tf_TfInfect.o $obj/tf_tmt_c_rt_core.o $obj/tf_tf_run.o"
-  OBSERVE=""
-  if [ -f "$TF_TARGET_DIR/observe.c" ]; then
-    # shellcheck disable=SC2086
-    clang $BASE -fsanitize=address,undefined $TF_CFLAGS $TF_CPPFLAGS -I"$ROOT/harness" -c "$TF_TARGET_DIR/observe.c" \
-      -o "$obj/observe.o"
-    OBSERVE="$obj/observe.o"
-  fi
   RENAME="-DLLVMFuzzerTestOneInput=tf_target_one_input -DLLVMFuzzerInitialize=tf_target_initialize"
   for h in $TF_HARNESSES; do
     "tf_harness_$h"
@@ -123,10 +116,18 @@ for fl in $FLAVORS; do
     for x in $H_EXTRA; do
       # shellcheck disable=SC2086
       "$CC" $BASE $COV $TF_CFLAGS $TF_CPPFLAGS -c "$x" -o "$obj/extra_${h}_$(basename "$x" .c).o"
-      EXTRA_OBJS="$EXTRA_OBJS $obj/extra_$h_$(basename "$x" .c).o"
+      EXTRA_OBJS="$EXTRA_OBJS $obj/extra_${h}_$(basename "$x" .c).o"
     done
     # shellcheck disable=SC2086
     "$CC" $BASE $COV $TF_CFLAGS $TF_CPPFLAGS $H_DEFS $RENAME -c "$H_SRC" -o "$obj/harness_$h.o"
+    # The target's output adapter, per harness: TF_HARNESS_<NAME> says which harness it serves.
+    OBSERVE=""
+    if [ -f "$TF_TARGET_DIR/observe.c" ]; then
+      # shellcheck disable=SC2086
+      clang $BASE -fsanitize=address,undefined $TF_CFLAGS $TF_CPPFLAGS $H_DEFS -DTF_HARNESS_$(echo "$h" | tr a-z A-Z)=1 \
+        -I"$ROOT/harness" -c "$TF_TARGET_DIR/observe.c" -o "$obj/observe_$h.o"
+      OBSERVE="$obj/observe_$h.o"
+    fi
     case $fl in
       lf)
         # shellcheck disable=SC2086
