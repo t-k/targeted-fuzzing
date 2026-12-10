@@ -12,7 +12,9 @@
 #       their survey (results/<target>/flip-<harness>.tsv) and eval/flips_report.py
 #   sh eval/campaign.sh plain <target> <harness> <seconds>
 #       lf build, libFuzzer on the harness without probes (plain_<harness>) from its seeds with
-#       JOBS workers; each failure found is replayed and kept in results/<target>/plain-<harness>/
+#       JOBS workers; each failure found is replayed and kept in results/<target>/plain-<harness>/.
+#       With PLAIN=adapter, the kill-search binary with only the original run (TF_ORIG_ONLY=1),
+#       which also runs the output adapter (results/<target>/adapter-<harness>/)
 set -eu
 ROOT=$(pwd)
 mode=$1
@@ -64,19 +66,25 @@ case $mode in
     t=$1 h=$2 secs=$3
     build "$t" lf
     out="$ROOT/build/eval/$t/out"
-    res="$ROOT/results/$t/plain-$h"
+    bin="$out/plain_$h" res="$ROOT/results/$t/plain-$h"
+    if [ "${PLAIN:-}" = adapter ]; then
+      # Any valid mutant: only the original runs.
+      bin="$out/tf_kill_$h" res="$ROOT/results/$t/adapter-$h"
+      export TF_ORIG_ONLY=1 TF_SITE=0 TF_RULE=1 TF_OP=2 TF_PARAM=0
+    fi
+    rm -rf "$out/plain-corpus-$h"
     mkdir -p "$res" "$out/plain-corpus-$h"
     log "plain $t $h: $secs s, ${JOBS:-$(nproc)} workers"
     # Seeds are read from the list into a scratch corpus, which the workers extend.
     while read -r s; do cp "$s" "$out/plain-corpus-$h/"; done <"$out/seeds/$h.list"
     (cd "$res" && ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1 UBSAN_OPTIONS=halt_on_error=1 \
-      "$out/plain_$h" -fork="${JOBS:-$(nproc)}" -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
+      "$bin" -fork="${JOBS:-$(nproc)}" -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
       -max_total_time="$secs" -max_len=8193 -timeout=30 -rss_limit_mb=4096 -artifact_prefix="$res/" \
       "$out/plain-corpus-$h" >"$res/fuzz.log" 2>&1) || true
     for a in "$res"/crash-* "$res"/timeout-* "$res"/oom-*; do
       [ -f "$a" ] || continue
       ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1 UBSAN_OPTIONS=halt_on_error=1 \
-        "$out/plain_$h" -timeout=30 -rss_limit_mb=4096 "$a" >"$a.replay" 2>&1 || true
+        "$bin" -timeout=30 -rss_limit_mb=4096 "$a" >"$a.replay" 2>&1 || true
     done
     log "plain $t $h: $(find "$res" -name 'crash-*' ! -name '*.replay' | wc -l) crashes, $(find "$res" -name 'timeout-*' ! -name '*.replay' | wc -l) timeouts, $(find "$res" -name 'oom-*' ! -name '*.replay' | wc -l) ooms"
     ;;
