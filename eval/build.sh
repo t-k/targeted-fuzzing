@@ -86,7 +86,7 @@ compile_tf() {
   shift 2
   obj="$TF_OUT/obj-$fl"
   inc="-I$ROOT/harness -I$ROOT/runtime -I$ROOT/runtime/generated -I$RT"
-  for f in "$ROOT/runtime/tf_rt.c" "$ROOT/runtime/generated/TfInfect.c" "$RT/tmt_c_rt_core.c" "$ROOT/harness/tf_run.c" "$ROOT/harness/tf_i2s.c" \
+  for f in "$ROOT/runtime/tf_rt.c" "$ROOT/runtime/generated/TfInfect.c" "$RT/tmt_c_rt_core.c" "$ROOT/harness/tf_run.c" "$ROOT/harness/tf_i2s.c" "$ROOT/harness/tf_history.c" \
     "$ROOT/harness/tf_survey.c"; do
     # shellcheck disable=SC2086
     "$cc" "$@" -std=c11 -D_GNU_SOURCE $inc -c "$f" -o "$obj/tf_$(basename "$f" .c).o"
@@ -101,7 +101,10 @@ for fl in $FLAVORS; do
   esac
   [ "$fl" = cmplog ] && export AFL_LLVM_CMPLOG=1 || unset AFL_LLVM_CMPLOG
   export AFL_QUIET=1
-  BASE="-g -O1 -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+  # Uninitialized locals get a fixed pattern, so that a mutant that reads past what was written
+  # (fast-strip.c:2231, i < count + 1 over an inline array) sees the same bytes on every run instead
+  # of what earlier inputs left on the stack; otherwise its kills do not replay.
+  BASE="-g -O1 -fno-omit-frame-pointer -fno-sanitize-recover=undefined -ftrivial-auto-var-init=pattern"
   # shellcheck disable=SC2086
   compile_lib "$fl" "$CC" $BASE $COV
   # shellcheck disable=SC2086
@@ -134,7 +137,7 @@ for fl in $FLAVORS; do
         clang $BASE -fsanitize=fuzzer,address,undefined -I"$ROOT/harness" -I"$ROOT/runtime" -I"$ROOT/runtime/generated" \
           -I"$RT" -c "$ROOT/harness/tf_kill.c" -o "$obj/tf_kill.o"
         # shellcheck disable=SC2086
-        clang -fsanitize=fuzzer,address,undefined "$obj/tf_kill.o" "$obj/tf_tf_i2s.o" $TF_OBJS $OBSERVE \
+        clang -fsanitize=fuzzer,address,undefined "$obj/tf_kill.o" "$obj/tf_tf_i2s.o" "$obj/tf_tf_history.o" $TF_OBJS $OBSERVE \
           "$obj/harness_$h.o" $EXTRA_OBJS $LIB_OBJS $TF_LDLIBS -o "$TF_OUT/tf_kill_$h"
         # The survey has its own main; the sanitizer runtime supplies the coverage callbacks.
         # shellcheck disable=SC2086
@@ -146,7 +149,7 @@ for fl in $FLAVORS; do
         clang $BASE -fsanitize=address,undefined -DTF_NO_CUSTOM_MUTATOR -I"$ROOT/harness" -I"$ROOT/runtime" -I"$ROOT/runtime/generated" \
           -I"$RT" -c "$ROOT/harness/tf_kill.c" -o "$obj/tf_kill.o"
         # shellcheck disable=SC2086
-        afl-clang-fast -fsanitize=fuzzer,address,undefined "$obj/tf_kill.o" "$obj/tf_tf_i2s.o" $TF_OBJS $OBSERVE \
+        afl-clang-fast -fsanitize=fuzzer,address,undefined "$obj/tf_kill.o" "$obj/tf_tf_i2s.o" "$obj/tf_tf_history.o" $TF_OBJS $OBSERVE \
           "$obj/harness_$h.o" $EXTRA_OBJS $LIB_OBJS $TF_LDLIBS -o "$TF_OUT/tf_kill_${fl}_$h"
         ;;
     esac
@@ -163,7 +166,7 @@ if echo " $FLAVORS " | grep -q ' lf '; then
   obj="$TF_OUT/obj-plain"
   rm -rf "$obj"
   mkdir -p "$obj"
-  BASE="-g -O1 -fno-omit-frame-pointer -fno-sanitize-recover=undefined -fsanitize=fuzzer,address,undefined"
+  BASE="-g -O1 -fno-omit-frame-pointer -fno-sanitize-recover=undefined -ftrivial-auto-var-init=pattern -fsanitize=fuzzer,address,undefined"
   # TF_PLAIN_SRCS: sources only this build needs, which the probe runtime provides to the others
   # (targeted-mutation-c's own code calls the runtime's rank functions).
   for f in $LIB_SRCS ${TF_PLAIN_SRCS:-}; do

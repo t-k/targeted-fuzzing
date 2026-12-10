@@ -13,6 +13,15 @@
  *   TF_I2S=1        let the custom mutator copy operand values seen at the target site into
  *                   the input (libFuzzer builds only)
  *   TF_ORIG_ONLY=1  run only the original
+ *   TF_HISTORY_DIR  keep the inputs run so far in <dir>/history.bin (harness/tf_history.c), for replaying a kill
+ *                   that depends on earlier inputs
+ *
+ * Kills that depend on earlier inputs: a target can keep state between calls (pulsec's
+ * fast-strip keeps its scope tables in a static _Thread_local). A mutant that reads past what the
+ * current call wrote then sees what an earlier input left there, and its kill does not replay
+ * alone (fast-strip.c:2231, i < count -> i < count + 1). The original never reads that state, so
+ * it stays deterministic. eval/trial.sh replays that history before the input to classify
+ * such a kill, and keeps the shortest suffix of it that still kills.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -21,6 +30,7 @@
 #include <string.h>
 
 #include "tf_harness.h"
+#include "tf_history.h"
 #include "tf_i2s.h"
 #include "tf_rt.h"
 #include "tmt_c_rt.h"
@@ -29,11 +39,6 @@ static uint32_t g_site, g_rule, g_op;
 static uint64_t g_param;
 static bool g_i2s, g_orig_only;
 static uint64_t g_runs, g_reached, g_infected;
-
-__attribute__((destructor)) static void print_progress(void) {
-  fprintf(stderr, "TF: runs=%llu reached=%llu infected=%llu i2s_hits=%llu\n", (unsigned long long)g_runs,
-          (unsigned long long)g_reached, (unsigned long long)g_infected, (unsigned long long)tf_i2s_hits());
-}
 
 static uint64_t env_u64(const char *name, uint64_t fallback, int base) {
   const char *v = getenv(name);
@@ -47,6 +52,7 @@ int LLVMFuzzerInitialize(int *argc, char ***argv) {
   g_param = env_u64("TF_PARAM", 0, 16);
   g_i2s = env_u64("TF_I2S", 0, 10) == 1;
   g_orig_only = env_u64("TF_ORIG_ONLY", 0, 10) == 1;
+  tf_history_open(getenv("TF_HISTORY_DIR"));
   if (!tf_rt_add_target(g_site) || !tf_rt_set_target_mutant(g_site, g_rule, g_op, g_param) ||
       !tf_rt_set_mutant(g_site, g_rule, g_op, g_param)) {
     fprintf(stderr, "TF: bad mutant site=%u rule=%u\n", g_site, g_rule);
@@ -62,7 +68,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   tf_rt_begin_run();
   uint64_t original = tf_run_digest(data, size);
   g_runs++;
-  if (!tf_rt_reach_count(g_site) || g_orig_only) return 0;
+  if (!tf_rt_reach_count(g_site) || g_orig_only) {
+    tf_history_push(data, size);
+    return 0;
+  }
   g_reached++;
   if (g_i2s) {
     tf_obs obs[TF_I2S_OBS];
@@ -77,6 +86,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     fprintf(stderr, "TF: kill by output\n");
     __builtin_trap();
   }
+  tf_history_push(data, size);
   return 0;
 }
 

@@ -13,7 +13,7 @@ import math
 import sys
 from collections import defaultdict
 
-KILLS = {"output", "property", "timeout"}
+KILLS = {"output", "property", "timeout", "stateful"}
 
 
 def a12(xs, ys):

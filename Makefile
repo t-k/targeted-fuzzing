@@ -1,6 +1,9 @@
 # Host-side checks. Campaigns run in the sandbox: see eval/README.md.
 CC ?= /usr/bin/clang
 RT := build/eval/tmt-c/src/src/runtime
+# The sandbox's clone carries the host's build/, so binaries are kept per platform.
+PLAT := $(shell uname -sm | tr ' ' -)
+INFECT := build/$(PLAT)/test_infect
 SAN := -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
 .PHONY: test verify-fstar verify-pict verify-tla stage-tmtc all
@@ -10,16 +13,17 @@ all: verify-fstar verify-pict verify-tla test
 stage-tmtc:
 	@test -f $(RT)/tmt_c_rt.h || sh eval/stage.sh
 
-build/test_infect: test/test_infect.c runtime/tf_rt.c runtime/tf_rt.h runtime/generated/TfInfect.c runtime/generated/TfInfect.h | stage-tmtc
-	@mkdir -p build
+$(INFECT): test/test_infect.c runtime/tf_rt.c runtime/tf_rt.h runtime/generated/TfInfect.c runtime/generated/TfInfect.h | stage-tmtc
+	@mkdir -p build/$(PLAT)
 	$(CC) $(SAN) -Iruntime -Iruntime/generated -I$(RT) test/test_infect.c runtime/generated/TfInfect.c runtime/tf_rt.c \
 	  $(RT)/tmt_c_rt_core.c -o $@
 
-test: build/test_infect | stage-tmtc
-	./build/test_infect test/infect.tsv
+test: $(INFECT) | stage-tmtc
+	./$(INFECT) test/infect.tsv
 	sh test/test_survey_watchdog.sh
 	sh test/test_survey_retry.sh
 	sh test/test_survey_timeout_cap.sh
+	sh test/test_history.sh
 
 verify-fstar: stage-tmtc
 	sh fstar/verify.sh

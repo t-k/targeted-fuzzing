@@ -18,7 +18,9 @@
 # Writes results/<target>/<run name>/trials.tsv, one line per trial:
 #   id, variant, trial, result, executions, reached, infected, seconds, label
 # result is output (outputs differ), property (a check or sanitizer fails only in the mutant run),
-# timeout, original (the original fails on the input: a bug of the target) or none.
+# timeout, original (the original fails on the input: a bug of the target), stateful (outputs
+# differ only after some of the inputs run before it; the shortest such history is kept in
+# results/<target>/<run name>/stateful/), flaky (a kill that does not replay even so) or none.
 set -eu
 ROOT=$(pwd)
 T=$1 H=$2 TARGETS=$3 RUN=$4
@@ -56,7 +58,7 @@ set -u
 t=\$1 v=\$2 s=\$3
 IFS="\$(printf '\\t')" read -r id site rule op param label <"$D/target.\$t"
 export TF_SITE=\$site TF_RULE=\$rule TF_OP=\$op TF_PARAM=\$param
-export ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1 UBSAN_OPTIONS=halt_on_error=1
+export ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1:max_malloc_fill_size=1048576 UBSAN_OPTIONS=halt_on_error=1
 d="$D/runs/\$t-\$v-\$s"
 mkdir -p "\$d"
 start=\$(date +%s)
@@ -65,7 +67,7 @@ execs=""
 case \$v in
   lf_*)
     case \$v in lf_plain) fb=0 i2s=0 ;; lf_dist) fb=1 i2s=0 ;; lf_dist_i2s) fb=1 i2s=1 ;; esac
-    TF_FEEDBACK=\$fb TF_I2S=\$i2s "$OUT/tf_kill_$H" -seed=\$s -runs=$RUNS -max_total_time=$SECS -max_len=$MAX_LEN \\
+    TF_HISTORY_DIR="\$d" TF_FEEDBACK=\$fb TF_I2S=\$i2s "$OUT/tf_kill_$H" -seed=\$s -runs=$RUNS -max_total_time=$SECS -max_len=$MAX_LEN \\
       -timeout=10 -rss_limit_mb=2048 -use_value_profile=1 -print_final_stats=1 -seed_inputs=@"$D/seeds.\$t.csv" \\
       -artifact_prefix="\$d/" >"\$d/log" 2>&1
     art=\$(find "\$d" -maxdepth 1 \\( -name 'crash-*' -o -name 'timeout-*' -o -name 'oom-*' \\) | head -n 1)
@@ -75,10 +77,10 @@ case \$v in
     cmplog=""
     [ "\$v" = afl_cmplog ] && cmplog="-c $OUT/tf_kill_cmplog_$H"
     # afl-fuzz refuses ASan settings that do not abort on an error or that symbolize.
-    ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1:abort_on_error=1:symbolize=0 \\
+    ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1:max_malloc_fill_size=1048576:abort_on_error=1:symbolize=0 \\
       UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:symbolize=0 \\
       AFL_BENCH_UNTIL_CRASH=1 AFL_NO_UI=1 AFL_SKIP_CPUFREQ=1 AFL_NO_AFFINITY=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 \\
-      AFL_SKIP_CRASHES=1 AFL_NO_STARTUP_CALIBRATION=1 \\
+      AFL_SKIP_CRASHES=1 AFL_NO_STARTUP_CALIBRATION=1 TF_HISTORY_DIR="\$d" \\
       afl-fuzz -i "$D/corpus.\$t" -o "\$d/afl" -s \$s -V $SECS -E $RUNS -m none -t 10000 -G $MAX_LEN \$cmplog \\
       -- "$OUT/tf_kill_afl_$H" >"\$d/log" 2>&1
     art=\$(find "\$d/afl" -path '*/crashes/id:*' -o -path '*/hangs/id:*' 2>/dev/null | sort | head -n 1)
@@ -103,10 +105,46 @@ if [ -n "\$art" ]; then
     if grep -q '^TF: kill by output' "\$d/replay.log"; then result=output
     elif grep -q 'ERROR: libFuzzer: timeout' "\$d/replay.log"; then result=timeout
     elif grep -q 'ERROR: \\|runtime error:\\|deadly signal' "\$d/replay.log"; then result=property
-    else result=flaky
+    else
+      # The kill may need state an earlier input left in the target (tf_kill.c): replay the
+      # history the harness wrote, then the input. If that kills, find the shortest suffix of the
+      # history that still kills (binary search), then try its oldest input alone.
+      result=flaky
+      n=0
+      [ -f "\$d/history.bin" ] && n=\$(python3 "$ROOT/eval/history.py" "\$d/history.bin" "\$d")
+      replay_suffix() { # <k> [only-oldest]: replay the last k history inputs (or only the oldest of them), then the input
+        hist=""
+        i=\$((n - \$1))
+        if [ "\${2:-}" = only-oldest ]; then hist="\$d/history-\$i"
+        else while [ \$i -lt \$n ]; do hist="\$hist \$d/history-\$i"; i=\$((i + 1)); done
+        fi
+        # shellcheck disable=SC2086
+        "$OUT/tf_kill_$H" -timeout=30 \$hist "\$art" >"\$d/replay-history.log" 2>&1 || true
+        grep -q '^TF: kill by output\\|ERROR: \\|runtime error:\\|deadly signal' "\$d/replay-history.log"
+      }
+      if [ \$n -gt 0 ] && replay_suffix \$n; then
+        result=stateful
+        lo=0 hi=\$n
+        while [ \$((hi - lo)) -gt 1 ]; do
+          mid=\$(((lo + hi) / 2))
+          if replay_suffix \$mid; then hi=\$mid; else lo=\$mid; fi
+        done
+        replay_suffix \$hi only-oldest && keep=\$((n - hi)) || keep=""
+        mkdir -p "$RES/stateful"
+        tag="\$t-\$v-\$s"
+        if [ -n "\$keep" ]; then
+          cp "\$d/history-\$keep" "$RES/stateful/\$tag.before-0"
+        else
+          i=\$((n - hi)) j=0
+          while [ \$i -lt \$n ]; do cp "\$d/history-\$i" "$RES/stateful/\$tag.before-\$j"; i=\$((i + 1)); j=\$((j + 1)); done
+        fi
+        cp "\$art" "$RES/stateful/\$tag.input"
+      fi
     fi
   fi
 fi
+# The history is 32 MiB a run; only the kept files under stateful/ are needed afterwards.
+rm -f "\$d/history.bin" "\$d"/history-*
 prog=\$(sed -n 's/^TF: runs=[0-9]* reached=\\([0-9]*\\) infected=\\([0-9]*\\).*/\\1\\t\\2/p' "\$d/log" | tail -n 1)
 printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "\$id" "\$v" "\$s" "\$result" "\${execs:-?}" "\${prog:-?	?}" "\$((end - start))" "\$label"
 EOF

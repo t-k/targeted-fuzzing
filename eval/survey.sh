@@ -29,7 +29,8 @@ RETRY_CAP=${RETRY_CAP:-600}
 MAX_TIMEOUTS=${MAX_TIMEOUTS:-3}
 MUTANTS=${MUTANTS:-$OUT/mutants.tsv}
 mkdir -p "$RES"
-export ASAN_OPTIONS="exitcode=86:detect_leaks=0:allocator_may_return_null=1:handle_abort=0:symbolize=0"
+# max_malloc_fill_size: fresh heap blocks up to 1 MiB are filled (0xbe), not left with what earlier inputs wrote.
+export ASAN_OPTIONS="exitcode=86:detect_leaks=0:allocator_may_return_null=1:max_malloc_fill_size=1048576:handle_abort=0:symbolize=0"
 export UBSAN_OPTIONS="exitcode=87:halt_on_error=1:print_stacktrace=0"
 
 for h in $HARNESSES; do
