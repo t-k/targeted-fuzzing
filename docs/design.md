@@ -70,8 +70,8 @@ Outcomes:
 
 A mutant that is locally distinguishable can still be globally equivalent, because callers may never produce the distinguishing state. So triage only orders targets and never removes one, except for an equivalence candidate with complete bounds.
 
-- Implementation: the product program is generated from TMT-C's patch model (`TmtCPatch.fst`) so that the mutant semantics match TMT-C exactly. Generation is F*, extracted to C. CBMC is TCB.
-- Verified: generated mutant code matches the TMT-C runtime's semantics for the same `(rule, op, param)`. This is an F* lemma over `TmtCTypes` and `TmtCInterval`.
+- Implementation: the product harness includes the tmt-cc instrumented translation unit and links the fuzzer's own probe runtime (`runtime/tf_rt.c`). The original run has the runtime off; the mutant run sets the mutant with `tf_rt_set_mutant`. The mutant semantics are therefore the fuzzer's by construction, and no separate model of the mutant needs to be generated or verified (spike S6). Function preconditions come from PAL contracts where the code has them; otherwise the entry state is unconstrained within the bounds, which can only add spurious "differs" verdicts, never spurious equivalences. CBMC is TCB.
+- Every harness first runs a reachability check (an `assert(0)` that must fail), and a verdict counts only when the equality assertion is the sole failure: in S6, an under-unwound constructor loop in the runtime made every check pass vacuously.
 
 ### 4.3 Local goals from counterexamples
 
