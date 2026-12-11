@@ -25,6 +25,7 @@ $(FLIP): test/test_flip.c runtime/tf_rt.c runtime/tf_rt.h runtime/generated/TfIn
 	  $(RT)/tmt_c_rt_core.c -o $@
 
 test: $(INFECT) $(FLIP) | stage-tmtc
+	python3 -B -m unittest discover -s test -p test_report.py
 	./$(INFECT) test/infect.tsv
 	./$(FLIP)
 	sh test/test_survey_watchdog.sh
@@ -38,6 +39,8 @@ verify-fstar: stage-tmtc
 verify-pict:
 	pict test/infect.pict /o:3 /e:test/infect.seed.tsv | cmp -s - test/infect.tsv || { echo "test/infect.tsv is stale" >&2; exit 1; }
 	pict-check test/infect.pict test/infect.seed.tsv test/infect.tsv
+	pict test/report.pict /o:3 /e:test/report.seed.tsv | cmp -s - test/report.tsv || { echo "test/report.tsv is stale" >&2; exit 1; }
+	pict-check test/report.pict test/report.seed.tsv test/report.tsv
 
 # The campaign controller model (docs/design.md 4.8), and broken variants that it must reject.
 verify-tla:

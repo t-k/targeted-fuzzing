@@ -35,6 +35,7 @@ python3 eval/report.py results/pulsec/b1-killable/trials.tsv lf_plain
 
 ## Notes
 
+- 検出件数は試行の結果から数える。検出した試行の実行回数が`?`または空欄の場合、その変異・方式の実行回数の中央値と基準方式との比較を`n/a`と表示する。検出までの秒数を使うには`report.py <trials.tsv> <baseline> seconds`を実行する。A12とWilcoxon検定の全体集計には、選んだ指標で比較できた変異を使う。
 - Site IDs come from the order in which `eval/build.sh` compiles the instrumented sources; every
   flavor compiles them in the same order and the script checks that the site tables agree.
   Each source's first ID is recorded in `results/<target>/site-bases.tsv` (it comes back with

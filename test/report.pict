@@ -1,0 +1,3 @@
+Result: output, property, timeout, stateful, original, flaky, none
+Metric: execs, seconds
+Value: measured, unknown, empty

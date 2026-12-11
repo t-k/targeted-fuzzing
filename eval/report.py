@@ -117,8 +117,11 @@ def main():
             tid, variant, result = c[0], c[1], c[3]
             labels[tid] = c[8]
             outcomes[variant][result] += 1
-            killed = result in KILLS and c[col] not in ("?", "")
-            data[tid][variant].append(float(c[col]) if killed else math.inf)
+            # infは未検出、Noneは検出済みで計測値が欠けた試行。
+            value = math.inf
+            if result in KILLS:
+                value = None if c[col] in ("?", "") else float(c[col])
+            data[tid][variant].append(value)
     variants = sorted({v for t in data.values() for v in t}, key=lambda v: (v != baseline, v))
     print(f"metric: {metric}; baseline: {baseline}")
     print("target\tvariant\tkills\tmedian\tA12 vs baseline\tp")
@@ -130,15 +133,19 @@ def main():
             xs = data[tid].get(v)
             if not xs:
                 continue
-            kills = sum(1 for x in xs if not math.isinf(x))
+            kills = sum(x != math.inf for x in xs)
+            measured = None not in xs
             cmp = ""
             if base and v != baseline:
-                a = a12(xs, base)
-                a12s[v].append(a)
-                p = mann_whitney_p(xs, base)
-                cmp = f"{a:.2f}\t{p:.3f}"
-                wins[v][0 if p < 0.05 and a > 0.5 else 1 if p < 0.05 else 2] += 1
-            print(f"{labels[tid][:70]}\t{v}\t{kills}/{len(xs)}\t{median(xs)}\t{cmp}")
+                cmp = "n/a\tn/a"
+                if measured and None not in base:
+                    a = a12(xs, base)
+                    a12s[v].append(a)
+                    p = mann_whitney_p(xs, base)
+                    cmp = f"{a:.2f}\t{p:.3f}"
+                    wins[v][0 if p < 0.05 and a > 0.5 else 1 if p < 0.05 else 2] += 1
+            middle = median(xs) if measured else "n/a"
+            print(f"{labels[tid][:70]}\t{v}\t{kills}/{len(xs)}\t{middle}\t{cmp}")
     print()
     print("variant\tbetter\tworse\tno significant difference (targets, p < 0.05)")
     for v in variants:
@@ -147,12 +154,15 @@ def main():
     print()
     print("variant\ttargets\tmean A12\tkills\tWilcoxon p (A12 - 0.5 over targets)")
     for v in variants:
-        kills = sum(1 for t in data.values() for x in t.get(v, []) if not math.isinf(x))
+        kills = sum(x != math.inf for t in data.values() for x in t.get(v, []))
         trials = sum(len(t.get(v, [])) for t in data.values())
         if v == baseline:
-            print(f"{v}\t{len(data)}\t-\t{kills}/{trials}\t-")
+            targets = sum(v in t for t in data.values())
+            print(f"{v}\t{targets}\t-\t{kills}/{trials}\t-")
         elif a12s[v]:
             print(f"{v}\t{len(a12s[v])}\t{sum(a12s[v]) / len(a12s[v]):.3f}\t{kills}/{trials}\t{wilcoxon_p([a - 0.5 for a in a12s[v]]):.3f}")
+        else:
+            print(f"{v}\t0\t-\t{kills}/{trials}\t-")
     print()
     print("variant\toutcomes")
     for v in variants:
