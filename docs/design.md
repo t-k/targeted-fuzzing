@@ -170,7 +170,7 @@ libFuzzer is the driver (TCB): the input loop, corpus, merge, minimization, fork
 - counters registered through `__sanitizer_cov_8bit_counters_init` and `__sanitizer_cov_pcs_init`;
 - a wrapper around the target's `LLVMFuzzerTestOneInput` that runs the original and the mutant.
 
-A driver of our own is considered only if libFuzzer blocks something measured as important, for example per-target corpora or resetting target state.
+独立したドライバーをlibFuzzerの置き換え候補にする。採用時には、同じ対象と予算でB1とB2の評価条件を満たし、再現入力の保存と再実行、時間・メモリの上限、既存のコーパスの読み込みを確認する。定量評価は`eval/replacement.py`で判定する。
 
 ### 4.11 Outputs
 
