@@ -6,15 +6,19 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from eval import replacement
+from eval import replacement, evidence as archive_io
 
 
-def write_run(path, outcome, evidence="complete"):
+def write_run(path, outcome, evidence="complete", modify=None):
+    dest = path
+    path = path.with_name(path.name + "-raw")
     path.mkdir()
+    (path / "versions.txt").write_text("source v1")
+    target = dest.name
     (path / "settings.txt").write_text(
         "variants=lf_plain candidate trials=10 runs=10000 secs=60 jobs=2 max_len=8193\n"
     )
-    (path / "targets.tsv").write_text("target\t1\t2\t3\t0\t-\tcase\n")
+    (path / "targets.tsv").write_text(f"{target}\t1\t2\t3\t0\t-\tcase\n")
     rows = []
     for variant in ("lf_plain", "candidate"):
         for attempt in range(1, 11):
@@ -28,7 +32,7 @@ def write_run(path, outcome, evidence="complete"):
                     seconds = 5
                     if attempt == 10:
                         result = "none"
-            rows.append(["target", variant, attempt, result, 200, "?", "?", seconds, "case"])
+            rows.append([target, variant, attempt, result, 200, "?", "?", seconds, "case"])
     if evidence == "missing":
         rows.pop()
     elif evidence == "duplicate":
@@ -37,6 +41,9 @@ def write_run(path, outcome, evidence="complete"):
         rows[-2][7] = "?"
     with (path / "trials.tsv").open("w", newline="") as stream:
         csv.writer(stream, delimiter="\t").writerows(rows)
+    if modify:
+        modify(path)
+    archive_io.archive(path, dest, dest.name.upper(), target, "a"*40, "clean", "test")
 
 
 def run_gate(b1, b2=None):
@@ -106,9 +113,12 @@ class ReplacementTests(unittest.TestCase):
         for case, invalidate in cases.items():
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                write_run(root / "b1", "improved")
+                if case == "errors":
+                    with self.assertRaises(ValueError):
+                        write_run(root / "b1", "improved", modify=invalidate)
+                    continue
+                write_run(root / "b1", "improved", modify=invalidate)
                 write_run(root / "b2", "improved")
-                invalidate(root / "b1")
                 status, output = run_gate(root / "b1", root / "b2")
                 self.assertEqual(status, 2, output)
 
@@ -143,3 +153,52 @@ class ReplacementTests(unittest.TestCase):
             with self.subTest(baseline=baseline, candidate=candidate):
                 with redirect_stdout(io.StringIO()), patch.object(replacement, "mann_whitney_p", return_value=0.01):
                     self.assertFalse(replacement.assess("B1", [("a", "case", baseline, candidate)]))
+
+    def test_archive_matrix(self):
+        with Path(__file__).with_name("archive.tsv").open() as stream:
+            for kind, change, exists in list(csv.reader(stream, delimiter="\t"))[1:]:
+                with self.subTest(kind=kind, change=change, exists=exists), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    path = root / kind.lower()
+                    write_run(path, "improved")
+                    if exists == "yes":
+                        with self.assertRaises(FileExistsError):
+                            archive_io.archive(root / (path.name + "-raw"), path, kind, "other", "b"*40, "clean", "test")
+                    if change != "clean":
+                        suffix = ".tsv" if change in ("targets", "trials") else ".txt"
+                        (path / (change + suffix)).write_text("changed")
+                        with self.assertRaises(ValueError):
+                            archive_io.verify(path, kind)
+                    else:
+                        self.assertEqual(archive_io.verify(path, kind)[0], path.name)
+                        with self.assertRaises(ValueError):
+                            archive_io.verify(path, "B2" if kind == "B1" else "B1")
+
+    def test_duplicate_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_run(root / "b1", "improved")
+            archive_io.archive(root / "b1-raw", root / "b2", "B2", "other", "a"*40, "clean", "test")
+            self.assertEqual(run_gate(root / "b1", root / "b2")[0], 2)
+
+    def test_distinct_targets(self):
+        missing = float("inf")
+        rows = [("a", "win", [20]*8 + [missing]*2, [5]*10),
+                ("b", "loss", [20] + [missing]*9, [missing]*10)]
+        with redirect_stdout(io.StringIO()):
+            self.assertFalse(replacement.assess("B1", rows))
+
+    def test_fractional_times_and_error(self):
+        for result, expected in (("output", 0), ("error", 2)):
+            with tempfile.TemporaryDirectory() as tmp:
+                def modify(path):
+                    trials = path / "trials.tsv"
+                    text = trials.read_text().replace("\t5\tb1", "\t0.005\tb1")
+                    trials.write_text(text.replace("\toutput\t", f"\t{result}\t"))
+
+                root = Path(tmp)
+                write_run(root / "b1", "improved", modify=modify)
+                write_run(root / "b2", "improved")
+                self.assertEqual(run_gate(root / "b1", root / "b2")[0], expected)
+                (root / "b1" / "manifest.json").unlink()
+                self.assertEqual(run_gate(root / "b1", root / "b2")[0], 2)

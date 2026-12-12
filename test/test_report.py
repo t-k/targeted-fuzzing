@@ -72,3 +72,30 @@ class ReportTests(unittest.TestCase):
         self.assertIn("unpaired\tnew\t1/1\t8\t", lines)
         self.assertIn("base\t1\t-\t0/1\t-", lines)
         self.assertIn("new\t0\t-\t2/2\t-", lines)
+
+    def test_invalid(self):
+        for value in ("bogus", "nan", "-1", "inf"):
+            with self.assertRaises(ValueError):
+                render([trial("a", "v", "output", value, 1)], "execs")
+        with self.assertRaises(ValueError):
+            render([trial("a", "v", "unknown", 1, 1)], "execs")
+
+    def test_summary(self):
+        lines = render([trial("a", "v", "output", 1, ".001"),
+                        trial("a", "v", "error", 2, 0, 2),
+                        trial("b", "v", "none", 3, 1)], "seconds")
+        self.assertIn("a\tv\t1/1\t0.001\t", lines)
+        self.assertIn("v\t2\t1\t1/2\t1/2", lines)
+        self.assertIn("a\tv\t1.000\t0.207–1.000", lines)
+
+    def test_tied_ranks(self):
+        import math
+        self.assertAlmostEqual(report.wilcoxon_p([1]*15 + [-1]*6),
+                               math.erfc(49 / math.sqrt(2 * 21 * 121 / 4)))
+
+    def test_row_boundaries(self):
+        row = trial("a", "v", "none", 1, 1)
+        for invalid in ([], [row[:8]], [row, row], [trial("a", "v", "none", 1, 1, 0)]):
+            with self.subTest(rows=invalid), self.assertRaises(ValueError):
+                render(invalid, "seconds")
+        self.assertIn("a\tv\t0/1\t>budget\t", render([row], "seconds"))

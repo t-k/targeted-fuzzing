@@ -38,6 +38,8 @@ verify-fstar: stage-tmtc
 	sh fstar/verify.sh
 
 verify-pict:
+	pict test/archive.pict /o:3 /e:test/archive.seed.tsv | cmp -s - test/archive.tsv || { echo "test/archive.tsv is stale" >&2; exit 1; }
+	pict-check test/archive.pict test/archive.seed.tsv test/archive.tsv
 	pict test/infect.pict /o:3 /e:test/infect.seed.tsv | cmp -s - test/infect.tsv || { echo "test/infect.tsv is stale" >&2; exit 1; }
 	pict-check test/infect.pict test/infect.seed.tsv test/infect.tsv
 	pict test/report.pict /o:3 /e:test/report.seed.tsv | cmp -s - test/report.tsv || { echo "test/report.tsv is stale" >&2; exit 1; }
@@ -47,5 +49,6 @@ verify-pict:
 
 # The campaign controller model (docs/design.md 4.8), and broken variants that it must reject.
 verify-tla:
+	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-archive-states Archive.tla -config Archive.cfg | grep -q 'No error has been found'
 	cd tla && tla2tools -workers 4 -metadir $(CURDIR)/build/tla-states TfCampaign.tla -config TfCampaign.cfg | grep -q 'No error has been found'
 	sh tla/check-mutants.sh

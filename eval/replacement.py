@@ -9,15 +9,16 @@ from collections import defaultdict
 from pathlib import Path
 from statistics import median
 
-from .report import KILLS, a12, mann_whitney_p
+from .evidence import KILLS, rows, verify
+from .report import a12, mann_whitney_p
 
 OTHER_OUTCOMES = {"none", "original", "flaky"}
 MIN_TRIALS = 10
 ALPHA = 0.05
 
 
-def read_run(path, baseline, candidate):
-    settings = (path / "settings.txt").read_text().strip()
+def read_run(files, baseline, candidate):
+    settings = files["settings.txt"].read().strip()
     match = re.fullmatch(
         r"variants=(.+) trials=([0-9]+) runs=([0-9]+) secs=([0-9]+) jobs=([0-9]+) max_len=([0-9]+)",
         settings,
@@ -29,11 +30,8 @@ def read_run(path, baseline, candidate):
         raise ValueError(f"試行には{MIN_TRIALS}回以上の反復と正の予算が必要です")
     if not {baseline, candidate} <= set(match[1].split()):
         raise ValueError("settings.txtに基準方式と候補方式の両方が必要です")
-    if (path / "errors").exists():
-        raise ValueError("実行エラーが記録されています")
-
     labels = {}
-    with (path / "targets.tsv").open(newline="") as source:
+    with files["targets.tsv"] as source:
         for row in csv.reader(source, delimiter="\t", quoting=csv.QUOTE_NONE):
             if not row or row[0].startswith("#"):
                 continue
@@ -44,11 +42,8 @@ def read_run(path, baseline, candidate):
         raise ValueError("評価対象がありません")
 
     trials = defaultdict(dict)
-    with (path / "trials.tsv").open(newline="") as source:
-        rows = csv.reader(source, delimiter="\t", quoting=csv.QUOTE_NONE)
-        for line, row in enumerate(rows, 1):
-            if len(row) < 9:
-                raise ValueError(f"trials.tsvの{line}行目で列が不足しています")
+    with files["trials.tsv"] as source:
+        for line, row in enumerate(rows(source), 1):
             target, variant, attempt, result, execs, _, _, seconds, label = row[:9]
             if variant not in (baseline, candidate):
                 continue
@@ -59,9 +54,9 @@ def read_run(path, baseline, candidate):
             if not 1 <= attempt <= attempts or attempt in trials[key]:
                 raise ValueError(f"trials.tsvの{line}行目の試行番号が範囲外または重複しています")
             if result in KILLS:
-                if not execs.isdecimal() or not seconds.isdecimal():
+                if not execs.isdecimal() or seconds in ("", "?"):
                     raise ValueError(f"trials.tsvの{line}行目の検出に実行回数または秒数がありません")
-                measurement = int(seconds)
+                measurement = float(seconds)
             elif result in OTHER_OUTCOMES:
                 measurement = math.inf
             else:
@@ -78,7 +73,10 @@ def read_run(path, baseline, candidate):
 def assess(benchmark, comparisons):
     effects = []
     baseline_kills = candidate_kills = 0
+    baseline_targets = candidate_targets = 0
     for location, label, baseline, candidate in comparisons:
+        baseline_targets += any(map(math.isfinite, baseline))
+        candidate_targets += any(map(math.isfinite, candidate))
         baseline_kills += sum(math.isfinite(value) for value in baseline)
         candidate_kills += sum(math.isfinite(value) for value in candidate)
         effects.append((
@@ -98,12 +96,14 @@ def assess(benchmark, comparisons):
             failures.append(f"{location} {label}の検出までの試行時間が悪化しました（中央値 {before} → {after}）")
         elif current < reference:
             improved = True
+    if candidate_targets < baseline_targets:
+        failures.append("検出対象数が減りました")
     if candidate_kills < baseline_kills:
         failures.append("検出件数が減りました")
     if not improved:
         failures.append("中央値の改善が確認できた対象がありません")
 
-    print(f"{benchmark} {len(effects)}対象、検出 {baseline_kills} → {candidate_kills}")
+    print(f"{benchmark} {len(effects)}対象、検出対象 {baseline_targets} → {candidate_targets}、検出 {baseline_kills} → {candidate_kills}")
     for failure in failures:
         print(f"  {failure}")
     return not failures
@@ -121,6 +121,8 @@ def main(argv=None):
 
     accepted = complete = True
     seen = set()
+    datasets = set()
+    targets = set()
     for benchmark, paths in (("B1", args.b1), ("B2", args.b2)):
         if not paths:
             print(f"{benchmark}の試行結果がありません")
@@ -136,7 +138,13 @@ def main(argv=None):
                 continue
             seen.add(resolved)
             try:
-                records = list(read_run(path, args.baseline, args.candidate))
+                dataset, files = verify(path, benchmark)
+                records = list(read_run(files, args.baseline, args.candidate))
+                ids = {record[0] for record in records}
+                if dataset in datasets or targets.intersection(ids):
+                    raise ValueError("データセットまたは対象IDが重複しています")
+                datasets.add(dataset)
+                targets.update(ids)
             except (OSError, ValueError) as error:
                 print(f"{benchmark} {path} {error}")
                 valid = False

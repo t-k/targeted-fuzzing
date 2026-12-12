@@ -19,7 +19,19 @@ import math
 import sys
 from collections import defaultdict
 
-KILLS = {"output", "property", "timeout", "stateful"}
+if __package__:
+    from .evidence import KILLS, rows
+else:
+    from evidence import KILLS, rows
+
+
+def interval(count, n):
+    # Wilsonの95%信頼区間
+    z = 1.959963984540054
+    p = count / n
+    center = count + z*z/2
+    radius = z * math.sqrt(count*(1-p) + z*z/4)
+    return f"{max(0, (center-radius)/(n+z*z)):.3f}–{min(1, (center+radius)/(n+z*z)):.3f}"
 
 
 def a12(xs, ys):
@@ -91,7 +103,7 @@ def wilcoxon_p(ds):
         dev = abs(2 * w - 2 * mean)
         extreme = sum(c for k, c in dist.items() if abs(k - 2 * mean) >= dev - 1e-9)
         return min(1.0, extreme / 2**n)
-    var = n * (n + 1) * (2 * n + 1) / 24
+    var = sum(r * r for r in ranks) / 4
     z = (abs(w - mean) - 0.5) / math.sqrt(var)
     return math.erfc(max(z, 0) / math.sqrt(2))
 
@@ -99,30 +111,31 @@ def wilcoxon_p(ds):
 def median(xs):
     s = sorted(xs)
     m = s[(len(s) - 1) // 2] if len(s) % 2 else (s[len(s) // 2 - 1] + s[len(s) // 2]) / 2
-    return ">budget" if math.isinf(m) else f"{m:.0f}"
+    return ">budget" if math.isinf(m) else f"{m:.12g}"
 
 
 def main():
     path = sys.argv[1]
     baseline = sys.argv[2] if len(sys.argv) > 2 else "lf_plain"
     metric = sys.argv[3] if len(sys.argv) > 3 else "execs"
+    if metric not in ("execs", "seconds"):
+        raise ValueError("指標が不正です")
     col = 4 if metric == "execs" else 7
     data = defaultdict(lambda: defaultdict(list))
     labels, outcomes = {}, defaultdict(lambda: defaultdict(int))
     with open(path) as f:
-        for line in f:
-            c = line.rstrip("\n").split("\t")
-            if len(c) < 9:
-                continue
+        for c in rows(f):
             tid, variant, result = c[0], c[1], c[3]
             labels[tid] = c[8]
             outcomes[variant][result] += 1
+            if result == "error":
+                continue
             # infは未検出、Noneは検出済みで計測値が欠けた試行。
             value = math.inf
             if result in KILLS:
                 value = None if c[col] in ("?", "") else float(c[col])
             data[tid][variant].append(value)
-    variants = sorted({v for t in data.values() for v in t}, key=lambda v: (v != baseline, v))
+    variants = sorted(outcomes, key=lambda v: (v != baseline, v))
     print(f"metric: {metric}; baseline: {baseline}")
     print("target\tvariant\tkills\tmedian\tA12 vs baseline\tp")
     wins = defaultdict(lambda: [0, 0, 0])  # better, worse, no difference (p < 0.05)
@@ -164,6 +177,18 @@ def main():
         else:
             print(f"{v}\t0\t-\t{kills}/{trials}\t-")
     print()
+    print("variant\tvalid\tinvalid\tdetected targets\tdetected trials")
+    for v in variants:
+        groups = [t[v] for t in data.values() if v in t]
+        counts = [sum(x != math.inf for x in group) for group in groups]
+        valid = sum(map(len, groups))
+        detected = sum(k > 0 for k in counts)
+        print(f"{v}\t{valid}\t{outcomes[v].get('error', 0)}\t{detected}/{len(groups)}\t{sum(counts)}/{valid}")
+    print("target id\tvariant\trate\tWilson 95%")
+    for tid, groups in sorted(data.items()):
+        for v, group in sorted(groups.items()):
+            count = sum(x != math.inf for x in group)
+            print(f"{tid}\t{v}\t{count/len(group):.3f}\t{interval(count, len(group))}")
     print("variant\toutcomes")
     for v in variants:
         print(f"{v}\t" + ", ".join(f"{k} {n}" for k, n in sorted(outcomes[v].items())))
