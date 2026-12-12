@@ -33,6 +33,7 @@ test: $(INFECT) $(FLIP) | stage-tmtc
 	sh test/test_survey_retry.sh
 	sh test/test_survey_timeout_cap.sh
 	sh test/test_history.sh
+	sh test/test_boundary.sh
 
 verify-fstar: stage-tmtc
 	sh fstar/verify.sh
@@ -46,9 +47,12 @@ verify-pict:
 	pict-check test/report.pict test/report.seed.tsv test/report.tsv
 	pict test/replacement.pict /o:3 /e:test/replacement.seed.tsv | cmp -s - test/replacement.tsv || { echo "test/replacement.tsv is stale" >&2; exit 1; }
 	pict-check test/replacement.pict test/replacement.seed.tsv test/replacement.tsv
+	pict test/boundary.pict /o:3 /e:test/boundary.seed.tsv | cmp -s - test/boundary.tsv || { echo "test/boundary.tsv is stale" >&2; exit 1; }
+	pict-check test/boundary.pict test/boundary.seed.tsv test/boundary.tsv
 
 # The campaign controller model (docs/design.md 4.8), and broken variants that it must reject.
 verify-tla:
 	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-archive-states Archive.tla -config Archive.cfg | grep -q 'No error has been found'
 	cd tla && tla2tools -workers 4 -metadir $(CURDIR)/build/tla-states TfCampaign.tla -config TfCampaign.cfg | grep -q 'No error has been found'
+	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-boundary-states TfBoundary.tla -config TfBoundary.cfg | grep -q 'No error has been found'
 	sh tla/check-mutants.sh

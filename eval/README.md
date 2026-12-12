@@ -45,6 +45,17 @@ python3 -m eval.replacement --baseline lf_plain --candidate candidate --b1 /path
 
 終了コードは通過が`0`、条件未達が`1`、欠落・重複・実行エラーなどで判定を保留した場合が`2`。B2の試行を生成する入口は未実装。判定ツールは記録された比較条件と結果を検査するため、対象を事前に選んだこと、各方式が同じ予算で走ったこと、候補がlibFuzzerに依存せず動くことは実行環境で確かめる。
 
+### 比較境界ランナー
+
+`eval/build.sh <target> boundary`でlibFuzzerをリンクしない`tf_boundary_<harness>`をビルドする。元のコーパスを先に確認し、観測した比較の値でシードを書き換える。候補入力は入力予算に含め、元の実装と変異の出力に差が出た入力を保存する。同じコーパスと設定から再現可能な固定順で探索する。
+
+```sh
+sbx vault --image targeted-fuzzing-dev:latest --cpus 8 --memory 16G --harvest -- \
+  sh eval/campaign.sh trials pulsec compiler infection 20 boundary-b1 lf_plain boundary
+```
+
+試行では`SECS`と`RUNS`を使い、各シードの編集候補は32通りまで試す。キャンペーンは保存した入力の再判定に既存のlibFuzzer版を使う。独立ランナーが保存するのは出力の差を確認した入力であり、実行エラーは比較に使える検出として数えない。シードが`MAX_LEN`を超える場合は実行エラーになる。
+
 ## Notes
 
 - 検出件数は試行の結果から数える。検出した試行の実行回数が`?`または空欄の場合、その変異・方式の実行回数の中央値と基準方式との比較を`n/a`と表示する。検出までの秒数を使うには`report.py <trials.tsv> <baseline> seconds`を実行する。A12とWilcoxon検定の全体集計には、選んだ指標で比較できた変異を使う。

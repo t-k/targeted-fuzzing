@@ -13,6 +13,7 @@
 #   lf_dist_i2s   lf_dist, and our input-to-state mutator for half of the mutations
 #   afl           AFL++ (afl-fuzz), stopping at the first crash
 #   afl_cmplog    AFL++ with a CmpLog binary (-c)
+#   boundary      比較に現れた値を使って初期シードを編集する独立ランナー
 #
 # Environment: TRIALS (10), RUNS (2000000), SECS (300), JOBS (nproc), MAX_LEN (8193).
 # Writes results/<target>/<run name>/trials.tsv, one line per trial:
@@ -73,7 +74,26 @@ mkdir -p "\$d"
 start=\$(date +%s)
 art=""
 execs=""
+failed=0
 case \$v in
+  boundary)
+    if timeout -k 5 "$SECS" "$OUT/tf_boundary_$H" "\$site" "\$rule" "\$op" "\$param" "$MAX_LEN" "$RUNS" 32 \
+      "$D/seeds.\$t" "\$d/boundary.input" >"\$d/summary" 2>"\$d/log"; then
+      if read -r outcome execs <"\$d/summary"; then
+        case \$outcome in
+          none) ;;
+          output) if [ -f "\$d/boundary.input" ]; then art="\$d/boundary.input"; else failed=1; fi ;;
+          *) failed=1 ;;
+        esac
+      else
+        failed=1
+      fi
+    else
+      rc=\$?
+      # 予算切れ以外の終了は評価不能としてログを残す。
+      if [ "\$rc" -ne 124 ]; then failed=1; fi
+    fi
+    ;;
   lf_*)
     case \$v in lf_plain) fb=0 i2s=0 ;; lf_dist) fb=1 i2s=0 ;; lf_dist_i2s) fb=1 i2s=1 ;; esac
     TF_HISTORY_DIR="\$d" TF_FEEDBACK=\$fb TF_I2S=\$i2s "$OUT/tf_kill_$H" -seed=\$s -runs=$RUNS -max_total_time=$SECS -max_len=$MAX_LEN \\
@@ -100,11 +120,12 @@ esac
 end=\$(date +%s)
 # A run that ends at once without a finding failed to start: keep its log (build/ does not survive
 # the sandbox).
-if [ -z "\$art" ] && [ \$((end - start)) -lt 3 ]; then
+if [ "\$failed" -eq 1 ] || { [ "\$v" != boundary ] && [ -z "\$art" ] && [ \$((end - start)) -lt 3 ]; }; then
   mkdir -p "$RES/errors"
   tail -n 40 "\$d/log" >"$RES/errors/\$t-\$v-\$s.log"
 fi
 result=none
+if [ "\$failed" -eq 1 ]; then result=error; fi
 if [ -n "\$art" ]; then
   # Classify with the libFuzzer binary: the original alone, then both.
   if ! TF_ORIG_ONLY=1 "$OUT/tf_kill_$H" -timeout=30 "\$art" >"\$d/orig.log" 2>&1; then
