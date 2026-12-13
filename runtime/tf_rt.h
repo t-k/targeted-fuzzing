@@ -59,4 +59,17 @@ typedef struct {
 size_t tf_rt_observations(uint32_t site, tf_obs *out, size_t max);
 
 uint32_t tf_rt_registered_sites(void);
+
+/* Propagation divergence feedback (docs/design.md 4.6):
+ * Records bounded downstream (site, outcome) traces after target_site executes during
+ * an original run and a mutant run (excluding target_site itself), then writes downstream
+ * divergence features into registered sanitizer coverage counters. */
+#define TF_PROP_TRACE_CAP 4096u
+#define TF_PROP_COUNTERS 512u
+void tf_rt_enable_prop_feedback(bool on);
+void tf_rt_begin_prop_orig(uint32_t target_site);
+void tf_rt_begin_prop_mutant(uint32_t target_site);
+void tf_rt_cancel_prop(void);
+uint32_t tf_rt_finish_prop(void);
+bool tf_rt_prop_truncated(void);
 #endif

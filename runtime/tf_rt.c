@@ -24,9 +24,20 @@ enum { MODE_OFF, MODE_OBSERVE, MODE_MUTANT };
 
 static uint8_t g_counters[TF_COUNTERS];
 static uintptr_t g_pcs[2u * TF_COUNTERS];
+static uint8_t g_prop_counters[TF_PROP_COUNTERS];
+static uintptr_t g_prop_pcs[2u * TF_PROP_COUNTERS];
 
 static int g_mode = MODE_OFF;
 static bool g_feedback = false;
+static bool g_prop_feedback = false;
+static int g_prop_phase = 0; /* 0=off, 1=orig, 2=mutant */
+static uint32_t g_prop_target_site = UINT32_MAX;
+static bool g_prop_armed = false;
+static bool g_prop_truncated = false;
+static uint32_t g_prop_orig[TF_PROP_TRACE_CAP];
+static uint32_t g_prop_orig_len = 0;
+static uint32_t g_prop_mut[TF_PROP_TRACE_CAP];
+static uint32_t g_prop_mut_len = 0;
 static tmt_rt_mutant_spec g_mutant;
 static uint32_t g_registered_sites = 0;
 
@@ -59,6 +70,12 @@ __attribute__((constructor)) static void tf_rt_register_counters(void) {
   }
   __sanitizer_cov_8bit_counters_init(g_counters, g_counters + TF_COUNTERS);
   __sanitizer_cov_pcs_init(g_pcs, g_pcs + 2u * TF_COUNTERS);
+  for (size_t i = 0; i < TF_PROP_COUNTERS; i++) {
+    g_prop_pcs[2u * i] = (uintptr_t)&g_prop_counters[i];
+    g_prop_pcs[2u * i + 1u] = (i == 0) ? 1u : 0u;
+  }
+  __sanitizer_cov_8bit_counters_init(g_prop_counters, g_prop_counters + TF_PROP_COUNTERS);
+  __sanitizer_cov_pcs_init(g_prop_pcs, g_prop_pcs + 2u * TF_PROP_COUNTERS);
 }
 
 void tf_rt_set_off(void) {
@@ -107,6 +124,134 @@ int tf_rt_set_target_mutant(uint32_t site, uint32_t rule, uint32_t op_or_mode, u
 }
 
 void tf_rt_enable_feedback(bool on) { g_feedback = on; }
+
+void tf_rt_enable_prop_feedback(bool on) { g_prop_feedback = on; }
+
+void tf_rt_begin_prop_orig(uint32_t target_site) {
+  tf_rt_begin_run();
+  g_prop_phase = 1;
+  g_prop_target_site = target_site;
+  g_prop_armed = false;
+  g_prop_truncated = false;
+  g_prop_orig_len = 0;
+  g_prop_mut_len = 0;
+  g_mode = MODE_OBSERVE;
+  memset(&g_mutant, 0, sizeof g_mutant);
+  __atomic_store_n(&tmt_rt_fast_active_site, TMT_RT_FAST_SLOWPATH, __ATOMIC_RELEASE);
+}
+
+void tf_rt_begin_prop_mutant(uint32_t target_site) {
+  tf_rt_begin_run();
+  g_prop_phase = 2;
+  g_prop_target_site = target_site;
+  g_prop_armed = false;
+  g_prop_mut_len = 0;
+  /* Keep active mutant spec while observing every site via slowpath. */
+  __atomic_store_n(&tmt_rt_fast_active_site, TMT_RT_FAST_SLOWPATH, __ATOMIC_RELEASE);
+}
+
+void tf_rt_cancel_prop(void) {
+  g_prop_phase = 0;
+  g_prop_armed = false;
+}
+
+bool tf_rt_prop_truncated(void) { return g_prop_truncated; }
+
+static void prop_record(uint32_t site, int outcome) {
+  if (g_prop_phase == 0) return;
+  if (site == g_prop_target_site) {
+    /* Arm downstream recording once the target site executes; exclude target_site itself. */
+    g_prop_armed = true;
+    return;
+  }
+  if (!g_prop_armed) return;
+  uint32_t entry = (site << 1) | (uint32_t)(outcome != 0);
+  if (g_prop_phase == 1) {
+    if (g_prop_orig_len < TF_PROP_TRACE_CAP) {
+      g_prop_orig[g_prop_orig_len++] = entry;
+    } else {
+      g_prop_truncated = true;
+    }
+  } else if (g_prop_phase == 2) {
+    if (g_prop_mut_len < TF_PROP_TRACE_CAP) {
+      g_prop_mut[g_prop_mut_len++] = entry;
+    } else {
+      g_prop_truncated = true;
+    }
+  }
+}
+
+static void prop_note_div(uint32_t entry, uint32_t *divs, uint32_t *first_div_site) {
+  uint32_t s = entry >> 1;
+  if (*first_div_site == UINT32_MAX) *first_div_site = s;
+  ++(*divs);
+  if (g_prop_feedback) {
+    /* Distinct downstream diverging site slot (first 384 counters). */
+    uint32_t slot = (s * UINT32_C(2654435761)) % 384u;
+    if (g_prop_counters[slot] < 255u) ++g_prop_counters[slot];
+  }
+}
+
+uint32_t tf_rt_finish_prop(void) {
+  g_prop_phase = 0;
+  g_prop_armed = false;
+  uint32_t i = 0, j = 0;
+  uint32_t divs = 0;
+  uint32_t first_div_site = UINT32_MAX;
+  const uint32_t resync_win = 8u;
+  while (i < g_prop_orig_len && j < g_prop_mut_len) {
+    if (g_prop_orig[i] == g_prop_mut[j]) {
+      ++i;
+      ++j;
+      continue;
+    }
+    /* Bounded lookahead to resynchronize after inserted/skipped comparisons. */
+    uint32_t match_k = 0;
+    int match_side = 0; /* 1: extra in mut, 2: extra in orig */
+    for (uint32_t k = 1u; k <= resync_win; ++k) {
+      if (j + k < g_prop_mut_len && g_prop_orig[i] == g_prop_mut[j + k]) {
+        match_k = k;
+        match_side = 1;
+        break;
+      }
+      if (i + k < g_prop_orig_len && g_prop_orig[i + k] == g_prop_mut[j]) {
+        match_k = k;
+        match_side = 2;
+        break;
+      }
+    }
+    if (match_side == 1) {
+      for (uint32_t k = 0; k < match_k; ++k) prop_note_div(g_prop_mut[j + k], &divs, &first_div_site);
+      j += match_k;
+    } else if (match_side == 2) {
+      for (uint32_t k = 0; k < match_k; ++k) prop_note_div(g_prop_orig[i + k], &divs, &first_div_site);
+      i += match_k;
+    } else {
+      prop_note_div(g_prop_mut[j], &divs, &first_div_site);
+      ++i;
+      ++j;
+    }
+  }
+  while (i < g_prop_orig_len) {
+    prop_note_div(g_prop_orig[i++], &divs, &first_div_site);
+  }
+  while (j < g_prop_mut_len) {
+    prop_note_div(g_prop_mut[j++], &divs, &first_div_site);
+  }
+  if (divs > 0 && g_prop_feedback) {
+    /* Log2 divergence depth bucket in the remaining 128 counters. */
+    uint32_t depth_b = 0;
+    uint32_t tmp = divs;
+    while (tmp > 1u && depth_b < 15u) {
+      tmp >>= 1;
+      ++depth_b;
+    }
+    uint32_t fslot = (first_div_site == UINT32_MAX) ? 0u : ((first_div_site % 8u) * 16u + depth_b);
+    uint32_t cidx = 384u + (fslot % 128u);
+    if (g_prop_counters[cidx] < 255u) ++g_prop_counters[cidx];
+  }
+  return divs;
+}
 
 void tf_rt_begin_run(void) {
   g_run_gen++;
@@ -230,11 +375,16 @@ static int probe_int(uint32_t site, uint32_t dom, uint32_t op, uint64_t lr, uint
   note_reach(site);
   if (g_mode == MODE_OBSERVE) {
     if (site < TMT_RT_MAX_SITES) feed_distance(site, dom, op, lr, rr, dmin, dmax, rank_param);
+    prop_record(site, orig);
     return orig;
   }
-  if (site != g_mutant.site_id) return orig;
+  if (site != g_mutant.site_id) {
+    prop_record(site, orig);
+    return orig;
+  }
   int res = g_mutant.rule == TF_RULE_FLIP ? flip_result(site, orig) : mutant_result(op, lr, rr, dmin, dmax, rank_param, orig);
   if (res != orig) g_infected = true;
+  prop_record(site, res);
   return res;
 }
 
@@ -274,7 +424,10 @@ int tmt_rt_cmp_f64(uint32_t site, double lhs, double rhs, uint32_t op) {
   int orig = eval_f64(op, lhs, rhs);
   if (g_mode == MODE_OFF) return orig;
   note_reach(site);
-  if (g_mode != MODE_MUTANT || site != g_mutant.site_id) return orig;
+  if (g_mode != MODE_MUTANT || site != g_mutant.site_id) {
+    prop_record(site, orig);
+    return orig;
+  }
   int res = orig;
   if (g_mutant.rule == TF_RULE_FLIP) {
     res = flip_result(site, orig);
@@ -282,6 +435,7 @@ int tmt_rt_cmp_f64(uint32_t site, double lhs, double rhs, uint32_t op) {
     res = eval_f64(g_mutant.op_or_mode, lhs, rhs);
   }
   if (res != orig) g_infected = true;
+  prop_record(site, res);
   return res;
 }
 
@@ -289,17 +443,22 @@ int tmt_rt_cmp_ptr(uint32_t site, const void *lhs, const void *rhs, uint32_t op)
   int orig = op == TMT_OP_EQ ? lhs == rhs : op == TMT_OP_NE ? lhs != rhs : 0;
   if (g_mode == MODE_OFF) return orig;
   note_reach(site);
-  if (g_mode != MODE_MUTANT || site != g_mutant.site_id) return orig;
+  if (g_mode != MODE_MUTANT || site != g_mutant.site_id) {
+    prop_record(site, orig);
+    return orig;
+  }
   int res = orig;
   if (g_mutant.rule == TF_RULE_FLIP) res = flip_result(site, orig);
   else if (g_mutant.rule == TMT_RULE_CMP_NEGATION) res = !orig;
   if (res != orig) g_infected = true;
+  prop_record(site, res);
   return res;
 }
 
 uint32_t tmt_rt_logic_mode(uint32_t site) {
   if (g_mode == MODE_OFF) return 0u;
   note_reach(site);
+  if (g_prop_phase != 0 && site == g_prop_target_site) g_prop_armed = true;
   if (g_mode != MODE_MUTANT || site != g_mutant.site_id || g_mutant.rule == TF_RULE_FLIP) return 0u;
   /* A logical mutant always takes effect when reached; whether the result changes is decided
    * by the instrumented expression, which this runtime does not see. */

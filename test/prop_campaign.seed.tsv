@@ -1,0 +1,7 @@
+MutantClass	SharedPool	ProbeOutcome	BudgetMode
+infection_limited	empty	killed_in_probe	normal
+infection_limited	same_func	reached_only	normal
+pattern_limited	same_func	infected_div	normal
+propagation_limited	same_file	stalled	tight
+unreached	same_func	reached_only	normal
+unreached	empty	stalled	tight

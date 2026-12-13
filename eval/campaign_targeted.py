@@ -1,0 +1,753 @@
+#!/usr/bin/env python3
+"""生存変異一覧を受け取り、状態分類・近傍コーパス共有・伝播フィードバック・2段階予算配分で
+総時間予算内の撃破数（回帰テスト化数）を最大化するターゲットキャンペーンオーケストレータ。"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import math
+import os
+import re
+import stat
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+PROG_RE = re.compile(
+    r"^TF: runs=(\d+) reached=(\d+) infected=(\d+) best=(-?\d+) i2s_hits=(\d+)"
+    r"(?: i2s_pct=(\d+))?(?: prop_div=(\d+))?(?: prop_trunc=(\d+))?(?: prop_checked=(\d+))?",
+    re.MULTILINE,
+)
+
+SUMMARY_MAX_BYTES = 65536
+
+
+@dataclass
+class MutantTarget:
+    id: str
+    site: str
+    rule: str
+    op: str
+    param: str
+    label: str
+    file_path: str
+    func_name: str
+    excluded_seeds: set[str] = field(default_factory=set)
+    mutant_class: str = "infection_limited"
+    killed: bool = False
+    witness_path: str = ""
+    reached: int = 0
+    infected: int = 0
+    best_level: int = -1
+    prop_div: int = 0
+    prop_trunc: int = 0
+    prop_checked: int = 0
+    attempts: int = 0
+    elapsed_secs: float = 0.0
+    notes: list[str] = field(default_factory=list)
+
+
+def parse_label_location(label: str) -> tuple[str, str]:
+    """'path/to/file.c:123:4 func_name: expr' から (file_path, func_name) を抽出する。"""
+    parts = label.strip().split()
+    file_part = parts[0].split(":", 1)[0] if parts else "unknown"
+    func_part = parts[1].rstrip(":") if len(parts) >= 2 else "unknown"
+    return file_part, func_part
+
+
+def classify_mutant(
+    mutant_id: str,
+    site: str,
+    survey_reach: dict[str, tuple[int, int]],
+    flip_infected_sites: set[str],
+    flip_killed: set[str],
+) -> str:
+    """survey と flip の既存結果から詰まり箇所を 4 状態に分類する。"""
+    reached, infected = survey_reach.get(mutant_id, (1, 0))
+    if reached == 0:
+        return "unreached"
+    if site in flip_infected_sites:
+        if site in flip_killed:
+            return "pattern_limited" if infected > 0 else "infection_limited"
+        return "propagation_limited"
+    return "pattern_limited" if infected > 0 else "infection_limited"
+
+
+def strategy_for_class(mutant_class: str) -> tuple[dict[str, str], int]:
+    """状態分類に応じた実行戦略 (env flags, 初期優先度) を返す。"""
+    if mutant_class == "infection_limited":
+        return {"TF_FEEDBACK": "1", "TF_I2S": "1", "TF_PROP": "0"}, 100
+    if mutant_class == "pattern_limited":
+        return {"TF_FEEDBACK": "1", "TF_I2S": "1", "TF_PROP": "1"}, 90
+    if mutant_class == "unreached":
+        return {"TF_FEEDBACK": "1", "TF_I2S": "0", "TF_PROP": "0"}, 70
+    # propagation_limited
+    return {"TF_FEEDBACK": "1", "TF_I2S": "1", "TF_PROP": "1"}, 40
+
+
+def exploit_priority(t: MutantTarget, has_shared_func: bool, has_shared_file: bool) -> int:
+    """Probe 後の観測結果に基づき、Exploit フェーズでの優先度スコアを算出する。"""
+    if t.killed:
+        return -1
+    score = 0
+    if t.infected > 0:
+        score += 100
+    if t.prop_div > 0:
+        score += 80 + min(t.prop_div, 50)
+    if t.best_level >= 32:
+        score += 40 + (t.best_level // 2)
+    elif t.reached > 0:
+        score += 30
+    if t.mutant_class == "infection_limited":
+        score += 25
+    elif t.mutant_class == "pattern_limited":
+        score += 20
+    elif t.mutant_class == "propagation_limited" and t.prop_checked > 0 and t.prop_div == 0 and t.prop_trunc == 0:
+        # 伝播計測で完全トレースを比較しても分岐が起きない標的はオラクル不足または等価候補として下げる
+        score -= 30
+    if has_shared_func:
+        score += 20
+    elif has_shared_file:
+        score += 10
+    return score
+
+
+def _pool_dir(root: Path, kind: str, key: str) -> Path:
+    h = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    d = root / f"{kind}_{h}"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _open_dir_fd(d: Path) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    return os.open(str(d), flags)
+
+
+def _read_bounded_from_dirfd(dir_fd: int, rel_name: str, max_len: int) -> bytes | None:
+    """確保済みディレクトリFD配下の単一通常ファイルを、シンボリックリンク不可・非ブロッキング・上限付きで読む。"""
+    if not rel_name or "/" in rel_name or "\\" in rel_name or rel_name in (".", ".."):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(rel_name, flags, dir_fd=dir_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_len:
+            return None
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(max_len + 1)
+            if len(data) > max_len:
+                return None
+            return data
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _read_bounded_json_dict(work_fd: int, rel_name: str) -> dict | None:
+    raw = _read_bounded_from_dirfd(work_fd, rel_name, SUMMARY_MAX_BYTES)
+    if raw is None:
+        return None
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _pool_count(d: Path) -> int:
+    try:
+        return sum(1 for p in d.iterdir() if not p.is_symlink() and p.is_file())
+    except OSError:
+        return 0
+
+
+def _write_pool_bytes(data: bytes, dest_dirs: list[Path], max_pool_files: int = 32) -> int:
+    added = 0
+    name = hashlib.sha256(data).hexdigest()[:16]
+    for dd in dest_dirs:
+        dst = dd / name
+        if dst.exists() or _pool_count(dd) >= max_pool_files:
+            continue
+        try:
+            with dst.open("xb") as out:
+                out.write(data)
+            added += 1
+        except (FileExistsError, OSError):
+            pass
+    return added
+
+
+def _harvest_corpus_fd(
+    corp_fd: int,
+    dest_dirs: list[Path],
+    max_len: int,
+    deadline: float,
+    max_files: int = 16,
+    max_pool_files: int = 32,
+) -> int:
+    if time.monotonic() + 0.1 >= deadline:
+        return 0
+    added = 0
+    try:
+        names = os.listdir(corp_fd)
+    except OSError:
+        return 0
+    candidates: list[tuple[int, str]] = []
+    for name in names:
+        if time.monotonic() + 0.1 >= deadline:
+            break
+        try:
+            st = os.stat(name, dir_fd=corp_fd, follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_size <= max_len:
+            candidates.append((st.st_size, name))
+    candidates.sort(key=lambda x: x[0])
+    for _, name in candidates[:max_files]:
+        if time.monotonic() + 0.1 >= deadline:
+            break
+        data = _read_bounded_from_dirfd(corp_fd, name, max_len)
+        if data is None:
+            continue
+        added += _write_pool_bytes(data, dest_dirs, max_pool_files=max_pool_files)
+    return added
+
+
+def _select_shared_dirs(func_pool: Path, file_pool: Path) -> list[Path]:
+    """重複実行を避けつつ近傍コーパスディレクトリを選択する（関数プール優先）。"""
+    if _pool_count(func_pool) > 0:
+        return [func_pool]
+    if _pool_count(file_pool) > 0:
+        return [file_pool]
+    return []
+
+
+def _prepare_seed_dir(seed_dir: Path | None, excluded: set[str], work: Path) -> Path | None:
+    if seed_dir is None or not seed_dir.is_dir():
+        return None
+    if not excluded:
+        return seed_dir
+    filtered = work / "filtered_seeds"
+    filtered.mkdir()
+    for p in seed_dir.iterdir():
+        if p.is_symlink() or not p.is_file():
+            continue
+        if p.name in excluded:
+            continue
+        try:
+            (filtered / p.name).symlink_to(p.resolve())
+        except OSError:
+            pass
+    return filtered
+
+
+def _run_target_slice(
+    t: MutantTarget,
+    binary: str,
+    seed_dir: Path | None,
+    shared_dirs: list[Path],
+    env_flags: dict[str, str],
+    secs: int,
+    runs: int,
+    max_len: int,
+    regressions_dir: Path,
+    share_dests: list[Path],
+    seed_num: int,
+    deadline: float,
+) -> bool:
+    """単一標的へ時間スライスを割り当てて実行し、再現確認できた撃破なら True を返す。"""
+    rem = deadline - time.monotonic()
+    if rem < 1.0:
+        return False
+    sl = max(1, min(int(secs), int(rem)))
+
+    env = os.environ.copy()
+    env.setdefault("ASAN_OPTIONS", "detect_leaks=0:allocator_may_return_null=1")
+    env.setdefault("UBSAN_OPTIONS", "halt_on_error=1")
+    env["TF_SITE"] = t.site
+    env["TF_RULE"] = t.rule
+    env["TF_OP"] = t.op
+    env["TF_PARAM"] = t.param
+    env.update(env_flags)
+
+    with tempfile.TemporaryDirectory(prefix="tf-camp-") as td:
+        work = Path(td)
+        out_corp = work / "corpus"
+        art_dir = work / "art"
+        out_corp.mkdir()
+        art_dir.mkdir()
+        summary_name = "summary.json"
+        summary_path = work / summary_name
+
+        # 子プロセス起動前にディレクトリFDを確保し、リンク置換・FIFOブロックを防止する
+        work_fd = _open_dir_fd(work)
+        corp_fd = _open_dir_fd(out_corp)
+        art_fd = _open_dir_fd(art_dir)
+        try:
+            eff_seed_dir = _prepare_seed_dir(seed_dir, t.excluded_seeds, work)
+
+            cmd = [
+                binary,
+                f"-seed={seed_num}",
+                f"-runs={runs}",
+                f"-max_total_time={sl}",
+                f"-max_len={max_len}",
+                "-timeout=10",
+                "-use_value_profile=1",
+                f"-artifact_prefix={art_dir}/",
+                f"-tf_summary={summary_path}",
+                str(out_corp),
+            ]
+            for sd in shared_dirs:
+                if sd.is_dir() and _pool_count(sd) > 0:
+                    cmd.append(str(sd))
+            if eff_seed_dir and eff_seed_dir.is_dir():
+                cmd.append(str(eff_seed_dir))
+
+            t0 = time.monotonic()
+            rem_now = deadline - t0
+            if rem_now < 0.25:
+                return False
+            run_timeout = min(float(sl) + 2.0, rem_now)
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(work),
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    timeout=run_timeout,
+                )
+                rc = proc.returncode
+                stderr_text = proc.stderr.decode("utf-8", errors="replace")
+            except subprocess.TimeoutExpired as exc:
+                rc = -1
+                stderr_text = (
+                    (exc.stderr or b"").decode("utf-8", errors="replace")
+                    if isinstance(exc.stderr, bytes)
+                    else (exc.stderr or "")
+                )
+            dt = time.monotonic() - t0
+            t.elapsed_secs += dt
+            t.attempts += 1
+
+            if rc not in (0, 77, -1):
+                t.notes.append(f"engine_rc={rc}")
+
+            m = list(PROG_RE.finditer(stderr_text))
+            if m:
+                last = m[-1]
+                t.reached = max(t.reached, int(last.group(2)))
+                t.infected = max(t.infected, int(last.group(3)))
+                t.best_level = max(t.best_level, int(last.group(4)))
+                if last.group(7) is not None:
+                    t.prop_div = max(t.prop_div, int(last.group(7)))
+                if last.group(8) is not None:
+                    t.prop_trunc = max(t.prop_trunc, int(last.group(8)))
+                if last.group(9) is not None:
+                    t.prop_checked = max(t.prop_checked, int(last.group(9)))
+
+            if share_dests:
+                _harvest_corpus_fd(corp_fd, share_dests, max_len=max_len, deadline=deadline)
+
+            if rc == 77:
+                sd = _read_bounded_json_dict(work_fd, summary_name)
+                if sd is None:
+                    t.notes.append("invalid_explore_summary")
+                    return False
+                exp_status = sd.get("status")
+                art_str = sd.get("artifact_path")
+                if exp_status not in ("crash", "timeout") or not isinstance(art_str, str) or not art_str:
+                    t.notes.append("invalid_explore_status")
+                    return False
+
+                art_p = Path(art_str)
+                if not art_p.is_absolute():
+                    art_p = work / art_p
+                try:
+                    rel_art = art_p.relative_to(art_dir)
+                except ValueError:
+                    t.notes.append("artifact_rejected")
+                    return False
+                if len(rel_art.parts) != 1:
+                    t.notes.append("artifact_rejected")
+                    return False
+                art_bytes = _read_bounded_from_dirfd(art_fd, rel_art.parts[0], max_len)
+                if art_bytes is None:
+                    t.notes.append("artifact_rejected")
+                    return False
+
+                repro_input = work / "repro_input"
+                repro_input.write_bytes(art_bytes)
+                repro_art = work / "repro_art"
+                repro_art.mkdir()
+
+                rem_orig = deadline - time.monotonic()
+                if rem_orig < 0.25:
+                    t.notes.append("repro_orig_budget_exhausted")
+                    return False
+
+                env_orig = dict(env, TF_ORIG_ONLY="1")
+                orig_summary_name = "repro_orig.json"
+                orig_summary = work / orig_summary_name
+                try:
+                    p_orig = subprocess.run(
+                        [
+                            binary,
+                            f"-max_len={max_len}",
+                            "-timeout=10",
+                            f"-artifact_prefix={repro_art}/",
+                            f"-tf_summary={orig_summary}",
+                            str(repro_input),
+                        ],
+                        cwd=str(work),
+                        env=env_orig,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=rem_orig,
+                    )
+                except subprocess.TimeoutExpired:
+                    t.notes.append("repro_orig_timeout")
+                    return False
+
+                orig_sd = _read_bounded_json_dict(work_fd, orig_summary_name)
+                if p_orig.returncode != 0 or orig_sd is None or orig_sd.get("status") != "ok":
+                    t.notes.append("repro_orig_failed")
+                    return False
+
+                rem_mut = deadline - time.monotonic()
+                if rem_mut < 0.25:
+                    t.notes.append("repro_mut_budget_exhausted")
+                    return False
+
+                mut_summary_name = "repro_mut.json"
+                mut_summary = work / mut_summary_name
+                try:
+                    p_mut = subprocess.run(
+                        [
+                            binary,
+                            f"-max_len={max_len}",
+                            "-timeout=10",
+                            f"-artifact_prefix={repro_art}/",
+                            f"-tf_summary={mut_summary}",
+                            str(repro_input),
+                        ],
+                        cwd=str(work),
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=rem_mut,
+                    )
+                except subprocess.TimeoutExpired:
+                    t.notes.append("repro_mut_timeout")
+                    return False
+
+                mut_sd = _read_bounded_json_dict(work_fd, mut_summary_name)
+                if p_mut.returncode != 77 or mut_sd is None:
+                    t.notes.append("repro_mut_invalid")
+                    return False
+                mut_status = mut_sd.get("status")
+                if mut_status != exp_status:
+                    t.notes.append(f"repro_status_mismatch:{exp_status}!={mut_status}")
+                    return False
+
+                regressions_dir.mkdir(parents=True, exist_ok=True)
+                safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", t.id)
+                dest = regressions_dir / f"{safe_id}.input"
+                dest.write_bytes(art_bytes)
+                t.killed = True
+                t.witness_path = str(dest)
+                if share_dests and time.monotonic() + 0.1 < deadline:
+                    _write_pool_bytes(art_bytes, share_dests, max_pool_files=32)
+                return True
+        finally:
+            os.close(art_fd)
+            os.close(corp_fd)
+            os.close(work_fd)
+    return False
+
+
+def load_targets(targets_tsv: Path, survey_tsv: Path | None, flips_tsv: Path | None) -> list[MutantTarget]:
+    survey_reach: dict[str, tuple[int, int]] = {}
+    if survey_tsv and survey_tsv.is_file():
+        with survey_tsv.open("r", encoding="utf-8") as f:
+            for row in csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE):
+                if len(row) >= 7 and not row[0].startswith("#"):
+                    try:
+                        survey_reach[row[0]] = (int(row[5]), int(row[6]))
+                    except (ValueError, IndexError):
+                        pass
+
+    flip_infected_sites: set[str] = set()
+    flip_killed: set[str] = set()
+    if flips_tsv and flips_tsv.is_file():
+        with flips_tsv.open("r", encoding="utf-8") as f:
+            for row in csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE):
+                if len(row) >= 8 and not row[0].startswith("#"):
+                    try:
+                        site = row[1]
+                        infected_cnt = int(row[6])
+                        killed_cnt = int(row[7])
+                        if infected_cnt > 0:
+                            flip_infected_sites.add(site)
+                        if killed_cnt > 0:
+                            flip_killed.add(site)
+                    except (ValueError, IndexError):
+                        pass
+
+    targets: list[MutantTarget] = []
+    with targets_tsv.open("r", encoding="utf-8") as f:
+        for row in csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE):
+            if not row or row[0].startswith("#") or len(row) < 7:
+                continue
+            fp, fn = parse_label_location(row[6])
+            excl_raw = row[5].strip()
+            excluded = (
+                {Path(s.strip()).name for s in excl_raw.split(",") if s.strip()}
+                if excl_raw and excl_raw != "-"
+                else set()
+            )
+            mc = classify_mutant(row[0], row[1], survey_reach, flip_infected_sites, flip_killed)
+            targets.append(
+                MutantTarget(
+                    id=row[0],
+                    site=row[1],
+                    rule=row[2],
+                    op=row[3],
+                    param=row[4],
+                    label=row[6],
+                    file_path=fp,
+                    func_name=fn,
+                    excluded_seeds=excluded,
+                    mutant_class=mc,
+                )
+            )
+    return targets
+
+
+def run_campaign(
+    targets_tsv: Path,
+    binary: str,
+    out_dir: Path,
+    total_budget_secs: float,
+    mode: str = "adaptive",
+    seed_dir: Path | None = None,
+    survey_tsv: Path | None = None,
+    flips_tsv: Path | None = None,
+    probe_secs: int = 2,
+    exploit_slice_secs: int = 4,
+    runs_per_slice: int = 200000,
+    max_len: int = 4096,
+) -> dict:
+    """総時間予算内で生存変異キャンペーンを実行し、サマリー辞書を返す。"""
+    if not isinstance(total_budget_secs, (int, float)) or not math.isfinite(total_budget_secs) or total_budget_secs <= 0:
+        raise ValueError("total_budget_secs must be a finite positive number")
+    if mode not in ("adaptive", "baseline"):
+        raise ValueError(f"unknown mode: {mode}")
+    binary = str(Path(binary).resolve())
+    if not Path(binary).is_file():
+        raise FileNotFoundError(f"binary not found: {binary}")
+    out_dir = out_dir.resolve()
+    targets_tsv = targets_tsv.resolve()
+    if seed_dir is not None:
+        seed_dir = seed_dir.resolve()
+    if survey_tsv is not None:
+        survey_tsv = survey_tsv.resolve()
+    if flips_tsv is not None:
+        flips_tsv = flips_tsv.resolve()
+
+    # 分類・初期化のオーバーヘッドも総予算に含める
+    campaign_start = time.monotonic()
+    deadline = campaign_start + total_budget_secs
+
+    out_dir.mkdir(parents=False, exist_ok=False)
+    regressions_dir = out_dir / "regressions"
+    shared_root = out_dir / "shared"
+    shared_root.mkdir()
+
+    targets = load_targets(targets_tsv, survey_tsv, flips_tsv)
+    if not targets:
+        raise ValueError("no targets loaded")
+
+    if mode == "baseline":
+        per_budget = max(1, int(total_budget_secs / len(targets)))
+        for idx, t in enumerate(targets, 1):
+            rem = deadline - time.monotonic()
+            if rem < 1.0:
+                break
+            sl = max(1, min(per_budget, int(rem)))
+            _run_target_slice(
+                t=t,
+                binary=binary,
+                seed_dir=seed_dir,
+                shared_dirs=[],
+                env_flags={"TF_FEEDBACK": "0", "TF_I2S": "0", "TF_PROP": "0"},
+                secs=sl,
+                runs=runs_per_slice,
+                max_len=max_len,
+                regressions_dir=regressions_dir,
+                share_dests=[],
+                seed_num=idx,
+                deadline=deadline,
+            )
+    else:
+        ordered = sorted(targets, key=lambda x: strategy_for_class(x.mutant_class)[1], reverse=True)
+
+        # Stage 1: Probe
+        for idx, t in enumerate(ordered, 1):
+            rem = deadline - time.monotonic()
+            if rem < 1.0:
+                break
+            env_flags, _ = strategy_for_class(t.mutant_class)
+            func_pool = _pool_dir(shared_root, "func", f"{t.file_path}::{t.func_name}")
+            file_pool = _pool_dir(shared_root, "file", t.file_path)
+            sl = max(1, min(probe_secs, int(rem)))
+            _run_target_slice(
+                t=t,
+                binary=binary,
+                seed_dir=seed_dir,
+                shared_dirs=_select_shared_dirs(func_pool, file_pool),
+                env_flags=env_flags,
+                secs=sl,
+                runs=runs_per_slice,
+                max_len=max_len,
+                regressions_dir=regressions_dir,
+                share_dests=[func_pool, file_pool],
+                seed_num=idx,
+                deadline=deadline,
+            )
+
+        # Stage 2: Exploit remaining budget on promising survivors
+        round_idx = 1
+        while time.monotonic() + 1.0 < deadline:
+            candidates = []
+            for t in targets:
+                if t.killed:
+                    continue
+                func_pool = _pool_dir(shared_root, "func", f"{t.file_path}::{t.func_name}")
+                file_pool = _pool_dir(shared_root, "file", t.file_path)
+                has_fn = _pool_count(func_pool) > 0
+                has_fl = _pool_count(file_pool) > 0
+                prio = exploit_priority(t, has_fn, has_fl)
+                prio -= (t.attempts - 1) * 25
+                candidates.append((prio, t, func_pool, file_pool))
+            if not candidates:
+                break
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            _, best_t, func_pool, file_pool = candidates[0]
+
+            rem = deadline - time.monotonic()
+            if rem < 1.0:
+                break
+            env_flags, _ = strategy_for_class(best_t.mutant_class)
+            if best_t.infected > 0:
+                env_flags["TF_PROP"] = "1"
+            sl = max(1, min(exploit_slice_secs, int(rem)))
+            _run_target_slice(
+                t=best_t,
+                binary=binary,
+                seed_dir=seed_dir,
+                shared_dirs=_select_shared_dirs(func_pool, file_pool),
+                env_flags=env_flags,
+                secs=sl,
+                runs=runs_per_slice,
+                max_len=max_len,
+                regressions_dir=regressions_dir,
+                share_dests=[func_pool, file_pool],
+                seed_num=1000 + round_idx,
+                deadline=deadline,
+            )
+            round_idx += 1
+
+    elapsed = time.monotonic() - campaign_start
+    killed = [t for t in targets if t.killed]
+    equiv_or_oracle = [
+        t.id
+        for t in targets
+        if (not t.killed and t.prop_checked > 0 and t.prop_div == 0 and t.prop_trunc == 0)
+    ]
+    engine_errors = sum(1 for t in targets if any(n.startswith("engine_rc=") for n in t.notes))
+    summary = {
+        "mode": mode,
+        "total_budget_secs": total_budget_secs,
+        "elapsed_secs": round(elapsed, 3),
+        "total_targets": len(targets),
+        "killed_count": len(killed),
+        "killed_ids": [t.id for t in killed],
+        "oracle_or_equiv_candidates": equiv_or_oracle,
+        "engine_errors": engine_errors,
+        "per_target": [
+            {
+                "id": t.id,
+                "site": t.site,
+                "class": t.mutant_class,
+                "file": t.file_path,
+                "func": t.func_name,
+                "killed": t.killed,
+                "witness": t.witness_path,
+                "reached": t.reached,
+                "infected": t.infected,
+                "best_level": t.best_level,
+                "prop_div": t.prop_div,
+                "prop_trunc": t.prop_trunc,
+                "prop_checked": t.prop_checked,
+                "attempts": t.attempts,
+                "elapsed_secs": round(t.elapsed_secs, 3),
+                "notes": t.notes,
+            }
+            for t in targets
+        ],
+    }
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return summary
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--targets", type=Path, required=True)
+    parser.add_argument("--binary", required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--total-budget-secs", type=float, required=True)
+    parser.add_argument("--mode", choices=("adaptive", "baseline"), default="adaptive")
+    parser.add_argument("--seeds", type=Path, default=None)
+    parser.add_argument("--survey", type=Path, default=None)
+    parser.add_argument("--flips", type=Path, default=None)
+    parser.add_argument("--probe-secs", type=int, default=2)
+    parser.add_argument("--exploit-slice-secs", type=int, default=4)
+    parser.add_argument("--runs", type=int, default=200000)
+    parser.add_argument("--max-len", type=int, default=4096)
+    args = parser.parse_args(argv)
+
+    summary = run_campaign(
+        targets_tsv=args.targets,
+        binary=args.binary,
+        out_dir=args.out,
+        total_budget_secs=args.total_budget_secs,
+        mode=args.mode,
+        seed_dir=args.seeds,
+        survey_tsv=args.survey,
+        flips_tsv=args.flips,
+        probe_secs=args.probe_secs,
+        exploit_slice_secs=args.exploit_slice_secs,
+        runs_per_slice=args.runs,
+        max_len=args.max_len,
+    )
+    print(
+        f"campaign ({summary['mode']}): killed {summary['killed_count']}/{summary['total_targets']} "
+        f"in {summary['elapsed_secs']}s (budget {summary['total_budget_secs']}s)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

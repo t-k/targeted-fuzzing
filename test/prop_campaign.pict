@@ -1,0 +1,6 @@
+MutantClass: infection_limited, pattern_limited, propagation_limited, unreached
+SharedPool: empty, same_func, same_file
+ProbeOutcome: killed_in_probe, reached_only, infected_div, stalled
+BudgetMode: tight, normal
+
+IF [ProbeOutcome] = "killed_in_probe" THEN [BudgetMode] = "normal";

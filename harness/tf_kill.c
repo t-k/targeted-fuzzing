@@ -38,8 +38,9 @@
 
 static uint32_t g_site, g_rule, g_op;
 static uint64_t g_param;
-static bool g_i2s, g_orig_only;
-static uint64_t g_runs, g_reached, g_infected;
+static bool g_i2s, g_orig_only, g_prop;
+static uint64_t g_runs, g_reached, g_infected, g_prop_div_events, g_prop_trunc_events, g_prop_checked;
+static uint32_t g_best_prop_div;
 static int g_best = -1; /* best closeness to the infection set seen at the site (0..64, 64: infects) */
 static tf_bandit g_bandit;
 static int g_last_arm = TF_ARM_GENERIC;
@@ -48,9 +49,11 @@ static bool g_has_mutated = false;
 /* Progress for eval/trial.sh, which keeps the last line: at every power of two of runs (libFuzzer
  * may end without running destructors) and at exit. */
 static void print_progress(void) {
-  fprintf(stderr, "TF: runs=%llu reached=%llu infected=%llu best=%d i2s_hits=%llu i2s_pct=%u\n", (unsigned long long)g_runs,
-          (unsigned long long)g_reached, (unsigned long long)g_infected, g_best, (unsigned long long)tf_i2s_hits(),
-          g_bandit.i2s_pct);
+  fprintf(stderr,
+          "TF: runs=%llu reached=%llu infected=%llu best=%d i2s_hits=%llu i2s_pct=%u prop_div=%u prop_trunc=%llu prop_checked=%llu\n",
+          (unsigned long long)g_runs, (unsigned long long)g_reached, (unsigned long long)g_infected, g_best,
+          (unsigned long long)tf_i2s_hits(), g_bandit.i2s_pct, g_best_prop_div,
+          (unsigned long long)g_prop_trunc_events, (unsigned long long)g_prop_checked);
 }
 __attribute__((destructor)) static void print_progress_at_exit(void) { print_progress(); }
 
@@ -66,6 +69,7 @@ int LLVMFuzzerInitialize(int *argc, char ***argv) {
   g_param = env_u64("TF_PARAM", 0, 16);
   g_i2s = env_u64("TF_I2S", 0, 10) == 1;
   g_orig_only = env_u64("TF_ORIG_ONLY", 0, 10) == 1;
+  g_prop = env_u64("TF_PROP", 0, 10) == 1;
   tf_bandit_init(&g_bandit);
   tf_history_open(getenv("TF_HISTORY_DIR"));
   if (!tf_rt_add_target(g_site) || !tf_rt_set_target_mutant(g_site, g_rule, g_op, g_param) ||
@@ -74,13 +78,18 @@ int LLVMFuzzerInitialize(int *argc, char ***argv) {
     abort();
   }
   tf_rt_enable_feedback(env_u64("TF_FEEDBACK", 0, 10) == 1);
+  tf_rt_enable_prop_feedback(g_prop);
   tf_init_target(argc, argv);
   return 0;
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
-  tf_rt_set_observe_site(g_site);
-  tf_rt_begin_run();
+  if (g_prop && !g_orig_only) {
+    tf_rt_begin_prop_orig(g_site);
+  } else {
+    tf_rt_set_observe_site(g_site);
+    tf_rt_begin_run();
+  }
   uint64_t original = tf_run_digest(data, size);
   g_runs++;
   int level = tf_rt_best_level(g_site);
@@ -88,6 +97,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   if (level_improved) g_best = level;
   if ((g_runs & (g_runs - 1)) == 0) print_progress();
   if (!tf_rt_reach_count(g_site) || g_orig_only) {
+    if (g_prop && !g_orig_only) tf_rt_cancel_prop();
     if (g_i2s && g_has_mutated) {
       tf_bandit_feedback(&g_bandit, g_last_arm, false);
       g_has_mutated = false;
@@ -102,7 +112,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     tf_i2s_remember(data, size, obs, n);
   }
   tf_rt_set_mutant(g_site, g_rule, g_op, g_param);
-  tf_rt_begin_run();
+  if (g_prop) {
+    tf_rt_begin_prop_mutant(g_site);
+  } else {
+    tf_rt_begin_run();
+  }
   uint64_t mutated = tf_run_digest(data, size);
   bool inf = tf_rt_infected();
   if (inf) g_infected++;
@@ -111,8 +125,23 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     g_has_mutated = false;
   }
   if (mutated != original) {
+    if (g_prop) tf_rt_cancel_prop();
     fprintf(stderr, "TF: kill by output\n");
     __builtin_trap();
+  }
+  if (g_prop) {
+    if (inf) {
+      uint32_t divs = tf_rt_finish_prop();
+      if (divs > 0) ++g_prop_div_events;
+      if (divs > g_best_prop_div) g_best_prop_div = divs;
+      if (tf_rt_prop_truncated()) {
+        ++g_prop_trunc_events;
+      } else {
+        ++g_prop_checked;
+      }
+    } else {
+      tf_rt_cancel_prop();
+    }
   }
   tf_history_push(data, size);
   return 0;

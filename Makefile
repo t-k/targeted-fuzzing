@@ -6,6 +6,7 @@ PLAT := $(shell uname -sm | tr ' ' -)
 INFECT := build/$(PLAT)/test_infect
 FLIP := build/$(PLAT)/test_flip
 BANDIT := build/$(PLAT)/test_bandit
+PROP := build/$(PLAT)/test_prop
 LIBFUZZER := build/$(PLAT)/libtf_fuzzer.a
 SAN := -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
@@ -37,13 +38,20 @@ $(BANDIT): test/test_bandit.c harness/tf_bandit.c harness/tf_bandit.h
 	@mkdir -p build/$(PLAT)
 	$(CC) $(SAN) -Iharness test/test_bandit.c harness/tf_bandit.c -o $@
 
-test: $(INFECT) $(FLIP) $(BANDIT) | stage-tmtc
+$(PROP): test/test_prop.c runtime/tf_rt.c runtime/tf_rt.h runtime/generated/TfInfect.c | stage-tmtc
+	@mkdir -p build/$(PLAT)
+	$(CC) $(SAN) -Iruntime -Iruntime/generated -I$(RT) test/test_prop.c runtime/generated/TfInfect.c runtime/tf_rt.c \
+	  $(RT)/tmt_c_rt_core.c -o $@
+
+test: $(INFECT) $(FLIP) $(BANDIT) $(PROP) | stage-tmtc
 	python3 -B -m unittest discover -s test -p test_report.py
 	python3 -B -m unittest discover -s test -p test_replacement.py
 	python3 -B -m unittest discover -s test -p test_b2.py
+	python3 -B -m unittest discover -s test -p test_campaign_targeted.py
 	./$(INFECT) test/infect.tsv
 	./$(FLIP)
 	./$(BANDIT) test/bandit.tsv
+	./$(PROP)
 	sh test/test_survey_watchdog.sh
 	sh test/test_survey_retry.sh
 	sh test/test_survey_timeout_cap.sh
@@ -79,6 +87,8 @@ verify-pict:
 	pict-check test/b2.pict test/b2.seed.tsv test/b2.tsv
 	pict test/bandit.pict /o:3 /e:test/bandit.seed.tsv | cmp -s - test/bandit.tsv || { echo "test/bandit.tsv is stale" >&2; exit 1; }
 	pict-check test/bandit.pict test/bandit.seed.tsv test/bandit.tsv
+	pict test/prop_campaign.pict /o:3 /e:test/prop_campaign.seed.tsv | cmp -s - test/prop_campaign.tsv || { echo "test/prop_campaign.tsv is stale" >&2; exit 1; }
+	pict-check test/prop_campaign.pict test/prop_campaign.seed.tsv test/prop_campaign.tsv
 
 # The campaign controller model (docs/design.md 4.8), and broken variants that it must reject.
 verify-tla:
