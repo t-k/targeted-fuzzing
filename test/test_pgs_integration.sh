@@ -98,12 +98,13 @@ assert unverified_fns >= 1, f"expected unverified_functions >= 1, got {data}"
 print(f"pgs-stats: verified={verified_fns} unverified={unverified_fns} asan_elided={asan_elided} ubsan_removed={ubsan_removed}")
 PY
 
-# 4. Also verify explicit TF_REAL_CC=pgs-cc and space-separated --pgs-cert <path>
+# 4. Also verify explicit TF_REAL_CC=pgs-cc, space-separated --pgs-cert <path>, and -x c link compatibility (PGS >= v0.3.0)
 TF_REAL_CC="$PGS_CC" "$ROOT/bin/tf-cc" \
   --pgs-cert "$TMP/pgs.cert.json" \
   --pgs-strict \
   -O3 -std=c11 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
-  "$TMP/pal_kernel.c" "$TMP/fuzz_target.c" -o "$TMP/fuzz_pgs_explicit"
+  -x c "$TMP/pal_kernel.c" "$TMP/fuzz_target.c" -o "$TMP/fuzz_pgs_explicit"
+"$TMP/fuzz_pgs_explicit" -runs=5 >/dev/null 2>&1
 
 # 5. Soundness: unverified heap OOB must still crash with exit 77 and save artifact
 mkdir -p "$TMP/art" "$TMP/corpus"

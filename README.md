@@ -138,13 +138,18 @@ On previously unkilled surviving mutants (including all classification, sharing,
 
 ## Verification
 
-- **PulseEquiv LLVM-IR equivalence proofs** (`verify/pequiv.json`, `make verify-pequiv`):
-  - Compiles `engine/tf_simd_cov.h` directly to LLVM IR and proves observational equivalence (no UB/poison, identical return values) of `tf_cov_has_nonzero_64` and `tf_cov_nonzero_mask_256` (AArch64 NEON vs. arm64/x86_64 scalar on 16-byte-aligned 64B/256B buffers) with the F\*-verified LRAT checker (`checked` mode), plus mutation checks (`NotEqual (replayed)`). AVX2, unaligned tail boundaries, and zero-clear writes remain covered by Z3 + `test/test_cov_regions.c`.
+- **PulseEquiv LLVM-IR equivalence proofs** (`verify/pequiv.json`, `make verify-pequiv`, requires `pulse-equiv >= v0.4.0`):
+  - Compiles `engine/tf_simd_cov.h` directly to LLVM IR and runs `16/16` checks across **AArch64 NEON, x86_64 AVX2, and scalar** (`11` `Equal (checked)` F\*-verified LRAT proofs + `5` `NotEqual (replayed)` F\* concrete-semantics mutant checks):
+    - `tf_cov_has_nonzero_64` and `tf_cov_nonzero_mask_256` (NEON = scalar, AVX2 = scalar, NEON = AVX2 on 16-byte-aligned 64B/256B input buffers).
+    - `tf_cov_clear_block64` (NEON = scalar, AVX2 = scalar, NEON = AVX2 against the scalar zero-fill loop on 16-byte-aligned, poison-initialized 64B output buffers with all 64 bytes written).
+    - `tf_cov_bucket_bit` (256-entry constant LUT vs. branch specification on arm64 and x86_64).
+    - 5 non-vacuity mutant checks (`NotEqual (replayed)`).
+  - Unaligned tail boundaries remain covered by `test/test_cov_regions.c`.
 - **Z3 SMT checks** (`verify/z3_simd_cov.py`, `make verify-z3`):
   - Parses the 256-entry coverage bucket LUT directly from `engine/tf_simd_cov.h` and proves bit-for-bit equivalence against the bucket specification.
   - Proves algebraic equivalence of the AArch64 NEON, x86_64 AVX2, and scalar 256-byte and 64-byte all-zero check expressions.
-- **Proof-Guided Sanitizer integration** (`test/test_pgs_integration.sh`, `make test-pgs`):
-  - Verifies `bin/tf-cc` + `pgs-cc` (`--pgs-*` auto-routing and `TF_REAL_CC=pgs-cc`), asserts `asan_elided_functions >= 1` and `ubsan_checks_removed >= 1` on a PAL-verified kernel, verifies an unverified heap-buffer-overflow triggers ASan (`exit 77` + crash artifact), and compares 2s throughput on identical seed corpora and LLVM@22 clang (observed on macOS arm64: `540,964` vs `3,614 exec/s`, `~150×` on a tight PAL XOR-copy harness).
+- **Proof-Guided Sanitizer integration** (`test/test_pgs_integration.sh`, `make test-pgs`, requires `proof-guided-sanitizer >= v0.3.0`):
+  - Verifies `bin/tf-cc` + `pgs-cc` (`--pgs-*` auto-routing, `TF_REAL_CC=pgs-cc`, and `-x c` compile+link regression), asserts `asan_elided_functions >= 1` and `ubsan_checks_removed >= 1` on a PAL-verified kernel, verifies an unverified heap-buffer-overflow triggers ASan (`exit 77` + crash artifact), and compares 2s throughput on identical seed corpora and LLVM@22 clang (observed on macOS arm64: `540,964` vs `3,614 exec/s`, `~150×` on a tight PAL XOR-copy harness).
 - **F\* proofs**:
   - `fstar/TfInfect.fst`: formally verified infection-set distance geometry, extracted directly via KaRaMeL to `runtime/generated/TfInfect.{h,c}`.
   - `fstar/TfBandit.fst`: formally verified mathematical bounds for the integer adaptive bandit (`harness/tf_bandit.c` is tested against PICT cases in `test/test_bandit.c`).

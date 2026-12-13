@@ -14,14 +14,21 @@
       "source": "verify/pequiv_entries.c",
       "target": "arm64-apple-macos14",
       "include_dirs": ["engine"],
-      "defines": ["TF_SCALAR_COV"]
+      "defines": ["TF_SCALAR_COV", "TF_BUCKET_SPEC"]
+    },
+    "x86_avx2": {
+      "kind": "source",
+      "source": "verify/pequiv_entries.c",
+      "target": "x86_64-apple-macos14",
+      "include_dirs": ["engine"],
+      "isa": ["avx2"]
     },
     "x86_scalar": {
       "kind": "source",
       "source": "verify/pequiv_entries.c",
       "target": "x86_64-apple-macos14",
       "include_dirs": ["engine"],
-      "defines": ["TF_SCALAR_COV"]
+      "defines": ["TF_SCALAR_COV", "TF_BUCKET_SPEC"]
     },
     "mut_has_nonzero_64_drop_tail": {
       "kind": "source",
@@ -34,6 +41,18 @@
         "replace": "vorrq_u8(vld1q_u8(c + 32u), vld1q_u8(c + 32u))"
       }
     },
+    "mut_has_nonzero_64_avx2_drop_hi": {
+      "kind": "source",
+      "source": "verify/pequiv_entries.c",
+      "target": "x86_64-apple-macos14",
+      "include_dirs": ["engine"],
+      "isa": ["avx2"],
+      "mutate": {
+        "file": "engine/tf_simd_cov.h",
+        "find": "__m256i acc = _mm256_or_si256(tf_avx2_loadu(c), tf_avx2_loadu(c + 32u));",
+        "replace": "__m256i acc = _mm256_or_si256(tf_avx2_loadu(c), tf_avx2_loadu(c));"
+      }
+    },
     "mut_nonzero_mask_256_wrong_bit": {
       "kind": "source",
       "source": "verify/pequiv_entries.c",
@@ -43,6 +62,28 @@
         "file": "engine/tf_simd_cov.h",
         "find": "if (vmaxvq_u8(a3) != 0u) m |= 8u;",
         "replace": "if (vmaxvq_u8(a3) != 0u) m |= 4u;"
+      }
+    },
+    "mut_clear_block64_miss_tail": {
+      "kind": "source",
+      "source": "verify/pequiv_entries.c",
+      "target": "arm64-apple-macos14",
+      "include_dirs": ["engine"],
+      "mutate": {
+        "file": "engine/tf_simd_cov.h",
+        "find": "vst1q_u8(c + 48u, z16);",
+        "replace": "vst1q_u8(c + 32u, z16);"
+      }
+    },
+    "mut_bucket_lut_entry": {
+      "kind": "source",
+      "source": "verify/pequiv_entries.c",
+      "target": "arm64-apple-macos14",
+      "include_dirs": ["engine"],
+      "mutate": {
+        "file": "engine/tf_simd_cov.h",
+        "find": "0,   1,   2,   4,   8,",
+        "replace": "0,   1,   2,   8,   8,"
       }
     }
   },
@@ -57,10 +98,19 @@
       "expect": "Equal (checked)"
     },
     {
-      "name": "has_nonzero_64 neon = scalar (x86_64)",
+      "name": "has_nonzero_64 avx2 = scalar (x86_64)",
+      "mode": "checked",
+      "a": {"build": "x86_avx2", "fn": "entry_has_nonzero_64"},
+      "b": {"build": "x86_scalar", "fn": "entry_has_nonzero_64"},
+      "bytes": 64,
+      "fuel": 512,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "has_nonzero_64 neon = avx2",
       "mode": "checked",
       "a": {"build": "arm64_neon", "fn": "entry_has_nonzero_64"},
-      "b": {"build": "x86_scalar", "fn": "entry_has_nonzero_64"},
+      "b": {"build": "x86_avx2", "fn": "entry_has_nonzero_64"},
       "bytes": 64,
       "fuel": 512,
       "expect": "Equal (checked)"
@@ -75,19 +125,86 @@
       "expect": "Equal (checked)"
     },
     {
-      "name": "nonzero_mask_256 neon = scalar (x86_64)",
+      "name": "nonzero_mask_256 avx2 = scalar (x86_64)",
       "mode": "checked",
-      "a": {"build": "arm64_neon", "fn": "entry_nonzero_mask_256"},
+      "a": {"build": "x86_avx2", "fn": "entry_nonzero_mask_256"},
       "b": {"build": "x86_scalar", "fn": "entry_nonzero_mask_256"},
       "bytes": 256,
       "fuel": 1024,
       "expect": "Equal (checked)"
     },
     {
-      "name": "mutant has_nonzero_64 drop tail != scalar",
+      "name": "nonzero_mask_256 neon = avx2",
+      "mode": "checked",
+      "a": {"build": "arm64_neon", "fn": "entry_nonzero_mask_256"},
+      "b": {"build": "x86_avx2", "fn": "entry_nonzero_mask_256"},
+      "bytes": 256,
+      "fuel": 1024,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "clear_block64 neon = scalar (all 64B written)",
+      "mode": "checked",
+      "a": {"build": "arm64_neon", "fn": "entry_clear_block64"},
+      "b": {"build": "arm64_scalar", "fn": "entry_clear_block64"},
+      "bytes": 0,
+      "out_param": 0,
+      "out_bytes": 64,
+      "out_init": "poison",
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "clear_block64 avx2 = scalar (all 64B written)",
+      "mode": "checked",
+      "a": {"build": "x86_avx2", "fn": "entry_clear_block64"},
+      "b": {"build": "x86_scalar", "fn": "entry_clear_block64"},
+      "bytes": 0,
+      "out_param": 0,
+      "out_bytes": 64,
+      "out_init": "poison",
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "clear_block64 neon = avx2 (all 64B written)",
+      "mode": "checked",
+      "a": {"build": "arm64_neon", "fn": "entry_clear_block64"},
+      "b": {"build": "x86_avx2", "fn": "entry_clear_block64"},
+      "bytes": 0,
+      "out_param": 0,
+      "out_bytes": 64,
+      "out_init": "poison",
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "bucket_bit LUT = spec (arm64)",
+      "mode": "checked",
+      "a": {"build": "arm64_neon", "fn": "entry_bucket_bit"},
+      "b": {"build": "arm64_scalar", "fn": "entry_bucket_bit"},
+      "bytes": 0,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "bucket_bit LUT = spec (x86_64)",
+      "mode": "checked",
+      "a": {"build": "x86_avx2", "fn": "entry_bucket_bit"},
+      "b": {"build": "x86_scalar", "fn": "entry_bucket_bit"},
+      "bytes": 0,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "mutant has_nonzero_64 neon drop tail != scalar",
       "mode": "checked",
       "a": {"build": "mut_has_nonzero_64_drop_tail", "fn": "entry_has_nonzero_64"},
       "b": {"build": "arm64_scalar", "fn": "entry_has_nonzero_64"},
+      "bytes": 64,
+      "fuel": 512,
+      "expect": "NotEqual (replayed)"
+    },
+    {
+      "name": "mutant has_nonzero_64 avx2 drop hi != scalar",
+      "mode": "checked",
+      "a": {"build": "mut_has_nonzero_64_avx2_drop_hi", "fn": "entry_has_nonzero_64"},
+      "b": {"build": "x86_scalar", "fn": "entry_has_nonzero_64"},
       "bytes": 64,
       "fuel": 512,
       "expect": "NotEqual (replayed)"
@@ -99,6 +216,25 @@
       "b": {"build": "arm64_scalar", "fn": "entry_nonzero_mask_256"},
       "bytes": 256,
       "fuel": 1024,
+      "expect": "NotEqual (replayed)"
+    },
+    {
+      "name": "mutant clear_block64 miss tail != scalar",
+      "mode": "checked",
+      "a": {"build": "mut_clear_block64_miss_tail", "fn": "entry_clear_block64"},
+      "b": {"build": "arm64_scalar", "fn": "entry_clear_block64"},
+      "bytes": 0,
+      "out_param": 0,
+      "out_bytes": 64,
+      "out_init": "poison",
+      "expect": "NotEqual (replayed)"
+    },
+    {
+      "name": "mutant bucket_bit LUT != spec",
+      "mode": "checked",
+      "a": {"build": "mut_bucket_lut_entry", "fn": "entry_bucket_bit"},
+      "b": {"build": "arm64_scalar", "fn": "entry_bucket_bit"},
+      "bytes": 0,
       "expect": "NotEqual (replayed)"
     }
   ]
