@@ -5,6 +5,15 @@ All notable changes to `targeted-fuzzing` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-13
+
+### Added
+- Automated GitHub Releases workflow (`.github/workflows/release.yml`) publishing prebuilt `linux-x86_64` and `darwin-arm64` archives with `SHA256SUMS.txt`.
+- One-line checksum-verified installer script (`scripts/install.sh`).
+
+### Changed
+- Updated `README.md` Quick Start to lead with prebuilt release installation instead of building from source.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added

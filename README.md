@@ -8,30 +8,29 @@ A fast, standalone, drop-in **libFuzzer-compatible fuzzing engine (`libtf_fuzzer
 
 ## Quick Start
 
-### 1. Build & Install
+### 1. Install (Prebuilt Binary)
 
-Requirements: `clang` (Linux or macOS), `make`, and Python 3.9+ (stdlib only for campaign/evaluation scripts).
+Prebuilt archives (`linux-x86_64`, `darwin-arm64`) with SHA-256 checksums are published on [GitHub Releases](https://github.com/t-k/targeted-fuzzing/releases/latest):
 
 ```sh
-git clone https://github.com/t-k/targeted-fuzzing.git
-cd targeted-fuzzing
-make engine
-
-# Optional: install tf-cc, tf-cxx, libtf_fuzzer.a, and tf_fuzzer.h
-make install PREFIX=~/.local
+curl -fsSL https://raw.githubusercontent.com/t-k/targeted-fuzzing/main/scripts/install.sh | sh
 ```
+
+By default this verifies `SHA256SUMS.txt` and installs `tf-cc`, `tf-cxx`, `libtf_fuzzer.a`, and `tf_fuzzer.h` into `~/.local` (override with `PREFIX=/usr/local` or pin a release with `VERSION=v0.1.1`). Make sure `~/.local/bin` is in your `PATH`.
+
+Or download and extract a release tarball manually from [GitHub Releases](https://github.com/t-k/targeted-fuzzing/releases).
 
 ### 2. Build Any libFuzzer Harness (Drop-In)
 
-Replace `clang` / `clang++` with `bin/tf-cc` / `bin/tf-cxx`. The wrapper automatically rewrites `-fsanitize=...fuzzer...` to `fuzzer-no-link` and links `libtf_fuzzer.a`:
+Replace `clang` / `clang++` with `tf-cc` / `tf-cxx`. The wrapper automatically rewrites `-fsanitize=...fuzzer...` to `fuzzer-no-link` and links `libtf_fuzzer.a`:
 
 ```sh
 # C harness
-./bin/tf-cc -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
+tf-cc -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
   my_fuzz_target.c -o my_fuzz_target
 
 # C++ harness
-./bin/tf-cxx -std=c++17 -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
+tf-cxx -std=c++17 -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
   my_fuzz_target.cpp -o my_fuzz_target
 ```
 
@@ -138,6 +137,17 @@ On previously unkilled surviving mutants (including all classification, sharing,
 - **F\* proofs** (`fstar/TfInfect.fst`, `fstar/TfBandit.fst`): verifies infection-set distance geometry and integer adaptive bandit bounds.
 - **TLA+ models** (`tla/*.tla`): model-checks `TfFuzzer`, `TfMinimize`, `TfFork`, `TfCampaign`, `TfBoundary`, and `Archive`.
 - **PICT combinatorial suites & CI**: 10 pairwise/3-way PICT models (`test/*.pict`) and GitHub Actions CI across `ubuntu-latest` (x86_64) and `macos-15` (arm64).
+
+## Build from Source
+
+If you are on another platform or developing on `targeted-fuzzing` itself (requires `clang`, `make`, and Python 3.9+):
+
+```sh
+git clone https://github.com/t-k/targeted-fuzzing.git
+cd targeted-fuzzing
+make engine
+make install PREFIX=~/.local
+```
 
 ## Documentation
 
