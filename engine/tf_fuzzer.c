@@ -27,11 +27,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#define TF_SIMD_NEON 1
+#elif defined(__AVX2__)
+#include <immintrin.h>
+#define TF_SIMD_AVX2 1
+#endif
 
 enum {
   TF_MAX_REGIONS = 4096,
@@ -201,8 +210,21 @@ static cov_region g_regions[TF_MAX_REGIONS];
 static size_t g_num_regions = 0;
 static size_t g_total_counters = 0;
 static uint8_t *g_global_cov = NULL;
+static uint8_t *g_shared_cov = NULL;
+static size_t g_shared_cov_len = 0;
+typedef struct {
+  _Atomic uint64_t total_execs;
+  _Atomic uint64_t total_features;
+  _Atomic uint64_t total_crashes;
+} shared_stats;
+static shared_stats *g_shared_stats = NULL;
+static uint16_t *g_edge_freq = NULL;
 static size_t g_global_cov_cap = 0;
 static uint64_t g_total_features = 0;
+static uint64_t g_last_rarity_score = 1;
+enum { TF_SEED_RARE_MAX = 16 };
+static uint32_t g_last_rare_edges[TF_SEED_RARE_MAX];
+static uint8_t g_last_rare_count = 0;
 
 typedef struct {
   uint64_t a;
@@ -499,6 +521,10 @@ static bool ensure_global_cov(void) {
   if (!grown) return false;
   memset(grown + g_global_cov_cap, 0, g_total_counters - g_global_cov_cap);
   g_global_cov = grown;
+  uint16_t *freq_grown = realloc(g_edge_freq, g_total_counters * sizeof *freq_grown);
+  if (!freq_grown) return false;
+  memset(freq_grown + g_global_cov_cap, 0, (g_total_counters - g_global_cov_cap) * sizeof *freq_grown);
+  g_edge_freq = freq_grown;
   g_global_cov_cap = g_total_counters;
   return true;
 }
@@ -509,7 +535,7 @@ static void clear_counters(void) {
   }
 }
 
-/* 64-bit word-scanning coverage check without mutating global_cov or clearing counters. */
+/* SIMD (NEON/AVX2) + 64-bit SWAR coverage check without mutating global_cov or clearing counters. */
 static uint64_t count_new_coverage(void) {
   if (!ensure_global_cov()) return 0;
   uint64_t gained = 0;
@@ -518,6 +544,41 @@ static uint64_t count_new_coverage(void) {
     const uint8_t *c = g_regions[r].start;
     size_t len = g_regions[r].len;
     size_t i = 0;
+#ifdef TF_SIMD_NEON
+    while (i + 64u <= len) {
+      uint8x16_t v0 = vld1q_u8(c + i);
+      uint8x16_t v1 = vld1q_u8(c + i + 16u);
+      uint8x16_t v2 = vld1q_u8(c + i + 32u);
+      uint8x16_t v3 = vld1q_u8(c + i + 48u);
+      uint8x16_t acc = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+      if (vmaxvq_u8(acc) != 0) {
+        for (size_t k = 0; k < 64u; ++k) {
+          uint8_t v = c[i + k];
+          if (v) {
+            uint8_t bit = bucket_bit(v);
+            if (!(g_global_cov[offset + i + k] & bit)) ++gained;
+          }
+        }
+      }
+      i += 64u;
+    }
+#elif defined(TF_SIMD_AVX2)
+    while (i + 64u <= len) {
+      __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(c + i));
+      __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(c + i + 32u));
+      __m256i acc = _mm256_or_si256(v0, v1);
+      if (!_mm256_testz_si256(acc, acc)) {
+        for (size_t k = 0; k < 64u; ++k) {
+          uint8_t v = c[i + k];
+          if (v) {
+            uint8_t bit = bucket_bit(v);
+            if (!(g_global_cov[offset + i + k] & bit)) ++gained;
+          }
+        }
+      }
+      i += 64u;
+    }
+#endif
     while (i + 8u <= len) {
       uint64_t w;
       memcpy(&w, c + i, 8u);
@@ -544,15 +605,88 @@ static uint64_t count_new_coverage(void) {
   return gained;
 }
 
-/* 64-bit SWAR Zero-on-Scan: merges coverage and clears touched counters in a single pass. */
+/* SIMD (NEON/AVX2) + 64-bit SWAR Zero-on-Scan: merges coverage, tracks rare edge frequency, clears in 1 pass. */
 static uint64_t merge_coverage(void) {
   if (!ensure_global_cov()) return 0;
   uint64_t gained = vp_commit_pending();
+  uint64_t rarity = 1;
+  g_last_rare_count = 0;
   size_t offset = 0;
   for (size_t r = 0; r < g_num_regions; ++r) {
     uint8_t *c = g_regions[r].start;
     size_t len = g_regions[r].len;
     size_t i = 0;
+#ifdef TF_SIMD_NEON
+    const uint8x16_t z16 = vdupq_n_u8(0);
+    while (i + 64u <= len) {
+      uint8x16_t v0 = vld1q_u8(c + i);
+      uint8x16_t v1 = vld1q_u8(c + i + 16u);
+      uint8x16_t v2 = vld1q_u8(c + i + 32u);
+      uint8x16_t v3 = vld1q_u8(c + i + 48u);
+      uint8x16_t acc = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+      if (vmaxvq_u8(acc) != 0) {
+        for (size_t k = 0; k < 64u; ++k) {
+          uint8_t v = c[i + k];
+          if (v) {
+            size_t gidx = offset + i + k;
+            uint8_t bit = bucket_bit(v);
+            if (!(g_global_cov[gidx] & bit)) {
+              g_global_cov[gidx] |= bit;
+              bool is_new = true;
+              if (g_shared_cov && gidx < g_shared_cov_len) {
+                uint8_t prev = __atomic_fetch_or(&g_shared_cov[gidx], bit, __ATOMIC_RELAXED);
+                if (prev & bit) is_new = false;
+              }
+              if (is_new) ++gained;
+            }
+            if (g_edge_freq[gidx] < UINT16_MAX) ++g_edge_freq[gidx];
+            if (g_edge_freq[gidx] <= 16u) {
+              rarity += 32u / (uint64_t)g_edge_freq[gidx];
+              if (g_last_rare_count < TF_SEED_RARE_MAX) g_last_rare_edges[g_last_rare_count++] = (uint32_t)gidx;
+            }
+          }
+        }
+        vst1q_u8(c + i, z16);
+        vst1q_u8(c + i + 16u, z16);
+        vst1q_u8(c + i + 32u, z16);
+        vst1q_u8(c + i + 48u, z16);
+      }
+      i += 64u;
+    }
+#elif defined(TF_SIMD_AVX2)
+    const __m256i z32 = _mm256_setzero_si256();
+    while (i + 64u <= len) {
+      __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(c + i));
+      __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(c + i + 32u));
+      __m256i acc = _mm256_or_si256(v0, v1);
+      if (!_mm256_testz_si256(acc, acc)) {
+        for (size_t k = 0; k < 64u; ++k) {
+          uint8_t v = c[i + k];
+          if (v) {
+            size_t gidx = offset + i + k;
+            uint8_t bit = bucket_bit(v);
+            if (!(g_global_cov[gidx] & bit)) {
+              g_global_cov[gidx] |= bit;
+              bool is_new = true;
+              if (g_shared_cov && gidx < g_shared_cov_len) {
+                uint8_t prev = __atomic_fetch_or(&g_shared_cov[gidx], bit, __ATOMIC_RELAXED);
+                if (prev & bit) is_new = false;
+              }
+              if (is_new) ++gained;
+            }
+            if (g_edge_freq[gidx] < UINT16_MAX) ++g_edge_freq[gidx];
+            if (g_edge_freq[gidx] <= 16u) {
+              rarity += 32u / (uint64_t)g_edge_freq[gidx];
+              if (g_last_rare_count < TF_SEED_RARE_MAX) g_last_rare_edges[g_last_rare_count++] = (uint32_t)gidx;
+            }
+          }
+        }
+        _mm256_storeu_si256((__m256i *)(void *)(c + i), z32);
+        _mm256_storeu_si256((__m256i *)(void *)(c + i + 32u), z32);
+      }
+      i += 64u;
+    }
+#endif
     while (i + 8u <= len) {
       uint64_t w;
       memcpy(&w, c + i, 8u);
@@ -561,10 +695,21 @@ static uint64_t merge_coverage(void) {
         for (size_t k = 0; k < 8u; ++k) {
           uint8_t v = c[i + k];
           if (v) {
+            size_t gidx = offset + i + k;
             uint8_t bit = bucket_bit(v);
-            if (!(g_global_cov[offset + i + k] & bit)) {
-              g_global_cov[offset + i + k] |= bit;
-              ++gained;
+            if (!(g_global_cov[gidx] & bit)) {
+              g_global_cov[gidx] |= bit;
+              bool is_new = true;
+              if (g_shared_cov && gidx < g_shared_cov_len) {
+                uint8_t prev = __atomic_fetch_or(&g_shared_cov[gidx], bit, __ATOMIC_RELAXED);
+                if (prev & bit) is_new = false;
+              }
+              if (is_new) ++gained;
+            }
+            if (g_edge_freq[gidx] < UINT16_MAX) ++g_edge_freq[gidx];
+            if (g_edge_freq[gidx] <= 16u) {
+              rarity += 32u / (uint64_t)g_edge_freq[gidx];
+              if (g_last_rare_count < TF_SEED_RARE_MAX) g_last_rare_edges[g_last_rare_count++] = (uint32_t)gidx;
             }
           }
         }
@@ -575,10 +720,21 @@ static uint64_t merge_coverage(void) {
     for (; i < len; ++i) {
       uint8_t v = c[i];
       if (v) {
+        size_t gidx = offset + i;
         uint8_t bit = bucket_bit(v);
-        if (!(g_global_cov[offset + i] & bit)) {
-          g_global_cov[offset + i] |= bit;
-          ++gained;
+        if (!(g_global_cov[gidx] & bit)) {
+          g_global_cov[gidx] |= bit;
+          bool is_new = true;
+          if (g_shared_cov && gidx < g_shared_cov_len) {
+            uint8_t prev = __atomic_fetch_or(&g_shared_cov[gidx], bit, __ATOMIC_RELAXED);
+            if (prev & bit) is_new = false;
+          }
+          if (is_new) ++gained;
+        }
+        if (g_edge_freq[gidx] < UINT16_MAX) ++g_edge_freq[gidx];
+        if (g_edge_freq[gidx] <= 16u) {
+          rarity += 32u / (uint64_t)g_edge_freq[gidx];
+          if (g_last_rare_count < TF_SEED_RARE_MAX) g_last_rare_edges[g_last_rare_count++] = (uint32_t)gidx;
         }
         c[i] = 0;
       }
@@ -586,6 +742,7 @@ static uint64_t merge_coverage(void) {
     offset += len;
   }
   g_total_features += gained;
+  g_last_rarity_score = rarity + gained * 8u;
   return gained;
 }
 
@@ -604,6 +761,9 @@ typedef struct {
   bool use_value_profile;
   bool merge;
   bool minimize_crash;
+  bool cleanse_crash;
+  bool ignore_crashes;
+  unsigned fork_workers;
   bool show_help;
   const char *artifact_prefix;
   const char *exact_artifact_path;
@@ -620,6 +780,8 @@ typedef struct {
   size_t size;
   uint64_t weight;
   uint64_t exec_count;
+  uint32_t rare_edges[TF_SEED_RARE_MAX];
+  uint8_t num_rare_edges;
 } corpus_entry;
 
 static corpus_entry *g_corpus = NULL;
@@ -637,8 +799,42 @@ static size_t g_dict_len = 0;
 /* Signal-safe execution state */
 static uint8_t *g_cur_input = NULL;
 static volatile size_t g_cur_size = 0;
+
+/* Page-aligned end-guard input buffer: used when ASan is absent so ASan keeps left-redzone & UAF checks. */
+static uint8_t *g_guard_map = NULL;
+static size_t g_guard_map_len = 0;
+static uint8_t *g_guard_end = NULL;
+static bool g_asan_present = false;
+
+static void init_guard_buffer(size_t max_len) {
+  g_asan_present = (dlsym(RTLD_DEFAULT, "__asan_init") != NULL);
+  if (g_asan_present) return;
+  long pg_l = sysconf(_SC_PAGESIZE);
+  size_t pg = (pg_l > 0) ? (size_t)pg_l : 4096u;
+  size_t data_bytes = max_len ? (((max_len + pg - 1u) / pg) * pg) : pg;
+  size_t total = data_bytes + pg;
+  void *p = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) return;
+  if (mprotect((uint8_t *)p + data_bytes, pg, PROT_NONE) != 0) {
+    munmap(p, total);
+    return;
+  }
+  g_guard_map = (uint8_t *)p;
+  g_guard_map_len = total;
+  g_guard_end = g_guard_map + data_bytes;
+}
+
+static void free_guard_buffer(void) {
+  if (g_guard_map) {
+    munmap(g_guard_map, g_guard_map_len);
+    g_guard_map = NULL;
+    g_guard_map_len = 0;
+    g_guard_end = NULL;
+  }
+}
 static volatile sig_atomic_t g_in_target = 0;
 static volatile sig_atomic_t g_is_child = 0;
+static volatile sig_atomic_t g_suppress_child_io = 0;
 static volatile sig_atomic_t g_interrupted = 0;
 static volatile sig_atomic_t g_interrupt_sig = 0;
 static volatile sig_atomic_t g_crash_handled = 0;
@@ -924,7 +1120,7 @@ static void handle_interrupt_signal(int sig) {
 }
 
 static void handle_asan_death(void) {
-  if (g_is_child) _exit(TF_EXIT_CRASH);
+  if (g_suppress_child_io) _exit(TF_EXIT_CRASH);
   if (atomic_exchange_explicit(&g_crash_in_progress, true, memory_order_acq_rel)) return;
   g_crash_handled = 1;
   g_trace_cmps = false;
@@ -1041,7 +1237,30 @@ static bool try_cmp_i2s_width(uint8_t *data, size_t size, uint64_t needle_val, u
   return false;
 }
 
-static bool try_cmp_i2s(uint8_t *data, size_t size, uint64_t *s) {
+static bool try_cmp_i2s_ascii(uint8_t *data, size_t *size_io, size_t max_size, uint64_t needle_val,
+                              uint64_t target, bool hex_fmt) {
+  char nbuf[32], tbuf[32];
+  int nlen = hex_fmt ? snprintf(nbuf, sizeof nbuf, "%" PRIx64, needle_val)
+                     : snprintf(nbuf, sizeof nbuf, "%" PRIu64, needle_val);
+  int tlen = hex_fmt ? snprintf(tbuf, sizeof tbuf, "%" PRIx64, target)
+                     : snprintf(tbuf, sizeof tbuf, "%" PRIu64, target);
+  if (nlen <= 0 || tlen <= 0) return false;
+  size_t nl = (size_t)nlen, tl = (size_t)tlen;
+  size_t size = *size_io;
+  if (nl > size || (size - nl + tl) > max_size) return false;
+  for (size_t i = 0; i + nl <= size; ++i) {
+    if (memcmp(data + i, nbuf, nl) == 0) {
+      if (tl != nl) memmove(data + i + tl, data + i + nl, size - (i + nl));
+      memcpy(data + i, tbuf, tl);
+      *size_io = size - nl + tl;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool try_cmp_i2s(uint8_t *data, size_t *size_io, size_t max_size, uint64_t *s) {
+  size_t size = *size_io;
   if (!g_cmp_count || !size) return false;
   bool recent = (rng_next(s) & 1u) != 0;
   size_t limit = g_cmp_count < 16u ? g_cmp_count : 16u;
@@ -1060,10 +1279,11 @@ static bool try_cmp_i2s(uint8_t *data, size_t size, uint64_t *s) {
     }
     const cmp_entry *e = &g_cmp_ring[idx];
     uint64_t target = e->b;
-    uint64_t mode = rng_next(s) % 4u;
+    uint64_t mode = rng_next(s) % 6u;
     if (mode == 1) target = e->b - 1u;
     else if (mode == 2) target = e->b + 1u;
     else if (mode == 3) target = e->a;
+    else if (mode == 4) target = e->a ^ e->b; /* RedQueen XOR transform */
 
     uint64_t needle_val = (mode == 3) ? e->b : e->a;
     bool be = (rng_next(s) & 1u) != 0;
@@ -1074,6 +1294,22 @@ static bool try_cmp_i2s(uint8_t *data, size_t size, uint64_t *s) {
     }
     if (e->width > 2 && needle_val <= 0xffffu && target <= 0xffffu) {
       if (try_cmp_i2s_width(data, size, needle_val, target, 2, be)) return true;
+    }
+    /* ASCII decimal / hex I2S for text parsers (JSON, TypeScript, HTTP) */
+    if (mode == 5 || (rng_next(s) & 3u) == 0) {
+      if (try_cmp_i2s_ascii(data, size_io, max_size, needle_val, target, (rng_next(s) & 1u) != 0)) return true;
+    }
+    /* RedQueen additive delta transform on 1/2/4-byte slot */
+    if (mode == 4 && e->width <= size && e->width <= 4) {
+      uint64_t delta = e->b - e->a;
+      size_t pos = rng_bound(s, size - e->width + 1u);
+      uint64_t cur = 0;
+      for (uint8_t k = 0; k < e->width; ++k) cur |= ((uint64_t)data[pos + k] << (k * 8u));
+      uint64_t next_v = (rng_next(s) & 1u) ? (cur + delta) : (cur ^ delta);
+      uint8_t enc[8];
+      encode_le(next_v, e->width, enc);
+      memcpy(data + pos, enc, e->width);
+      return true;
     }
   }
   return false;
@@ -1184,7 +1420,7 @@ static size_t tf_default_mutate(uint8_t *data, size_t size, size_t max_size, uin
       if ((g_mem_count > 0 || g_autodict_len > 0) && (rng_next(s) & 1u)) {
         if (try_mem_i2s(data, &size, max_size, s)) continue;
       }
-      if (g_cmp_count > 0 && try_cmp_i2s(data, size, s)) continue;
+      if (g_cmp_count > 0 && try_cmp_i2s(data, &size, max_size, s)) continue;
     }
     switch (op) {
       case 0:
@@ -1356,6 +1592,8 @@ static bool corpus_add_mem(const uint8_t *data, size_t size, uint64_t weight) {
   g_corpus[g_corpus_len].size = size;
   g_corpus[g_corpus_len].weight = weight ? weight : 1u;
   g_corpus[g_corpus_len].exec_count = 0;
+  g_corpus[g_corpus_len].num_rare_edges = g_last_rare_count;
+  for (uint8_t i = 0; i < g_last_rare_count; ++i) g_corpus[g_corpus_len].rare_edges[i] = g_last_rare_edges[i];
   ++g_corpus_len;
   return true;
 }
@@ -1503,11 +1741,18 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
   if (size) memcpy(g_cur_input, data, size);
   g_cur_size = size;
 
-  /* Allocate exact-sized buffer for target so ASan catches 1-byte OOB reads past size */
-  uint8_t *exact = size ? malloc(size) : malloc(1u);
-  if (!exact) {
-    *out_gained = 0;
-    return false;
+  /* Place input right before PROT_NONE guard page (zero malloc/free, hardware 1-byte OOB detection). */
+  uint8_t *exact = NULL;
+  bool used_malloc = false;
+  if (g_guard_end) {
+    exact = g_guard_end - size;
+  } else {
+    exact = size ? malloc(size) : malloc(1u);
+    if (!exact) {
+      *out_gained = 0;
+      return false;
+    }
+    used_malloc = true;
   }
   if (size) memcpy(exact, data, size);
 
@@ -1532,7 +1777,7 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
   g_in_target = 0;
   g_trace_cmps = false;
   g_vp_enabled = false;
-  free(exact);
+  if (used_malloc) free(exact);
 
   if (ret == -1) {
     /* libFuzzer contract: return -1 rejects this input from being added to corpus */
@@ -1601,6 +1846,9 @@ static void print_help(const char *prog) {
           "  -use_value_profile=0|1  Enable CmpTrace I2S feedback\n"
           "  -merge=0|1              Merge src corpus dirs into first dir without overwriting\n"
           "  -minimize_crash=0|1     Minimize a single crashing input using forked child runs\n"
+          "  -cleanse_crash=0|1      Neutralize irrelevant bytes in a crashing input\n"
+          "  -ignore_crashes=0|1     Continue fuzzing after crashes (multi-bug mode)\n"
+          "  -fork=N                 Run N parallel workers sharing coverage via mmap\n"
           "  -dict=PATH              Load libFuzzer dictionary file\n"
           "  -tf_summary=PATH        Write structured JSON run summary (O_EXCL, or env TF_SUMMARY_PATH)\n"
           "  -help=1                 Show this help\n"
@@ -1706,6 +1954,23 @@ static bool parse_args(int argc, char **argv) {
           fprintf(stderr, "TF_FUZZER: invalid -minimize_crash: %s\n", val);
           return false;
         }
+      } else if (klen == 13 && memcmp(key, "cleanse_crash", 13) == 0) {
+        if (!parse_bool_flag(val, &g_cfg.cleanse_crash)) {
+          fprintf(stderr, "TF_FUZZER: invalid -cleanse_crash: %s\n", val);
+          return false;
+        }
+      } else if (klen == 14 && memcmp(key, "ignore_crashes", 14) == 0) {
+        if (!parse_bool_flag(val, &g_cfg.ignore_crashes)) {
+          fprintf(stderr, "TF_FUZZER: invalid -ignore_crashes: %s\n", val);
+          return false;
+        }
+      } else if (klen == 4 && memcmp(key, "fork", 4) == 0) {
+        uint64_t fw = 0;
+        if (!parse_u64(val, 256u, &fw)) {
+          fprintf(stderr, "TF_FUZZER: invalid -fork: %s\n", val);
+          return false;
+        }
+        g_cfg.fork_workers = (unsigned)fw;
       } else if (klen == 4 && memcmp(key, "dict", 4) == 0) {
         g_cfg.dict_path = val;
       } else if (klen == 10 && memcmp(key, "tf_summary", 10) == 0) {
@@ -2023,6 +2288,7 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
   }
   if (pid == 0) {
     g_is_child = 1;
+    g_suppress_child_io = 1;
     g_in_target = 0;
     g_crash_handled = 1;
     g_cfg.summary_path = NULL;
@@ -2037,12 +2303,19 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
       close(devnull);
     }
     if (g_cfg.timeout_sec > 0) alarm(g_cfg.timeout_sec);
-    uint8_t *exact = size ? malloc(size) : malloc(1u);
-    if (!exact) _exit(0);
+    uint8_t *exact = NULL;
+    bool used_malloc = false;
+    if (g_guard_end && size <= g_cfg.max_len) {
+      exact = g_guard_end - size;
+    } else {
+      exact = size ? malloc(size) : malloc(1u);
+      if (!exact) _exit(0);
+      used_malloc = true;
+    }
     if (size) memcpy(exact, data, size);
     (void)LLVMFuzzerTestOneInput(exact, size);
     if (g_cfg.timeout_sec > 0) alarm(0);
-    free(exact);
+    if (used_malloc) free(exact);
     _exit(0);
   }
   ++g_execs;
@@ -2223,6 +2496,96 @@ static int run_minimize_mode(uint64_t deadline_ns) {
   return TF_EXIT_OK;
 }
 
+static int run_cleanse_mode(uint64_t deadline_ns) {
+  if (g_cfg.num_positionals != 1 || !is_reg_path(g_cfg.positionals[0])) {
+    fprintf(stderr, "TF_FUZZER: -cleanse_crash=1 requires exactly one input file\n");
+    write_summary_safe("error", TF_EXIT_CONFIG, 0);
+    return TF_EXIT_CONFIG;
+  }
+  uint8_t *orig = NULL;
+  size_t len = 0;
+  if (!read_file_exact_limit(g_cfg.positionals[0], g_cfg.max_len, &orig, &len)) {
+    fprintf(stderr, "TF_FUZZER: failed to read crash input within max_len (%zu): %s\n",
+            g_cfg.max_len, g_cfg.positionals[0]);
+    write_summary_safe("error", TF_EXIT_CONFIG, 0);
+    return TF_EXIT_CONFIG;
+  }
+  char out_path[4096];
+  size_t op = 0;
+  out_path[0] = '\0';
+  bool path_ok = true;
+  if (g_cfg.exact_artifact_path && g_cfg.exact_artifact_path[0]) {
+    path_ok = append_str_checked(out_path, &op, sizeof out_path, g_cfg.exact_artifact_path);
+  } else {
+    char hex[17];
+    hex16_of_sha256(orig, len, hex);
+    const char *prefix = (g_cfg.artifact_prefix && g_cfg.artifact_prefix[0]) ? g_cfg.artifact_prefix : "./";
+    path_ok = path_ok && append_str_checked(out_path, &op, sizeof out_path, prefix);
+    path_ok = path_ok && append_str_checked(out_path, &op, sizeof out_path, "cleansed-from-");
+    path_ok = path_ok && append_str_checked(out_path, &op, sizeof out_path, hex);
+  }
+  struct stat st;
+  if (!path_ok || op >= sizeof g_saved_artifact || lstat(out_path, &st) == 0) {
+    fprintf(stderr, "TF_FUZZER: cleanse output path invalid or already exists\n");
+    free(orig);
+    write_summary_safe("error", TF_EXIT_CONFIG, 0);
+    return TF_EXIT_CONFIG;
+  }
+  crash_outcome orig_crash = run_child_crash_check(orig, len, deadline_ns);
+  if (g_interrupted) {
+    free(orig);
+    write_summary_safe("interrupted", TF_EXIT_INTERRUPT, g_interrupt_sig);
+    return TF_EXIT_INTERRUPT;
+  }
+  if (!orig_crash.crashed || orig_crash.infra_error) {
+    fprintf(stderr, "TF_FUZZER: input did not crash in -cleanse_crash=1: %s\n", g_cfg.positionals[0]);
+    free(orig);
+    write_summary_safe("error", TF_EXIT_CONFIG, 0);
+    return TF_EXIT_CONFIG;
+  }
+
+  uint64_t max_runs = (g_cfg.runs >= 0) ? (uint64_t)g_cfg.runs : 1000u;
+  uint64_t tries = 0;
+  static const uint8_t neutrals[2] = {' ', 0x00u};
+  for (size_t i = 0; i < len && tries < max_runs && !g_interrupted; ++i) {
+    if (deadline_ns && monotonic_ns() >= deadline_ns) break;
+    uint8_t saved_b = orig[i];
+    for (int k = 0; k < 2 && tries < max_runs && !g_interrupted; ++k) {
+      if (saved_b == neutrals[k]) continue;
+      orig[i] = neutrals[k];
+      ++tries;
+      crash_outcome co = run_child_crash_check(orig, len, deadline_ns);
+      if (same_crash_kind(orig_crash, co)) {
+        saved_b = neutrals[k];
+        break;
+      }
+      orig[i] = saved_b;
+    }
+  }
+
+  update_rss_kb();
+  if (g_interrupted) {
+    free(orig);
+    write_summary_safe("interrupted", TF_EXIT_INTERRUPT, g_interrupt_sig);
+    return TF_EXIT_INTERRUPT;
+  }
+  int save_err = 0;
+  if (!save_file_excl(out_path, orig, len, &save_err)) {
+    fprintf(stderr, "TF_FUZZER: failed to save cleansed artifact (errno=%d): %s\n", save_err, out_path);
+    free(orig);
+    write_summary_safe("error", TF_EXIT_CONFIG, 0);
+    return TF_EXIT_CONFIG;
+  }
+  free(orig);
+  memcpy(g_saved_artifact, out_path, op + 1u);
+  fprintf(stderr, "CLEANSE: cleansed %zu bytes in %" PRIu64 " runs: %s\n", len, g_execs, g_saved_artifact);
+  if (!write_summary_safe("ok", TF_EXIT_OK, 0)) {
+    fprintf(stderr, "TF_FUZZER: failed to write summary: %s\n", g_cfg.summary_path);
+    return TF_EXIT_CONFIG;
+  }
+  return TF_EXIT_OK;
+}
+
 static void cleanup_state(void) {
   stop_watchdog();
   g_in_target = 0;
@@ -2230,9 +2593,13 @@ static void cleanup_state(void) {
   for (size_t i = 0; i < g_corpus_len; ++i) free(g_corpus[i].data);
   free(g_corpus);
   free(g_global_cov);
+  free(g_edge_freq);
+  if (g_shared_cov && !g_is_child) munmap(g_shared_cov, g_shared_cov_len);
+  if (g_shared_stats && !g_is_child) munmap(g_shared_stats, sizeof *g_shared_stats);
   free(g_cur_input);
   g_cur_input = NULL;
   g_cur_size = 0;
+  free_guard_buffer();
   free(g_cfg.positionals);
 }
 
@@ -2259,8 +2626,9 @@ int main(int argc, char **argv) {
     cleanup_state();
     return TF_EXIT_OK;
   }
-  if (g_cfg.merge && g_cfg.minimize_crash) {
-    fprintf(stderr, "TF_FUZZER: -merge=1 and -minimize_crash=1 cannot be combined\n");
+  int mode_count = (g_cfg.merge ? 1 : 0) + (g_cfg.minimize_crash ? 1 : 0) + (g_cfg.cleanse_crash ? 1 : 0);
+  if (mode_count > 1) {
+    fprintf(stderr, "TF_FUZZER: -merge=1, -minimize_crash=1, and -cleanse_crash=1 cannot be combined\n");
     write_summary_safe("error", TF_EXIT_CONFIG, 0);
     cleanup_state();
     return TF_EXIT_CONFIG;
@@ -2282,6 +2650,7 @@ int main(int argc, char **argv) {
     cleanup_state();
     return TF_EXIT_CONFIG;
   }
+  init_guard_buffer(g_cfg.max_len);
 
   install_signal_handlers();
 
@@ -2322,6 +2691,153 @@ int main(int argc, char **argv) {
     cleanup_state();
     return rc;
   }
+  if (g_cfg.cleanse_crash) {
+    int rc = run_cleanse_mode(deadline_ns);
+    cleanup_state();
+    return rc;
+  }
+
+  /* Shared-memory multi-process fork mode (-fork=N or -ignore_crashes=1) */
+  if ((g_cfg.fork_workers > 0 || g_cfg.ignore_crashes) && !(any_file && !any_dir)) {
+    unsigned nworkers = g_cfg.fork_workers ? g_cfg.fork_workers : 1u;
+    size_t cov_sz = g_total_counters ? g_total_counters : 1u;
+    void *scov = mmap(NULL, cov_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    void *sstat = mmap(NULL, sizeof(shared_stats), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (scov == MAP_FAILED || sstat == MAP_FAILED) {
+      if (scov != MAP_FAILED) munmap(scov, cov_sz);
+      if (sstat != MAP_FAILED) munmap(sstat, sizeof(shared_stats));
+      write_summary_safe("error", TF_EXIT_CONFIG, 0);
+      cleanup_state();
+      return TF_EXIT_CONFIG;
+    }
+    g_shared_cov = (uint8_t *)scov;
+    g_shared_cov_len = cov_sz;
+    g_shared_stats = (shared_stats *)sstat;
+    atomic_store_explicit(&g_shared_stats->total_execs, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_shared_stats->total_features, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_shared_stats->total_crashes, 0, memory_order_relaxed);
+
+    pid_t pids[256];
+    for (unsigned i = 0; i < nworkers; ++i) pids[i] = -1;
+    uint64_t spawn_seq = 0;
+    unsigned active = 0;
+    bool crash_stop = false;
+    bool infra_error = false;
+    uint64_t crash_count = 0;
+    uint64_t max_respawns = g_cfg.ignore_crashes ? 1000u : 0u;
+    uint64_t respawns = 0;
+    uint64_t stop_sent_ns = 0;
+
+    for (unsigned i = 0; i < nworkers && !g_interrupted; ++i) {
+      fflush(NULL);
+      pid_t pid = fork();
+      if (pid == 0) {
+        g_is_child = 1;
+        g_cfg.fork_workers = 0;
+        g_cfg.ignore_crashes = false;
+        g_cfg.summary_path = NULL;
+        g_cfg.seed = g_cfg.seed + (uint64_t)(i + 1u) * UINT64_C(1000003);
+        g_rng = g_cfg.seed;
+        goto worker_entry;
+      } else if (pid > 0) {
+        pids[i] = pid;
+        ++active;
+        ++spawn_seq;
+      } else {
+        infra_error = true;
+      }
+    }
+
+    struct timespec nap = {0, 10000000L}; /* 10 ms */
+    while (active > 0) {
+      uint64_t now = monotonic_ns();
+      bool want_stop = crash_stop || infra_error || g_interrupted || (deadline_ns && now >= deadline_ns);
+      if (want_stop) {
+        if (stop_sent_ns == 0) {
+          stop_sent_ns = now;
+          for (unsigned i = 0; i < nworkers; ++i) {
+            if (pids[i] > 0) kill(pids[i], SIGTERM);
+          }
+        } else if (now >= stop_sent_ns && (now - stop_sent_ns) >= UINT64_C(2000000000)) {
+          /* Grace period elapsed: force-kill any hung workers so supervisor always terminates. */
+          for (unsigned i = 0; i < nworkers; ++i) {
+            if (pids[i] > 0) kill(pids[i], SIGKILL);
+          }
+        }
+      }
+      bool reaped_any = false;
+      for (unsigned i = 0; i < nworkers; ++i) {
+        if (pids[i] <= 0) continue;
+        int wstatus = 0;
+        pid_t done = waitpid(pids[i], &wstatus, WNOHANG);
+        if (done == pids[i]) {
+          reaped_any = true;
+          pids[i] = -1;
+          --active;
+          bool config_err = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_CONFIG;
+          bool crashed = WIFSIGNALED(wstatus) || (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_CRASH);
+          if (config_err) {
+            infra_error = true;
+          } else if (crashed) {
+            ++crash_count;
+            atomic_fetch_add_explicit(&g_shared_stats->total_crashes, 1u, memory_order_relaxed);
+            if (!g_cfg.ignore_crashes) {
+              crash_stop = true;
+            } else if (!want_stop && respawns < max_respawns) {
+              ++respawns;
+              fflush(NULL);
+              pid_t npid = fork();
+              if (npid == 0) {
+                g_is_child = 1;
+                g_cfg.fork_workers = 0;
+                g_cfg.ignore_crashes = false;
+                g_cfg.summary_path = NULL;
+                g_cfg.seed = g_cfg.seed + (++spawn_seq) * UINT64_C(1000003);
+                g_rng = g_cfg.seed;
+                goto worker_entry;
+              } else if (npid > 0) {
+                pids[i] = npid;
+                ++active;
+                ++spawn_seq;
+              } else {
+                infra_error = true;
+              }
+            }
+          }
+        } else if (done < 0 && errno != EINTR) {
+          pids[i] = -1;
+          --active;
+          infra_error = true;
+        }
+      }
+      if (!reaped_any && active > 0) nanosleep(&nap, NULL);
+    }
+
+    g_execs = atomic_load_explicit(&g_shared_stats->total_execs, memory_order_relaxed);
+    g_total_features = atomic_load_explicit(&g_shared_stats->total_features, memory_order_relaxed);
+    update_rss_kb();
+    int rc = TF_EXIT_OK;
+    const char *st_str = "ok";
+    int sig_out = 0;
+    if (infra_error) {
+      rc = TF_EXIT_CONFIG;
+      st_str = "error";
+    } else if (crash_stop) {
+      rc = TF_EXIT_CRASH;
+      st_str = "crash";
+    } else if (g_interrupted) {
+      rc = TF_EXIT_INTERRUPT;
+      st_str = "interrupted";
+      sig_out = g_interrupt_sig;
+    }
+    fprintf(stderr, "FORK-DONE workers=%u crashes=%" PRIu64 " execs=%" PRIu64 " cov=%" PRIu64 "\n",
+            nworkers, crash_count, g_execs, g_total_features);
+    if (!write_summary_safe(st_str, rc, sig_out)) rc = TF_EXIT_CONFIG;
+    cleanup_state();
+    return rc;
+  }
+
+worker_entry:
 
   if (any_file && !any_dir) {
     /* Replay mode: execute each file once and exit */
@@ -2417,17 +2933,30 @@ int main(int argc, char **argv) {
       }
     }
 
-    /* Entropic-inspired 4-way tournament using double precision to avoid zero truncation */
+    /* Dynamic Entropic-inspired 4-way tournament: recompute energy from live g_edge_freq[] */
     size_t best_idx = rng_bound(&g_rng, g_corpus_len);
     if (g_corpus_len > 1) {
-      double best_score = (double)g_corpus[best_idx].weight /
-                          ((1.0 + (double)g_corpus[best_idx].exec_count / 16.0) * (8.0 + (double)g_corpus[best_idx].size));
-      for (int k = 0; k < 3; ++k) {
-        size_t cand_idx = (k == 0 && g_corpus_len > 4)
-                              ? (g_corpus_len - 1u - rng_bound(&g_rng, g_corpus_len < 8u ? g_corpus_len : 8u))
-                              : rng_bound(&g_rng, g_corpus_len);
-        double sc = (double)g_corpus[cand_idx].weight /
-                    ((1.0 + (double)g_corpus[cand_idx].exec_count / 16.0) * (8.0 + (double)g_corpus[cand_idx].size));
+      double best_score = -1.0;
+      for (int k = 0; k < 4; ++k) {
+        size_t cand_idx;
+        if (k == 0) cand_idx = best_idx;
+        else if (k == 1 && g_corpus_len > 4)
+          cand_idx = g_corpus_len - 1u - rng_bound(&g_rng, g_corpus_len < 8u ? g_corpus_len : 8u);
+        else
+          cand_idx = rng_bound(&g_rng, g_corpus_len);
+        const corpus_entry *ce = &g_corpus[cand_idx];
+        double dyn_rarity = 1.0;
+        if (g_edge_freq && ce->num_rare_edges > 0) {
+          for (uint8_t ei = 0; ei < ce->num_rare_edges; ++ei) {
+            uint32_t eidx = ce->rare_edges[ei];
+            if (eidx < g_global_cov_cap && g_edge_freq[eidx] > 0) {
+              dyn_rarity += 32.0 / (double)g_edge_freq[eidx];
+            }
+          }
+        } else {
+          dyn_rarity = (double)ce->weight;
+        }
+        double sc = dyn_rarity / ((1.0 + (double)ce->exec_count / 16.0) * (8.0 + (double)ce->size));
         if (sc > best_score) {
           best_score = sc;
           best_idx = cand_idx;
@@ -2452,13 +2981,17 @@ int main(int argc, char **argv) {
     ++fuzz_runs;
 
     if (gained > 0) {
-      corpus_add_mem(work, nsz, gained + 1u);
+      corpus_add_mem(work, nsz, g_last_rarity_score ? g_last_rarity_score : (gained + 1u));
       if (out_corpus_dir) corpus_save_new_file(out_corpus_dir, work, nsz);
     }
   }
 
   stop_watchdog();
   free(work);
+  if (g_shared_stats) {
+    atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
+  }
   update_rss_kb();
 
   int rc = TF_EXIT_OK;

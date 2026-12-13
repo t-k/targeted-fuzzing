@@ -9,9 +9,9 @@ BANDIT := build/$(PLAT)/test_bandit
 LIBFUZZER := build/$(PLAT)/libtf_fuzzer.a
 SAN := -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
-.PHONY: test verify-fstar verify-pict verify-tla stage-tmtc engine all
+.PHONY: test verify-fstar verify-pict verify-tla verify-z3 stage-tmtc engine all
 
-all: verify-fstar verify-pict verify-tla engine test
+all: verify-fstar verify-z3 verify-pict verify-tla engine test
 
 engine: $(LIBFUZZER)
 
@@ -51,9 +51,14 @@ test: $(INFECT) $(FLIP) $(BANDIT) | stage-tmtc
 	sh test/test_boundary.sh
 	sh test/test_fuzzer.sh
 	sh test/test_fuzzer_ops.sh
+	sh test/test_fuzzer_advanced.sh
 
 verify-fstar: stage-tmtc
 	sh fstar/verify.sh
+	fstar.exe fstar/TfBandit.fst
+
+verify-z3:
+	python3 verify/z3_simd_cov.py
 
 verify-pict:
 	pict test/archive.pict /o:3 /e:test/archive.seed.tsv | cmp -s - test/archive.tsv || { echo "test/archive.tsv is stale" >&2; exit 1; }
@@ -82,4 +87,5 @@ verify-tla:
 	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-boundary-states TfBoundary.tla -config TfBoundary.cfg | grep -q 'No error has been found'
 	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-fuzzer-states TfFuzzer.tla -config TfFuzzer.cfg | grep -q 'No error has been found'
 	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-minimize-states TfMinimize.tla -config TfMinimize.cfg | grep -q 'No error has been found'
+	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-fork-states TfFork.tla -config TfFork.cfg | grep -q 'No error has been found'
 	sh tla/check-mutants.sh

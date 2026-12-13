@@ -1,0 +1,59 @@
+#!/bin/sh
+# Drop-in clang wrapper: rewrites -fsanitize=...fuzzer... to -fsanitize=...fuzzer-no-link...
+# and links libtf_fuzzer.a + -pthread automatically when linking an executable.
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+PLAT=$(uname -sm | tr ' ' -)
+LIB="$ROOT/build/$PLAT/libtf_fuzzer.a"
+REAL_CC="${TF_REAL_CC:-/usr/bin/clang}"
+case "$(basename "$0")" in
+  *cxx*|*++*) REAL_CC="${TF_REAL_CXX:-/usr/bin/clang++}" ;;
+esac
+
+if [ ! -f "$LIB" ]; then
+  make -C "$ROOT" CC="${TF_REAL_CC:-/usr/bin/clang}" engine >/dev/null
+fi
+
+compile_only=0
+is_shared=0
+has_fuzzer=0
+n=$#
+i=0
+while [ "$i" -lt "$n" ]; do
+  arg=$1
+  shift
+  i=$((i + 1))
+  case "$arg" in
+    -c|-S|-E)
+      compile_only=1
+      set -- "$@" "$arg"
+      ;;
+    -shared|-dynamiclib)
+      is_shared=1
+      set -- "$@" "$arg"
+      ;;
+    -fsanitize=*)
+      val=${arg#-fsanitize=}
+      case ",$val," in
+        *,fuzzer,*)
+          has_fuzzer=1
+          # POSIX-portable comma-bounded replacement (works on both macOS BSD sed and GNU sed)
+          val=$(printf ',%s,' "$val" | sed 's/,fuzzer,/,fuzzer-no-link,/g; s/^,//; s/,$//')
+          set -- "$@" "-fsanitize=$val"
+          ;;
+        *)
+          set -- "$@" "$arg"
+          ;;
+      esac
+      ;;
+    *)
+      set -- "$@" "$arg"
+      ;;
+  esac
+done
+
+if [ "$has_fuzzer" -eq 1 ] && [ "$compile_only" -eq 0 ] && [ "$is_shared" -eq 0 ]; then
+  exec "$REAL_CC" "$@" "$LIB" -pthread
+else
+  exec "$REAL_CC" "$@"
+fi
