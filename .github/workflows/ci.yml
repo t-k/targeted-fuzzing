@@ -36,7 +36,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang python3-z3
+          sudo apt-get install -y clang z3
 
       - name: Build standalone fuzzer engine
         env:
