@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "benchmark": "B1",
+  "dataset": "pulsec-compiler-killable-20261213",
+  "revision": "1d02ba21131a4ac179949f315988b8b62c389d8b",
+  "diff": "clean",
+  "environment": "Linux 6.18.56 aarch64 Ubuntu clang version 22.1.8 (++20260714014902+ca7933e47d3a-1~exp1~20260714135019.80)",
+  "sha256": {
+    "settings.txt": "adfd037ba1c1536f99d85efa0f41d8c54dbc4656f6f434512f5cbd8a124eaf79",
+    "targets.tsv": "fc2303296f421599ff64f9b57ac69abb928bf2e3c57c136ce5d11d5af0e5f22f",
+    "trials.tsv": "0b7cb808f0ef8d9379ba041990f1f9384f34230c4b60e1989e694dd0669ce76e",
+    "versions.txt": "2fa3c317df2058db889733bc2dfe9cd006dd27cfc96faaa2b155db69b59ca2bc"
+  }
+}

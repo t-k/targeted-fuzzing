@@ -1,0 +1,10 @@
+7605dae0f2fe3788	1139	2	4	0	2182	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size
+894c4c9ac4367090	2493	2	5	0	1582	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES
+409fdd6676f9bec6	2518	2	6	0	1571,2457	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC
+30382d36ad6c84c0	562	4	1	0	429,2490	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)
+ca6395d80111d157	1576	2	3	0	2610	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'
+40a9cb237a2ba5a1	2323	2	6	0	2499	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'
+53236c5d4ed17967	1547	2	3	0	447,1131	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'
+de8ac0636c0778aa	2398	2	6	0	326	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0
+890775d3483de202	1448	4	1	0	3027	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)
+b3debfc46ede65af	897	2	4	0	2409,2410	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last

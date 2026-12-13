@@ -1,0 +1,1 @@
+variants=lf_plain tf_plain trials=10 runs=500000 secs=3 jobs=8 max_len=64

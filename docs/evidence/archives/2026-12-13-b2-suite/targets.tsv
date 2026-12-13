@@ -1,0 +1,5 @@
+b2:t1_nested_magic	b2	0	0	0	0	bench:t1_nested_magic
+b2:t2_memcmp_proto	b2	0	0	0	0	bench:t2_memcmp_proto
+b2:t3_tlv_parser	b2	0	0	0	0	bench:t3_tlv_parser
+b2:t4_checksum_gate	b2	0	0	0	0	bench:t4_checksum_gate
+b2:t5_switch_state	b2	0	0	0	0	bench:t5_switch_state

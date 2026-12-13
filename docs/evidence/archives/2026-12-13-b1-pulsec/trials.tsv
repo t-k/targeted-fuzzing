@@ -1,0 +1,300 @@
+7605dae0f2fe3788	lf_plain	3	none	20654	52	52	16	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	lf_plain	6	none	21273	40	40	16	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	lf_plain	5	none	21605	52	52	16	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	lf_plain	4	none	22344	17	17	16	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	lf_plain	7	none	21604	50	50	16	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	lf_plain	8	none	21979	26	26	16	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	lf_plain	1	none	21553	29	29	16	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	lf_plain	2	none	22279	42	42	16	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_plain	1	none	21399	96	96	15.033491	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_plain	2	none	22010	61	61	15.021863	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_plain	4	none	22144	54	54	15.025932	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_plain	5	none	21972	76	76	15.025897	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_plain	6	none	21880	85	85	15.041476	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_plain	3	none	21902	66	66	15.026786	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	lf_plain	10	none	14866	16	16	16	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	lf_plain	9	none	15091	26	26	16	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_plain	8	none	24779	85	85	15.030321	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_plain	9	none	24630	70	70	15.022666	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_plain	10	none	24433	73	73	15.022105	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_plain	7	none	23576	83	83	15.030329	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_dist_i2s	1	none	24827	95	95	15.042819	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_dist_i2s	2	none	25165	82	82	15.038077	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_dist_i2s	4	none	24254	75	75	15.035508	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_dist_i2s	3	none	24315	91	91	15.034301	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_dist_i2s	5	none	24652	98	98	15.025604	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_dist_i2s	6	none	24809	71	71	15.024452	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_dist_i2s	7	none	23545	70	70	15.024690	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_dist_i2s	8	none	24027	96	96	15.026523	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_dist_i2s	9	none	24583	99	99	15.021901	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+7605dae0f2fe3788	tf_dist_i2s	10	none	25186	85	85	15.027890	native/compiler/lowering.c:3616:16 tmt_emit_annotated_module_ws: at < size -> at >= size	64
+894c4c9ac4367090	lf_plain	1	none	16852	0	0	17	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	lf_plain	2	none	17291	0	0	17	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	lf_plain	7	output	13702	0	0	12	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	lf_plain	3	output	17560	0	0	15	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	lf_plain	4	none	19289	2	2	17	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	64
+894c4c9ac4367090	lf_plain	5	none	19566	0	0	17	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	lf_plain	6	none	19951	0	0	17	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	lf_plain	8	none	19988	0	0	16	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	lf_plain	9	none	19465	0	0	16	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	lf_plain	10	none	19352	0	0	16	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	tf_plain	2	output	5347	0	0	4.981490	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	tf_plain	5	output	9991	1	1	7.832121	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	64
+894c4c9ac4367090	tf_plain	1	none	24050	16	16	15.028521	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	64
+894c4c9ac4367090	tf_plain	6	output	16276	0	0	11.345490	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	tf_plain	3	none	20880	0	0	15.033424	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	tf_plain	4	none	21078	3	3	15.038664	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	64
+894c4c9ac4367090	tf_plain	9	output	13599	0	0	12.623996	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	tf_plain	7	none	18849	0	0	15.027426	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	tf_plain	8	none	18676	0	0	15.026169	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	tf_dist_i2s	1	output	4259	0	0	7.613265	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	tf_plain	10	none	16790	0	0	15.037208	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	tf_dist_i2s	8	output	7399	0	0	7.054561	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	tf_dist_i2s	2	none	17758	0	0	15.026141	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	tf_dist_i2s	7	output	15069	0	0	10.992362	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	tf_dist_i2s	5	output	15827	0	0	11.663536	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	tf_dist_i2s	4	none	22287	0	0	15.029689	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	tf_dist_i2s	3	none	22009	0	0	15.039711	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	tf_dist_i2s	9	output	12481	0	0	8.298529	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	-1
+894c4c9ac4367090	tf_dist_i2s	6	none	24490	13	13	15.030953	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	64
+894c4c9ac4367090	tf_dist_i2s	10	output	13731	1	1	8.211138	native/compiler/fast-strip.c:4466:91 fast_strip_body: p->tok.kw != KW_SATISFIES -> p->tok.kw == KW_SATISFIES	64
+409fdd6676f9bec6	lf_plain	1	none	19025	80	80	16	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	lf_plain	2	none	20624	114	114	16	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	lf_plain	3	none	20175	100	100	16	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	lf_plain	4	none	21193	120	120	16	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	lf_plain	5	none	20089	90	90	16	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	lf_plain	6	none	20340	86	86	16	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	lf_plain	7	none	19976	136	136	17	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	lf_plain	8	none	19243	85	85	17	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	tf_plain	4	output	7116	39	39	5.539423	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	lf_plain	9	none	20182	125	125	17	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	tf_plain	1	none	29837	345	345	15.028255	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	lf_plain	10	none	19447	120	120	16	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	tf_plain	2	none	29356	370	370	15.032063	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	tf_plain	3	none	29909	346	346	15.034923	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	tf_plain	6	output	15361	88	88	10.216785	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	tf_plain	5	output	26761	214	214	14.445089	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	tf_dist_i2s	3	output	4522	32	32	4.570966	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	tf_plain	7	none	26167	356	356	15.032498	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	tf_plain	8	output	13885	74	74	9.849188	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	tf_plain	9	none	23430	348	348	15.023137	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	tf_dist_i2s	7	output	5088	36	36	5.804696	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	tf_plain	10	none	23441	236	236	15.034759	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	tf_dist_i2s	1	none	23121	314	314	15.039032	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	tf_dist_i2s	2	none	21150	234	234	15.027010	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	tf_dist_i2s	4	none	22392	223	223	15.026703	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	tf_dist_i2s	6	output	14571	83	83	10.773585	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+409fdd6676f9bec6	tf_dist_i2s	8	output	6087	50	50	5.445820	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+30382d36ad6c84c0	lf_plain	1	output	3191	96	0	5	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+409fdd6676f9bec6	tf_dist_i2s	5	none	22454	267	267	15.023172	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+30382d36ad6c84c0	lf_plain	3	output	4588	145	0	6	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	lf_plain	5	output	3892	96	0	5	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	lf_plain	7	output	3127	96	0	4	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	lf_plain	6	output	3734	96	0	5	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	lf_plain	2	output	14191	163	0	12	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	lf_plain	4	output	9225	154	0	9	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+409fdd6676f9bec6	tf_dist_i2s	9	none	29501	375	375	15.039844	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+30382d36ad6c84c0	lf_plain	10	output	3115	96	0	5	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+409fdd6676f9bec6	tf_dist_i2s	10	none	29509	449	449	15.037843	native/compiler/fast-strip.c:4566:9 fast_strip_body: prev_kind == TOK_PUNC -> prev_kind != TOK_PUNC	64
+30382d36ad6c84c0	lf_plain	8	output	6157	151	0	8	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	lf_plain	9	output	5763	143	0	7	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_plain	7	output	4316	144	0	3.998898	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_plain	2	output	12276	150	0	7.742515	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_plain	8	output	3599	120	0	3.636941	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_plain	3	output	12489	150	0	7.701750	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_plain	1	output	21202	177	0	11.226404	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_plain	5	output	14469	149	0	8.786319	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_plain	6	output	17646	183	0	10.102643	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_plain	10	output	5870	145	0	4.884431	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_dist_i2s	1	output	5978	149	0	4.958452	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_dist_i2s	2	output	6145	145	0	5.177380	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_dist_i2s	3	output	4461	149	0	4.388073	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_plain	9	output	10213	152	0	7.164259	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_plain	4	output	26667	181	0	13.929219	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_dist_i2s	4	output	5252	144	0	5.134397	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_dist_i2s	6	output	4593	144	0	4.649292	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_dist_i2s	7	output	7355	145	0	6.707567	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_dist_i2s	5	output	10749	158	0	8.927498	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_dist_i2s	9	output	10943	162	0	9.728087	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_dist_i2s	10	output	8545	159	0	8.494515	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+30382d36ad6c84c0	tf_dist_i2s	8	output	13744	158	0	11.141665	native/compiler/lowering.c:2026:35 erasable_expression_range: context.last > input.size -> context.last > ((unsigned int)(input.size) - 1U)	63
+ca6395d80111d157	lf_plain	2	output	5510	5	5	8	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	lf_plain	3	output	3549	1	1	7	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	lf_plain	4	output	5258	1	1	8	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	lf_plain	5	output	3767	1	1	8	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	lf_plain	1	none	13564	6	6	17	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	lf_plain	9	output	3714	1	1	6	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	lf_plain	7	output	7871	1	1	10	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_plain	2	output	4827	5	5	5.224833	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	lf_plain	10	output	8254	4	4	11	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_plain	3	output	4106	4	4	4.221376	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_plain	1	output	8643	41	41	7.591702	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_plain	4	output	5115	6	6	5.152397	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_plain	6	output	4258	1	1	4.773998	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	lf_plain	6	none	15204	15	15	16	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	lf_plain	8	output	14498	6	6	16	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_plain	8	output	3559	1	1	4.150660	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_plain	5	output	7143	4	4	6.514739	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_plain	7	output	3924	1	1	4.509432	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_plain	9	output	4882	3	3	5.005677	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_plain	10	output	4536	3	3	4.497596	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_dist_i2s	1	output	3534	1	1	4.090709	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_dist_i2s	2	output	3989	1	1	4.370334	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_dist_i2s	5	output	3179	1	1	3.658315	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_dist_i2s	6	output	4727	4	4	4.863831	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_dist_i2s	4	output	5127	1	1	5.107411	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_dist_i2s	3	output	7301	7	7	6.484948	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_dist_i2s	9	output	3130	1	1	3.626666	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_dist_i2s	10	output	3133	1	1	3.554699	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_dist_i2s	8	output	8130	12	12	6.735549	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+ca6395d80111d157	tf_dist_i2s	7	output	10304	37	37	7.794395	native/compiler/fast-strip.c:781:49 next_tok: src[i] <= '9' -> src[i] > '9'	64
+40a9cb237a2ba5a1	lf_plain	1	none	18257	563	563	16	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	lf_plain	3	none	17900	530	530	16	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	lf_plain	2	none	17690	510	510	16	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	lf_plain	4	none	18243	605	605	17	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	lf_plain	5	none	18696	679	679	16	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	lf_plain	6	none	18372	656	656	17	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	lf_plain	7	none	18795	598	598	17	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	lf_plain	8	none	18293	553	553	16	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_plain	6	original	8921	306	306	9.125017	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	lf_plain	9	none	13698	444	444	16	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_plain	1	none	20846	762	762	15.032714	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	lf_plain	10	none	13264	372	372	17	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_plain	2	none	20655	716	716	15.031023	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_plain	3	none	20723	720	720	15.028567	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_plain	4	none	20136	736	736	15.028547	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_plain	5	none	19423	780	780	15.034334	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_plain	7	none	19160	638	638	15.039063	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_plain	8	none	17131	701	701	15.045830	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_plain	9	none	17104	631	631	15.053567	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_plain	10	none	15853	582	582	15.030471	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_dist_i2s	1	none	15257	605	605	15.042085	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_dist_i2s	2	none	14716	591	591	15.037930	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_dist_i2s	3	none	13655	510	510	15.028234	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_dist_i2s	4	none	13531	535	535	15.033294	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_dist_i2s	5	none	5964	292	292	15.043349	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_dist_i2s	6	none	6104	267	267	15.040842	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_dist_i2s	7	none	6219	262	262	15.027428	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_dist_i2s	8	none	6557	287	287	15.029554	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_dist_i2s	9	none	6573	284	284	15.038166	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+40a9cb237a2ba5a1	tf_dist_i2s	10	none	6512	265	265	15.044186	native/compiler/fast-strip.c:3999:87 fast_strip_body: prev_ch == 'e' -> prev_ch != 'e'	64
+53236c5d4ed17967	lf_plain	1	none	5157	0	0	16	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	lf_plain	2	none	5503	0	0	16	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	lf_plain	4	output	5527	0	0	11	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	lf_plain	3	none	7680	0	0	17	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	lf_plain	5	none	7836	0	0	16	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	lf_plain	6	none	7616	0	0	16	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	lf_plain	7	none	7914	0	0	17	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	lf_plain	8	none	8180	0	0	16	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	lf_plain	9	none	6761	0	0	17	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	lf_plain	10	none	7414	0	0	16	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	tf_plain	1	none	8625	0	0	15.035600	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	tf_plain	2	none	8437	2	2	15.039628	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	64
+53236c5d4ed17967	tf_plain	3	none	8175	0	0	15.047189	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	tf_plain	4	none	7853	0	0	15.034695	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	tf_plain	5	none	7715	3	3	15.043779	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	64
+53236c5d4ed17967	tf_plain	6	none	7533	5	5	15.033018	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	64
+53236c5d4ed17967	tf_plain	7	none	7255	0	0	15.027720	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	tf_plain	8	none	7058	0	0	15.034773	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	tf_plain	9	none	5532	0	0	15.050079	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	tf_plain	10	none	5033	0	0	15.034156	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	tf_dist_i2s	1	none	4889	0	0	15.042161	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	tf_dist_i2s	2	none	4739	0	0	15.041432	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	tf_dist_i2s	3	none	4657	0	0	15.025971	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	tf_dist_i2s	4	none	4732	0	0	15.047359	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	tf_dist_i2s	5	none	4574	0	0	15.028092	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	tf_dist_i2s	6	none	4371	3	3	15.026568	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	64
+53236c5d4ed17967	tf_dist_i2s	7	none	6861	0	0	15.028974	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	tf_dist_i2s	8	none	8145	0	0	15.033191	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	tf_dist_i2s	9	none	9345	0	0	15.032042	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+53236c5d4ed17967	tf_dist_i2s	10	none	9963	0	0	15.043552	native/compiler/fast-strip.c:757:43 next_tok: d <= '7' -> d > '7'	-1
+de8ac0636c0778aa	lf_plain	1	none	6166	4	4	16	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	lf_plain	2	none	6674	6	6	17	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	lf_plain	3	none	6783	5	5	16	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	lf_plain	4	none	7756	10	10	16	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	lf_plain	5	none	7729	6	6	17	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	lf_plain	6	none	7985	9	9	16	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	lf_plain	7	none	8111	7	7	16	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	lf_plain	8	none	7920	7	7	16	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	lf_plain	9	none	7736	5	5	17	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	lf_plain	10	none	8102	8	8	16	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_plain	1	none	11333	34	34	15.039341	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_plain	2	none	12246	25	25	15.024364	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_plain	3	none	11690	28	28	15.029539	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_plain	4	none	11551	65	65	15.038877	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_plain	5	none	11511	26	26	15.032082	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_plain	6	none	11463	19	19	15.036837	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_plain	7	none	11035	22	22	15.029631	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_plain	8	none	10901	20	20	15.039201	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_plain	9	none	10826	22	22	15.036566	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_plain	10	none	10328	14	14	15.024455	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_dist_i2s	1	none	8831	31	31	15.038086	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_dist_i2s	2	none	9094	13	13	15.022574	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_dist_i2s	3	none	8891	30	30	15.026425	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_dist_i2s	4	none	9016	24	24	15.030547	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_dist_i2s	5	none	9460	11	11	15.034929	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_dist_i2s	6	none	9553	16	16	15.027462	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_dist_i2s	7	none	9805	16	16	15.033945	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_dist_i2s	8	none	10153	26	26	15.025776	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_dist_i2s	9	none	14143	24	24	15.021758	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+de8ac0636c0778aa	tf_dist_i2s	10	none	14016	24	24	15.041788	native/compiler/fast-strip.c:4212:60 fast_strip_body: bracket_depth == 0 -> bracket_depth != 0	64
+890775d3483de202	lf_plain	5	output	6887	107	23	13	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	lf_plain	3	output	7666	119	27	14	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	lf_plain	1	none	9439	229	43	16	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	lf_plain	2	none	9237	199	40	16	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	lf_plain	4	none	10437	277	69	17	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	lf_plain	6	none	9709	253	63	17	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	lf_plain	7	output	5147	115	22	10	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_plain	1	output	3113	60	7	5.014208	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_plain	2	output	4440	133	22	5.997926	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_plain	4	output	6415	131	20	8.425699	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	lf_plain	8	none	10166	261	71	16	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_plain	7	output	3446	60	7	5.808181	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_plain	5	output	8431	337	64	10.170711	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	lf_plain	9	output	9463	259	75	15	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	lf_plain	10	none	10143	315	44	17	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_plain	3	none	15507	715	176	15.033307	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_plain	9	output	4000	60	7	6.219881	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_plain	10	output	3797	60	7	6.031590	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_plain	6	none	14890	634	118	15.030062	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_dist_i2s	2	output	5241	148	28	7.508530	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_plain	8	output	9210	305	66	10.686540	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_dist_i2s	6	output	3492	60	7	5.902146	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_dist_i2s	1	output	12780	294	55	13.285290	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_dist_i2s	7	output	6387	130	19	8.835984	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_dist_i2s	5	output	8925	302	51	10.517490	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_dist_i2s	4	output	12108	330	79	12.886924	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_dist_i2s	3	none	15682	662	158	15.034277	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_dist_i2s	10	output	3735	60	7	5.346730	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_dist_i2s	9	output	6358	143	32	8.061004	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+890775d3483de202	tf_dist_i2s	8	output	16366	293	48	13.711847	native/compiler/fast-strip.c:576:16 next_tok: cend < size -> cend < ((unsigned int)(size) - 1U)	64
+b3debfc46ede65af	lf_plain	1	none	15150	0	0	16	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	lf_plain	2	none	15781	0	0	16	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	lf_plain	3	none	14321	0	0	16	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	lf_plain	4	none	15107	0	0	17	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	lf_plain	5	none	14808	0	0	16	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	lf_plain	6	none	15323	0	0	16	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	lf_plain	7	none	14175	0	0	17	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	lf_plain	8	none	11642	0	0	17	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	lf_plain	9	none	10653	0	0	16	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_plain	1	none	16533	0	0	15.041776	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	lf_plain	10	none	10691	0	0	16	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_plain	2	none	16881	0	0	15.021443	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_plain	3	none	17099	0	0	15.146819	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_plain	4	none	16703	0	0	15.032015	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_plain	5	none	16373	0	0	15.023104	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_plain	6	none	16331	0	0	15.026380	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_plain	7	none	16120	0	0	15.029328	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_plain	8	none	16543	0	0	15.022605	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_plain	9	none	16656	0	0	15.035504	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_plain	10	none	16081	0	0	15.021991	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_dist_i2s	1	none	16500	0	0	15.038624	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_dist_i2s	2	none	16318	0	0	15.029113	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_dist_i2s	3	none	16734	0	0	15.037795	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_dist_i2s	4	none	16281	0	0	15.021363	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_dist_i2s	5	none	20485	0	0	15.043700	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_dist_i2s	6	none	20539	0	0	15.039221	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_dist_i2s	7	none	20992	0	0	15.031104	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_dist_i2s	8	none	20767	0	0	15.025193	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_dist_i2s	9	none	21365	0	0	15.048968	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1
+b3debfc46ede65af	tf_dist_i2s	10	none	21754	0	0	15.043174	native/compiler/lowering.c:2885:60 exported_variables_only_read: end < body_last -> end >= body_last	-1

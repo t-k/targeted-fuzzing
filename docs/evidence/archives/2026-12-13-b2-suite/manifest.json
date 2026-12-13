@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "benchmark": "B2",
+  "dataset": "b2-parser-suite-20261213",
+  "revision": "1d02ba21131a4ac179949f315988b8b62c389d8b",
+  "diff": "clean",
+  "environment": "Linux 6.18.56 aarch64 Ubuntu clang version 22.1.8 (++20260714014902+ca7933e47d3a-1~exp1~20260714135019.80)",
+  "sha256": {
+    "settings.txt": "f11d7d0b1d5d7a49b50c999b5ec2e07864a7167782a180ab71d266dc85b58a74",
+    "targets.tsv": "132db077931413f0b1988308fee5024f310abd2e3ba1c984cea81a996f075fed",
+    "trials.tsv": "602fe5dc13d658e26981e34d9aeee6a75d23fb3c0daff3dc6446d338a1e24486",
+    "versions.txt": "6d4292315f33d90b504337c15589521e78a5a17994260de09d06d1a249b608ee"
+  }
+}
