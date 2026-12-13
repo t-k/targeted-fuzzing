@@ -5,7 +5,7 @@ W=$(mktemp -d "${TMPDIR:-/tmp}/tf-fuzzer-ops.XXXXXX")
 trap 'rm -rf "$W"' EXIT
 
 CC=${CC:-/usr/bin/clang}
-CFLAGS="-std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
+CFLAGS="-std=c11 -O1 -g -pthread -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
 
 $CC $CFLAGS -I"$ROOT/engine" -c "$ROOT/engine/tf_fuzzer.c" -o "$W/tf_fuzzer.o"
 $CC $CFLAGS -fsanitize=fuzzer-no-link -c "$ROOT/test/fuzzer_target.c" -o "$W/target.o"

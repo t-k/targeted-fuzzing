@@ -36,6 +36,14 @@ void __sanitizer_cov_trace_div8(uint64_t Val);
 void __sanitizer_cov_trace_gep(uintptr_t Idx);
 void __sanitizer_cov_trace_pc_indir(uintptr_t Callee);
 
+/* SanitizerCoverage weak hooks for memory/string comparisons */
+void __sanitizer_weak_hook_memcmp(void *caller_pc, const void *s1, const void *s2, size_t n, int result);
+void __sanitizer_weak_hook_strncmp(void *caller_pc, const char *s1, const char *s2, size_t n, int result);
+void __sanitizer_weak_hook_strcmp(void *caller_pc, const char *s1, const char *s2, int result);
+void __sanitizer_weak_hook_strstr(void *caller_pc, const char *s1, const char *s2, char *result);
+void __sanitizer_weak_hook_memmem(void *caller_pc, const void *s1, size_t len1, const void *s2, size_t len2,
+                                  void *result);
+
 #ifdef __cplusplus
 }
 #endif

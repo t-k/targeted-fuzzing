@@ -16,7 +16,7 @@ engine: $(LIBFUZZER)
 
 $(LIBFUZZER): engine/tf_fuzzer.c engine/tf_fuzzer.h
 	@mkdir -p build/$(PLAT)
-	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -Iengine -c engine/tf_fuzzer.c -o build/$(PLAT)/tf_fuzzer.o
+	$(CC) -std=c11 -O2 -g -pthread -Wall -Wextra -Werror -Iengine -c engine/tf_fuzzer.c -o build/$(PLAT)/tf_fuzzer.o
 	ar rcs $@ build/$(PLAT)/tf_fuzzer.o
 
 stage-tmtc:

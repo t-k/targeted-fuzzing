@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int g_mode = 0; /* 0=ok, 1=crash_cov, 2=crash_now, 3=timeout, 4=magic32, 5=dict, 6=oob1, 7=reject */
+static int g_mode = 0; /* 0=ok, 1=crash_cov, 2=crash_now, 3=timeout, 4=magic32, 5=dict, 6=oob1, 7=reject, 8=strhooks */
 static int g_check_ascii = 0;
 
 int LLVMFuzzerInitialize(int *argc, char ***argv) {
@@ -24,6 +24,7 @@ int LLVMFuzzerInitialize(int *argc, char ***argv) {
     else if (strcmp(m, "dict") == 0) g_mode = 5;
     else if (strcmp(m, "oob1") == 0) g_mode = 6;
     else if (strcmp(m, "reject") == 0) g_mode = 7;
+    else if (strcmp(m, "strhooks") == 0) g_mode = 8;
   }
   const char *a = getenv("TF_CHECK_ASCII");
   if (a && strcmp(a, "1") == 0) g_check_ascii = 1;
@@ -70,6 +71,21 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   }
   if (g_mode == 7) {
     return -1;
+  }
+  if (g_mode == 8) {
+    /* Short NUL-terminated string vs longer string, and non-NUL 1-byte buffer in strncmp */
+    char *empty = (char *)malloc(1);
+    char *one = (char *)malloc(1);
+    if (empty && one) {
+      empty[0] = '\0';
+      one[0] = 'A';
+      volatile int r1 = strcmp(empty, "LONG_STRING_12345");
+      volatile int r2 = strncmp(one, "XYZ_LONG", 8);
+      (void)r1;
+      (void)r2;
+    }
+    free(empty);
+    free(one);
   }
   return 0;
 }

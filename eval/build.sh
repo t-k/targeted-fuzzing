@@ -221,12 +221,12 @@ for fl in $FLAVORS; do
         ;;
       tf_engine)
         # shellcheck disable=SC2086
-        clang $BASE -fsanitize=address,undefined -I"$ROOT/engine" -c "$ROOT/engine/tf_fuzzer.c" -o "$obj/tf_fuzzer.o"
+        clang $BASE -pthread -fsanitize=address,undefined -I"$ROOT/engine" -c "$ROOT/engine/tf_fuzzer.c" -o "$obj/tf_fuzzer.o"
         # shellcheck disable=SC2086
         clang $BASE -fsanitize=fuzzer-no-link,address,undefined -I"$ROOT/harness" -I"$ROOT/runtime" -I"$ROOT/runtime/generated" \
           -I"$RT" -c "$ROOT/harness/tf_kill.c" -o "$obj/tf_kill.o"
         # shellcheck disable=SC2086
-        clang -fsanitize=address,undefined "$obj/tf_fuzzer.o" "$obj/tf_kill.o" "$obj/tf_tf_i2s.o" "$obj/tf_tf_history.o" \
+        clang -pthread -fsanitize=address,undefined "$obj/tf_fuzzer.o" "$obj/tf_kill.o" "$obj/tf_tf_i2s.o" "$obj/tf_tf_history.o" \
           $TF_OBJS $OBSERVE "$obj/harness_$h.o" $EXTRA_OBJS $LIB_OBJS $TF_LDLIBS -o "$TF_OUT/tf_kill_engine_$h"
         ;;
       lf)

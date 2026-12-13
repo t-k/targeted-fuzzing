@@ -19,7 +19,9 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,6 +39,10 @@ enum {
   TF_MAX_INPUT_LIMIT = 1024 * 1024,
   TF_DEFAULT_MAX_LEN = 4096,
   TF_CMP_RING = 256,
+  TF_MEM_RING = 128,
+  TF_MEM_MAX = 64,
+  TF_AUTODICT_MAX = 256,
+  TF_VP_BYTES = 8192, /* 65536 bits in L1 cache for Value Profile */
   TF_DICT_MAX = 1024,
   TF_DICT_ENTRY_MAX = 128,
   TF_EXIT_OK = 0,
@@ -59,8 +65,11 @@ __attribute__((weak)) int LLVMFuzzerInitialize(int *argc, char ***argv) {
   return 0;
 }
 
+static bool g_default_mutator_used = false;
+
 __attribute__((weak)) size_t LLVMFuzzerCustomMutator(uint8_t *Data, size_t Size, size_t MaxSize,
                                                      unsigned int Seed) {
+  g_default_mutator_used = true;
   uint64_t local_rng = ((uint64_t)Seed << 32) ^ g_rng ^ UINT64_C(0x517cc1b727220a95);
   size_t n = tf_default_mutate(Data, Size, MaxSize, &local_rng);
   g_rng ^= local_rng;
@@ -206,9 +215,121 @@ static size_t g_cmp_head = 0;
 static size_t g_cmp_count = 0;
 static bool g_trace_cmps = false;
 
+typedef struct {
+  uint8_t s1[TF_MEM_MAX];
+  uint8_t s2[TF_MEM_MAX];
+  uint8_t len;
+} mem_cmp_entry;
+
+static mem_cmp_entry g_mem_ring[TF_MEM_RING];
+static size_t g_mem_head = 0;
+static size_t g_mem_count = 0;
+
+typedef struct {
+  uint8_t bytes[TF_MEM_MAX];
+  uint8_t len;
+} autodict_entry;
+
+static autodict_entry g_autodict[TF_AUTODICT_MAX];
+static size_t g_autodict_len = 0;
+static size_t g_autodict_head = 0;
+
+static uint8_t g_vp_bits[TF_VP_BYTES];
+static uint32_t g_vp_pending[256];
+static size_t g_vp_pending_len = 0;
+static bool g_vp_enabled = false;
+
+static void vp_mark(uintptr_t pc, uint32_t bucket) {
+  if (!g_vp_enabled || g_vp_pending_len >= 256u) return;
+  uint64_t h = ((uint64_t)pc * UINT64_C(0x9e3779b97f4a7c15)) ^ ((uint64_t)bucket * UINT64_C(0xbf58476d1ce4e5b9));
+  uint32_t idx = (uint32_t)((h >> 16) & ((TF_VP_BYTES * 8u) - 1u));
+  uint8_t mask = (uint8_t)(1u << (idx & 7u));
+  if (!(g_vp_bits[idx >> 3] & mask)) {
+    g_vp_pending[g_vp_pending_len++] = idx;
+  }
+}
+
+static uint64_t vp_commit_pending(void) {
+  uint64_t gained = 0;
+  for (size_t i = 0; i < g_vp_pending_len; ++i) {
+    uint32_t idx = g_vp_pending[i];
+    uint8_t mask = (uint8_t)(1u << (idx & 7u));
+    uint8_t *slot = &g_vp_bits[idx >> 3];
+    if (!(*slot & mask)) {
+      *slot |= mask;
+      ++gained;
+    }
+  }
+  g_vp_pending_len = 0;
+  return gained;
+}
+
+static bool bytes_equal(const uint8_t *a, const uint8_t *b, size_t n) {
+  for (size_t i = 0; i < n; ++i) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
+static size_t bounded_strlen(const char *s, size_t max_n) {
+  size_t i = 0;
+  while (i < max_n && s[i] != '\0') ++i;
+  return i;
+}
+
+static void autodict_add(const uint8_t *bytes, size_t len) {
+  if (len < 2 || len > TF_MEM_MAX) return;
+  /* Skip all-zero or single-byte repeated buffers */
+  bool varied = false;
+  for (size_t i = 1; i < len; ++i) {
+    if (bytes[i] != bytes[0]) {
+      varied = true;
+      break;
+    }
+  }
+  if (!varied) return;
+  for (size_t i = 0; i < g_autodict_len; ++i) {
+    if (g_autodict[i].len == len && bytes_equal(g_autodict[i].bytes, bytes, len)) return;
+  }
+  size_t slot = (g_autodict_len < TF_AUTODICT_MAX) ? g_autodict_len++ : (g_autodict_head++ % TF_AUTODICT_MAX);
+  for (size_t i = 0; i < len; ++i) g_autodict[slot].bytes[i] = bytes[i];
+  g_autodict[slot].len = (uint8_t)len;
+}
+
+static void record_mem_cmp(uintptr_t pc, const void *p1, const void *p2, size_t n) {
+  if (!g_trace_cmps || !p1 || !p2 || n == 0) return;
+  g_trace_cmps = false;
+  if (n > TF_MEM_MAX) n = TF_MEM_MAX;
+  const uint8_t *b1 = (const uint8_t *)p1;
+  const uint8_t *b2 = (const uint8_t *)p2;
+  size_t common = 0;
+  while (common < n && b1[common] == b2[common]) ++common;
+  if (common < n) {
+    vp_mark(pc, (uint32_t)common);
+
+    mem_cmp_entry *e = &g_mem_ring[g_mem_head];
+    for (size_t i = 0; i < n; ++i) {
+      e->s1[i] = b1[i];
+      e->s2[i] = b2[i];
+    }
+    e->len = (uint8_t)n;
+    g_mem_head = (g_mem_head + 1u) % TF_MEM_RING;
+    if (g_mem_count < TF_MEM_RING) ++g_mem_count;
+
+    autodict_add(b1, n);
+    autodict_add(b2, n);
+  }
+  g_trace_cmps = true;
+}
+
 /* Single-threaded fuzz target assumption: CmpTrace ring is updated without locks. */
-static void record_cmp(uint64_t a, uint64_t b, uint8_t width) {
+static void record_cmp(uintptr_t pc, uint64_t a, uint64_t b, uint8_t width) {
   if (!g_trace_cmps || a == b) return;
+  if (g_vp_enabled) {
+    uint64_t diff = a ^ b;
+    uint32_t match_bits = (uint32_t)(64 - __builtin_popcountll(diff));
+    vp_mark(pc, match_bits);
+  }
   g_cmp_ring[g_cmp_head].a = a;
   g_cmp_ring[g_cmp_head].b = b;
   g_cmp_ring[g_cmp_head].width = width;
@@ -231,40 +352,145 @@ void __sanitizer_cov_pcs_init(const uintptr_t *pcs_beg, const uintptr_t *pcs_end
   (void)pcs_end;
 }
 
-void __sanitizer_cov_trace_cmp1(uint8_t Arg1, uint8_t Arg2) { record_cmp(Arg1, Arg2, 1); }
-void __sanitizer_cov_trace_cmp2(uint16_t Arg1, uint16_t Arg2) { record_cmp(Arg1, Arg2, 2); }
-void __sanitizer_cov_trace_cmp4(uint32_t Arg1, uint32_t Arg2) { record_cmp(Arg1, Arg2, 4); }
-void __sanitizer_cov_trace_cmp8(uint64_t Arg1, uint64_t Arg2) { record_cmp(Arg1, Arg2, 8); }
+void __sanitizer_cov_trace_cmp1(uint8_t Arg1, uint8_t Arg2) {
+  record_cmp((uintptr_t)__builtin_return_address(0), Arg1, Arg2, 1);
+}
+void __sanitizer_cov_trace_cmp2(uint16_t Arg1, uint16_t Arg2) {
+  record_cmp((uintptr_t)__builtin_return_address(0), Arg1, Arg2, 2);
+}
+void __sanitizer_cov_trace_cmp4(uint32_t Arg1, uint32_t Arg2) {
+  record_cmp((uintptr_t)__builtin_return_address(0), Arg1, Arg2, 4);
+}
+void __sanitizer_cov_trace_cmp8(uint64_t Arg1, uint64_t Arg2) {
+  record_cmp((uintptr_t)__builtin_return_address(0), Arg1, Arg2, 8);
+}
 /* LLVM SanitizerCoverage calls trace_const_cmp(ConstArg, VariableArg), so swap to (var, const). */
-void __sanitizer_cov_trace_const_cmp1(uint8_t Arg1, uint8_t Arg2) { record_cmp(Arg2, Arg1, 1); }
-void __sanitizer_cov_trace_const_cmp2(uint16_t Arg1, uint16_t Arg2) { record_cmp(Arg2, Arg1, 2); }
-void __sanitizer_cov_trace_const_cmp4(uint32_t Arg1, uint32_t Arg2) { record_cmp(Arg2, Arg1, 4); }
-void __sanitizer_cov_trace_const_cmp8(uint64_t Arg1, uint64_t Arg2) { record_cmp(Arg2, Arg1, 8); }
+void __sanitizer_cov_trace_const_cmp1(uint8_t Arg1, uint8_t Arg2) {
+  record_cmp((uintptr_t)__builtin_return_address(0), Arg2, Arg1, 1);
+}
+void __sanitizer_cov_trace_const_cmp2(uint16_t Arg1, uint16_t Arg2) {
+  record_cmp((uintptr_t)__builtin_return_address(0), Arg2, Arg1, 2);
+}
+void __sanitizer_cov_trace_const_cmp4(uint32_t Arg1, uint32_t Arg2) {
+  record_cmp((uintptr_t)__builtin_return_address(0), Arg2, Arg1, 4);
+}
+void __sanitizer_cov_trace_const_cmp8(uint64_t Arg1, uint64_t Arg2) {
+  record_cmp((uintptr_t)__builtin_return_address(0), Arg2, Arg1, 8);
+}
 
 void __sanitizer_cov_trace_switch(uint64_t Val, uint64_t *Cases) {
   if (!g_trace_cmps || !Cases) return;
+  uintptr_t pc = (uintptr_t)__builtin_return_address(0);
   uint64_t n = Cases[0];
   uint64_t bits = Cases[1];
   uint8_t w = (bits <= 8) ? 1 : (bits <= 16) ? 2 : (bits <= 32) ? 4 : 8;
   uint64_t limit = n < 16 ? n : 16;
-  for (uint64_t i = 0; i < limit; ++i) record_cmp(Val, Cases[2 + i], w);
+  for (uint64_t i = 0; i < limit; ++i) record_cmp(pc + (uintptr_t)i, Val, Cases[2 + i], w);
 }
 
-void __sanitizer_cov_trace_div4(uint32_t Val) { record_cmp(Val, 0, 4); }
-void __sanitizer_cov_trace_div8(uint64_t Val) { record_cmp(Val, 0, 8); }
+void __sanitizer_cov_trace_div4(uint32_t Val) {
+  record_cmp((uintptr_t)__builtin_return_address(0), Val, 0, 4);
+}
+void __sanitizer_cov_trace_div8(uint64_t Val) {
+  record_cmp((uintptr_t)__builtin_return_address(0), Val, 0, 8);
+}
 void __sanitizer_cov_trace_gep(uintptr_t Idx) { (void)Idx; }
 void __sanitizer_cov_trace_pc_indir(uintptr_t Callee) { (void)Callee; }
 
+void __sanitizer_weak_hook_memcmp(void *caller_pc, const void *s1, const void *s2, size_t n, int result) {
+  if (result != 0) record_mem_cmp((uintptr_t)caller_pc, s1, s2, n);
+}
+
+void __sanitizer_weak_hook_strncmp(void *caller_pc, const char *s1, const char *s2, size_t n, int result) {
+  if (!g_trace_cmps || result == 0 || !s1 || !s2 || n == 0) return;
+  g_trace_cmps = false;
+  /* Never read past the first mismatching byte or NUL terminator of either operand. */
+  size_t lim = n < TF_MEM_MAX ? n : TF_MEM_MAX;
+  size_t common = 0;
+  while (common < lim && s1[common] != '\0' && s2[common] != '\0' && s1[common] == s2[common]) {
+    ++common;
+  }
+  vp_mark((uintptr_t)caller_pc, (uint32_t)common);
+  size_t safe_len = common;
+  if (safe_len < lim && s1[safe_len] != '\0' && s2[safe_len] != '\0') ++safe_len;
+  if (safe_len > 0) {
+    mem_cmp_entry *e = &g_mem_ring[g_mem_head];
+    for (size_t i = 0; i < safe_len; ++i) {
+      e->s1[i] = (uint8_t)s1[i];
+      e->s2[i] = (uint8_t)s2[i];
+    }
+    e->len = (uint8_t)safe_len;
+    g_mem_head = (g_mem_head + 1u) % TF_MEM_RING;
+    if (g_mem_count < TF_MEM_RING) ++g_mem_count;
+    autodict_add((const uint8_t *)s1, safe_len);
+    autodict_add((const uint8_t *)s2, safe_len);
+  }
+  g_trace_cmps = true;
+}
+
+void __sanitizer_weak_hook_strcmp(void *caller_pc, const char *s1, const char *s2, int result) {
+  if (!g_trace_cmps || result == 0 || !s1 || !s2) return;
+  g_trace_cmps = false;
+  /* Each operand is NUL-terminated; measure each independently to avoid OOB reads past shorter NUL. */
+  size_t l1 = bounded_strlen(s1, TF_MEM_MAX);
+  size_t l2 = bounded_strlen(s2, TF_MEM_MAX);
+  size_t min_len = l1 < l2 ? l1 : l2;
+  size_t common = 0;
+  while (common < min_len && s1[common] == s2[common]) ++common;
+  vp_mark((uintptr_t)caller_pc, (uint32_t)common);
+  if (min_len > 0) {
+    mem_cmp_entry *e = &g_mem_ring[g_mem_head];
+    for (size_t i = 0; i < min_len; ++i) {
+      e->s1[i] = (uint8_t)s1[i];
+      e->s2[i] = (uint8_t)s2[i];
+    }
+    e->len = (uint8_t)min_len;
+    g_mem_head = (g_mem_head + 1u) % TF_MEM_RING;
+    if (g_mem_count < TF_MEM_RING) ++g_mem_count;
+  }
+  if (l1 >= 2) autodict_add((const uint8_t *)s1, l1);
+  if (l2 >= 2) autodict_add((const uint8_t *)s2, l2);
+  g_trace_cmps = true;
+}
+
+void __sanitizer_weak_hook_strstr(void *caller_pc, const char *s1, const char *s2, char *result) {
+  (void)s1;
+  if (!g_trace_cmps || result || !s2) return;
+  size_t l2 = bounded_strlen(s2, TF_MEM_MAX);
+  if (l2 >= 2) {
+    autodict_add((const uint8_t *)s2, l2);
+    vp_mark((uintptr_t)caller_pc, 0);
+  }
+}
+
+void __sanitizer_weak_hook_memmem(void *caller_pc, const void *s1, size_t len1, const void *s2, size_t len2,
+                                  void *result) {
+  (void)s1;
+  (void)len1;
+  if (!g_trace_cmps || result || !s2 || len2 < 2) return;
+  autodict_add((const uint8_t *)s2, len2 > TF_MEM_MAX ? TF_MEM_MAX : len2);
+  vp_mark((uintptr_t)caller_pc, 0);
+}
+
 static uint8_t bucket_bit(uint8_t count) {
-  if (count == 0) return 0;
-  if (count == 1) return 1u << 0;
-  if (count == 2) return 1u << 1;
-  if (count == 3) return 1u << 2;
-  if (count < 8) return 1u << 3;
-  if (count < 16) return 1u << 4;
-  if (count < 32) return 1u << 5;
-  if (count < 128) return 1u << 6;
-  return 1u << 7;
+  static const uint8_t lut[256] = {
+      0,   1,   2,   4,   8,   8,   8,   8,   16,  16,  16,  16,  16,  16,  16,  16,
+      32,  32,  32,  32,  32,  32,  32,  32,  32,  32,  32,  32,  32,  32,  32,  32,
+      64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,
+      64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,
+      64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,
+      64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,
+      64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,
+      64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,
+      128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+      128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+      128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+      128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+      128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+      128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+      128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+      128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128};
+  return lut[count];
 }
 
 static bool ensure_global_cov(void) {
@@ -283,6 +509,7 @@ static void clear_counters(void) {
   }
 }
 
+/* 64-bit word-scanning coverage check without mutating global_cov or clearing counters. */
 static uint64_t count_new_coverage(void) {
   if (!ensure_global_cov()) return 0;
   uint64_t gained = 0;
@@ -290,9 +517,25 @@ static uint64_t count_new_coverage(void) {
   for (size_t r = 0; r < g_num_regions; ++r) {
     const uint8_t *c = g_regions[r].start;
     size_t len = g_regions[r].len;
-    for (size_t i = 0; i < len; ++i) {
-      if (c[i]) {
-        uint8_t bit = bucket_bit(c[i]);
+    size_t i = 0;
+    while (i + 8u <= len) {
+      uint64_t w;
+      memcpy(&w, c + i, 8u);
+      if (w != 0) {
+        for (size_t k = 0; k < 8u; ++k) {
+          uint8_t v = c[i + k];
+          if (v) {
+            uint8_t bit = bucket_bit(v);
+            if (!(g_global_cov[offset + i + k] & bit)) ++gained;
+          }
+        }
+      }
+      i += 8u;
+    }
+    for (; i < len; ++i) {
+      uint8_t v = c[i];
+      if (v) {
+        uint8_t bit = bucket_bit(v);
         if (!(g_global_cov[offset + i] & bit)) ++gained;
       }
     }
@@ -301,20 +544,43 @@ static uint64_t count_new_coverage(void) {
   return gained;
 }
 
+/* 64-bit SWAR Zero-on-Scan: merges coverage and clears touched counters in a single pass. */
 static uint64_t merge_coverage(void) {
   if (!ensure_global_cov()) return 0;
-  uint64_t gained = 0;
+  uint64_t gained = vp_commit_pending();
   size_t offset = 0;
   for (size_t r = 0; r < g_num_regions; ++r) {
-    const uint8_t *c = g_regions[r].start;
+    uint8_t *c = g_regions[r].start;
     size_t len = g_regions[r].len;
-    for (size_t i = 0; i < len; ++i) {
-      if (c[i]) {
-        uint8_t bit = bucket_bit(c[i]);
+    size_t i = 0;
+    while (i + 8u <= len) {
+      uint64_t w;
+      memcpy(&w, c + i, 8u);
+      if (w != 0) {
+        uint64_t zero = 0;
+        for (size_t k = 0; k < 8u; ++k) {
+          uint8_t v = c[i + k];
+          if (v) {
+            uint8_t bit = bucket_bit(v);
+            if (!(g_global_cov[offset + i + k] & bit)) {
+              g_global_cov[offset + i + k] |= bit;
+              ++gained;
+            }
+          }
+        }
+        memcpy(c + i, &zero, 8u);
+      }
+      i += 8u;
+    }
+    for (; i < len; ++i) {
+      uint8_t v = c[i];
+      if (v) {
+        uint8_t bit = bucket_bit(v);
         if (!(g_global_cov[offset + i] & bit)) {
           g_global_cov[offset + i] |= bit;
           ++gained;
         }
+        c[i] = 0;
       }
     }
     offset += len;
@@ -353,6 +619,7 @@ typedef struct {
   uint8_t *data;
   size_t size;
   uint64_t weight;
+  uint64_t exec_count;
 } corpus_entry;
 
 static corpus_entry *g_corpus = NULL;
@@ -380,6 +647,74 @@ static uint64_t g_init_ns = 0;
 static volatile uint64_t g_execs = 0;
 static volatile uint64_t g_cached_rss_kb = 0;
 static char g_saved_artifact[4096];
+
+/* Lock-free watchdog thread state (eliminates per-exec alarm() & clock_gettime() syscalls). */
+static pthread_t g_watchdog_thread;
+static pthread_t g_main_thread;
+static bool g_watchdog_active = false;
+static _Atomic bool g_watchdog_stop = false;
+static _Atomic bool g_time_expired = false;
+static _Atomic uint64_t g_exec_id = 0;
+static _Atomic uint64_t g_watchdog_timed_out_id = 0;
+static _Atomic bool g_in_target_atomic = false;
+static _Atomic bool g_crash_in_progress = false;
+static uint64_t g_watchdog_deadline_ns = 0;
+
+static void *watchdog_loop(void *arg) {
+  (void)arg;
+  /* Block all signals in watchdog thread so SIGINT/SIGTERM/SIGALRM always go to main thread. */
+  sigset_t all_sigs;
+  sigfillset(&all_sigs);
+  pthread_sigmask(SIG_BLOCK, &all_sigs, NULL);
+
+  uint64_t last_id = 0;
+  uint64_t stuck_since_ns = 0;
+  struct timespec nap = {0, 20000000L}; /* 20 ms */
+  while (!atomic_load_explicit(&g_watchdog_stop, memory_order_relaxed)) {
+    uint64_t now = monotonic_ns();
+    if (g_watchdog_deadline_ns && now >= g_watchdog_deadline_ns) {
+      atomic_store_explicit(&g_time_expired, true, memory_order_relaxed);
+    }
+    if (g_cfg.timeout_sec > 0 && !atomic_load_explicit(&g_crash_in_progress, memory_order_acquire)) {
+      bool in_tgt = atomic_load_explicit(&g_in_target_atomic, memory_order_acquire);
+      uint64_t cur_id = atomic_load_explicit(&g_exec_id, memory_order_acquire);
+      if (in_tgt) {
+        if (cur_id != last_id || stuck_since_ns == 0) {
+          last_id = cur_id;
+          stuck_since_ns = now;
+        } else if (now >= stuck_since_ns &&
+                   (now - stuck_since_ns) >= (uint64_t)g_cfg.timeout_sec * UINT64_C(1000000000)) {
+          atomic_store_explicit(&g_watchdog_timed_out_id, cur_id, memory_order_release);
+          pthread_kill(g_main_thread, SIGALRM);
+          /* Reset timer so if main already advanced past cur_id and ignored stale SIGALRM, we keep watching. */
+          stuck_since_ns = now;
+        }
+      } else {
+        stuck_since_ns = 0;
+      }
+    }
+    nanosleep(&nap, NULL);
+  }
+  return NULL;
+}
+
+static void start_watchdog(uint64_t deadline_ns) {
+  if (g_watchdog_active) return;
+  g_main_thread = pthread_self();
+  g_watchdog_deadline_ns = deadline_ns;
+  atomic_store_explicit(&g_watchdog_stop, false, memory_order_relaxed);
+  atomic_store_explicit(&g_time_expired, false, memory_order_relaxed);
+  if (pthread_create(&g_watchdog_thread, NULL, watchdog_loop, NULL) == 0) {
+    g_watchdog_active = true;
+  }
+}
+
+static void stop_watchdog(void) {
+  if (!g_watchdog_active) return;
+  atomic_store_explicit(&g_watchdog_stop, true, memory_order_relaxed);
+  pthread_join(g_watchdog_thread, NULL);
+  g_watchdog_active = false;
+}
 
 /* ---------- Async-signal-safe helpers ---------- */
 
@@ -548,7 +883,18 @@ static bool save_artifact_safe(const char *kind) {
 }
 
 static void handle_crash_signal(int sig) {
-  if (g_crash_handled) _exit(TF_EXIT_CRASH);
+  if (sig == SIGALRM && g_watchdog_active) {
+    /* Ignore stale watchdog SIGALRM if main already left or advanced to a newer execution, or ASan is recording. */
+    if (atomic_load_explicit(&g_crash_in_progress, memory_order_acquire)) return;
+    if (!g_in_target) return;
+    uint64_t cur_id = atomic_load_explicit(&g_exec_id, memory_order_acquire);
+    uint64_t to_id = atomic_load_explicit(&g_watchdog_timed_out_id, memory_order_acquire);
+    if (cur_id != to_id) return;
+  }
+  if (atomic_exchange_explicit(&g_crash_in_progress, true, memory_order_acq_rel)) {
+    if (sig == SIGALRM) return;
+    _exit(TF_EXIT_CRASH);
+  }
   g_crash_handled = 1;
   alarm(0);
   const char *kind = (sig == SIGALRM) ? "timeout" : "crash";
@@ -579,8 +925,10 @@ static void handle_interrupt_signal(int sig) {
 
 static void handle_asan_death(void) {
   if (g_is_child) _exit(TF_EXIT_CRASH);
-  if (g_crash_handled) return;
+  if (atomic_exchange_explicit(&g_crash_in_progress, true, memory_order_acq_rel)) return;
   g_crash_handled = 1;
+  g_trace_cmps = false;
+  g_vp_enabled = false;
   alarm(0);
   bool saved = save_artifact_safe("crash");
   char msg[512];
@@ -731,6 +1079,56 @@ static bool try_cmp_i2s(uint8_t *data, size_t size, uint64_t *s) {
   return false;
 }
 
+static bool try_mem_i2s(uint8_t *data, size_t *size_io, size_t max_size, uint64_t *s) {
+  size_t size = *size_io;
+  if (g_mem_count > 0 && size > 0) {
+    bool recent = (rng_next(s) & 1u) != 0;
+    size_t limit = g_mem_count < 16u ? g_mem_count : 16u;
+    size_t rand_start = rng_bound(s, g_mem_count);
+    for (size_t attempt = 0; attempt < limit; ++attempt) {
+      size_t idx;
+      if (recent) {
+        if (g_mem_count < TF_MEM_RING) {
+          if (attempt >= g_mem_head) break;
+          idx = g_mem_head - 1u - attempt;
+        } else {
+          idx = (g_mem_head + TF_MEM_RING - 1u - attempt) % TF_MEM_RING;
+        }
+      } else {
+        idx = (rand_start + attempt) % g_mem_count;
+      }
+      const mem_cmp_entry *e = &g_mem_ring[idx];
+      if (e->len == 0 || e->len > size) continue;
+      bool swap = (rng_next(s) & 1u) != 0;
+      const uint8_t *needle = swap ? e->s2 : e->s1;
+      const uint8_t *repl = swap ? e->s1 : e->s2;
+      for (size_t i = 0; i + e->len <= size; ++i) {
+        if (memcmp(data + i, needle, e->len) == 0) {
+          memcpy(data + i, repl, e->len);
+          return true;
+        }
+      }
+    }
+  }
+  if (g_autodict_len > 0) {
+    const autodict_entry *ae = &g_autodict[rng_bound(s, g_autodict_len)];
+    if (ae->len > 0 && ae->len <= max_size) {
+      if (size + ae->len <= max_size && (rng_next(s) & 1u)) {
+        size_t pos = rng_bound(s, size + 1u);
+        memmove(data + pos + ae->len, data + pos, size - pos);
+        memcpy(data + pos, ae->bytes, ae->len);
+        *size_io = size + ae->len;
+        return true;
+      } else if (ae->len <= size) {
+        size_t pos = rng_bound(s, size - ae->len + 1u);
+        memcpy(data + pos, ae->bytes, ae->len);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 static size_t tf_default_crossover(const uint8_t *d1, size_t s1, const uint8_t *d2, size_t s2,
                                    uint8_t *out, size_t max_out, uint64_t *s) {
   if (!max_out) return 0;
@@ -744,6 +1142,14 @@ static size_t tf_default_crossover(const uint8_t *d1, size_t s1, const uint8_t *
     size_t n = s1 < max_out ? s1 : max_out;
     memcpy(out, d1, n);
     return n;
+  }
+  if (rng_next(s) & 1u) {
+    /* Concatenation mode: preserves complete prefix records while appending suffix records */
+    size_t n1 = s1 < max_out ? s1 : max_out;
+    size_t n2 = s2 < (max_out - n1) ? s2 : (max_out - n1);
+    memcpy(out, d1, n1);
+    if (n2) memcpy(out + n1, d2, n2);
+    return n1 + n2;
   }
   size_t cut1 = rng_bound(s, s1 + 1);
   size_t cut2 = rng_bound(s, s2);
@@ -774,8 +1180,11 @@ static size_t tf_default_mutate(uint8_t *data, size_t size, size_t max_size, uin
   unsigned steps = 1u + (unsigned)(rng_next(s) % 4u);
   for (unsigned step = 0; step < steps; ++step) {
     unsigned op = (unsigned)(rng_next(s) % 12u);
-    if ((op == 0 || op == 11) && g_cmp_count > 0 && try_cmp_i2s(data, size, s)) {
-      continue;
+    if (op == 0 || op == 11) {
+      if ((g_mem_count > 0 || g_autodict_len > 0) && (rng_next(s) & 1u)) {
+        if (try_mem_i2s(data, &size, max_size, s)) continue;
+      }
+      if (g_cmp_count > 0 && try_cmp_i2s(data, size, s)) continue;
     }
     switch (op) {
       case 0:
@@ -848,30 +1257,42 @@ static size_t tf_default_mutate(uint8_t *data, size_t size, size_t max_size, uin
         }
         break;
       }
-      case 8: { /* insert repeated byte */
+      case 8: { /* insert repeated or random chunk (grows structured/TLV inputs rapidly) */
         if (size < max_size) {
           size_t avail = max_size - size;
           size_t rep = 1u + rng_bound(s, avail < 16u ? avail : 16u);
-          size_t pos = rng_bound(s, size + 1u);
+          size_t pos = (rng_next(s) & 1u) ? size : rng_bound(s, size + 1u);
           memmove(data + pos + rep, data + pos, size - pos);
-          memset(data + pos, (int)(rng_next(s) & 0xffu), rep);
+          if (rng_next(s) & 1u) {
+            memset(data + pos, (int)(rng_next(s) & 0xffu), rep);
+          } else {
+            for (size_t k = 0; k < rep; ++k) data[pos + k] = (uint8_t)rng_next(s);
+          }
           size += rep;
         }
         break;
       }
-      case 9: { /* dictionary insert/overwrite */
-        if (g_dict_len > 0) {
+      case 9: { /* dictionary + autodict insert/overwrite */
+        const uint8_t *tok = NULL;
+        size_t tlen = 0;
+        if (g_dict_len > 0 && (g_autodict_len == 0 || (rng_next(s) & 1u))) {
           const dict_entry *de = &g_dict[rng_bound(s, g_dict_len)];
-          if (de->len > 0 && de->len <= max_size) {
-            if (size + de->len <= max_size && (rng_next(s) & 1u)) {
-              size_t pos = rng_bound(s, size + 1u);
-              memmove(data + pos + de->len, data + pos, size - pos);
-              memcpy(data + pos, de->bytes, de->len);
-              size += de->len;
-            } else if (de->len <= size) {
-              size_t pos = rng_bound(s, size - de->len + 1u);
-              memcpy(data + pos, de->bytes, de->len);
-            }
+          tok = de->bytes;
+          tlen = de->len;
+        } else if (g_autodict_len > 0) {
+          const autodict_entry *ae = &g_autodict[rng_bound(s, g_autodict_len)];
+          tok = ae->bytes;
+          tlen = ae->len;
+        }
+        if (tok && tlen > 0 && tlen <= max_size) {
+          if (size + tlen <= max_size && (rng_next(s) & 1u)) {
+            size_t pos = rng_bound(s, size + 1u);
+            memmove(data + pos + tlen, data + pos, size - pos);
+            memcpy(data + pos, tok, tlen);
+            size += tlen;
+          } else if (tlen <= size) {
+            size_t pos = rng_bound(s, size - tlen + 1u);
+            memcpy(data + pos, tok, tlen);
           }
         }
         break;
@@ -934,6 +1355,7 @@ static bool corpus_add_mem(const uint8_t *data, size_t size, uint64_t weight) {
   g_corpus[g_corpus_len].data = copy;
   g_corpus[g_corpus_len].size = size;
   g_corpus[g_corpus_len].weight = weight ? weight : 1u;
+  g_corpus[g_corpus_len].exec_count = 0;
   ++g_corpus_len;
   return true;
 }
@@ -1089,19 +1511,33 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
   }
   if (size) memcpy(exact, data, size);
 
-  clear_counters();
+  if (!commit_cov) clear_counters();
   g_trace_cmps = track_cmp;
+  g_vp_enabled = track_cmp && commit_cov && g_cfg.use_value_profile;
+  g_vp_pending_len = 0;
   ++g_execs;
   g_in_target = 1;
-  if (g_cfg.timeout_sec > 0) alarm(g_cfg.timeout_sec);
+  if (g_watchdog_active) {
+    atomic_fetch_add_explicit(&g_exec_id, 1u, memory_order_relaxed);
+    atomic_store_explicit(&g_in_target_atomic, true, memory_order_release);
+  } else if (g_cfg.timeout_sec > 0) {
+    alarm(g_cfg.timeout_sec);
+  }
   int ret = LLVMFuzzerTestOneInput(exact, size);
-  if (g_cfg.timeout_sec > 0) alarm(0);
+  if (g_watchdog_active) {
+    atomic_store_explicit(&g_in_target_atomic, false, memory_order_release);
+  } else if (g_cfg.timeout_sec > 0) {
+    alarm(0);
+  }
   g_in_target = 0;
   g_trace_cmps = false;
+  g_vp_enabled = false;
   free(exact);
 
   if (ret == -1) {
     /* libFuzzer contract: return -1 rejects this input from being added to corpus */
+    g_vp_pending_len = 0;
+    if (commit_cov) clear_counters();
     *out_gained = 0;
     return true;
   }
@@ -1788,6 +2224,7 @@ static int run_minimize_mode(uint64_t deadline_ns) {
 }
 
 static void cleanup_state(void) {
+  stop_watchdog();
   g_in_target = 0;
   uninstall_signal_handlers();
   for (size_t i = 0; i < g_corpus_len; ++i) free(g_corpus[i].data);
@@ -1915,6 +2352,9 @@ int main(int argc, char **argv) {
     return rc;
   }
 
+  /* Clear any counters touched during LLVMFuzzerInitialize before seed execution. */
+  clear_counters();
+
   /* Corpus loading phase */
   for (size_t i = 0; i < g_cfg.num_positionals && !g_interrupted; ++i) {
     if (deadline_ns && monotonic_ns() >= deadline_ns) break;
@@ -1955,32 +2395,55 @@ int main(int argc, char **argv) {
     return TF_EXIT_CONFIG;
   }
 
+  /* Ensure counters are zeroed once before Zero-on-Scan fuzzing starts */
+  clear_counters();
+  bool can_fuzz = (g_corpus_len > 0) && !g_interrupted && (!deadline_ns || monotonic_ns() < deadline_ns);
+  if (can_fuzz) start_watchdog(deadline_ns);
+
   uint64_t fuzz_runs = 0;
   bool oom_hit = false;
 
-  while (!g_interrupted) {
+  while (can_fuzz && !g_interrupted) {
     if (g_cfg.runs >= 0 && fuzz_runs >= (uint64_t)g_cfg.runs) break;
-    if (deadline_ns && monotonic_ns() >= deadline_ns) break;
-    if (g_cfg.rss_limit_mb > 0 && (fuzz_runs & 255u) == 0) {
+    if (g_watchdog_active) {
+      if (atomic_load_explicit(&g_time_expired, memory_order_relaxed)) break;
+    } else if (deadline_ns && monotonic_ns() >= deadline_ns) {
+      break;
+    }
+    if (g_cfg.rss_limit_mb > 0 && (fuzz_runs & 4095u) == 0) {
       if (update_rss_kb() > g_cfg.rss_limit_mb * 1024u) {
         oom_hit = true;
         break;
       }
     }
 
-    size_t idx;
-    if (g_corpus_len > 4 && (rng_next(&g_rng) & 1u)) {
-      size_t win = g_corpus_len < 8u ? g_corpus_len : 8u;
-      idx = g_corpus_len - 1u - rng_bound(&g_rng, win);
-    } else {
-      idx = rng_bound(&g_rng, g_corpus_len);
+    /* Entropic-inspired 4-way tournament using double precision to avoid zero truncation */
+    size_t best_idx = rng_bound(&g_rng, g_corpus_len);
+    if (g_corpus_len > 1) {
+      double best_score = (double)g_corpus[best_idx].weight /
+                          ((1.0 + (double)g_corpus[best_idx].exec_count / 16.0) * (8.0 + (double)g_corpus[best_idx].size));
+      for (int k = 0; k < 3; ++k) {
+        size_t cand_idx = (k == 0 && g_corpus_len > 4)
+                              ? (g_corpus_len - 1u - rng_bound(&g_rng, g_corpus_len < 8u ? g_corpus_len : 8u))
+                              : rng_bound(&g_rng, g_corpus_len);
+        double sc = (double)g_corpus[cand_idx].weight /
+                    ((1.0 + (double)g_corpus[cand_idx].exec_count / 16.0) * (8.0 + (double)g_corpus[cand_idx].size));
+        if (sc > best_score) {
+          best_score = sc;
+          best_idx = cand_idx;
+        }
+      }
     }
-    const corpus_entry *base = &g_corpus[idx];
+    corpus_entry *base = &g_corpus[best_idx];
+    ++base->exec_count;
     size_t sz = base->size <= g_cfg.max_len ? base->size : g_cfg.max_len;
     if (sz) memcpy(work, base->data, sz);
 
     unsigned int mseed = (unsigned int)rng_next(&g_rng);
+    g_default_mutator_used = false;
     size_t nsz = LLVMFuzzerCustomMutator(work, sz, g_cfg.max_len, mseed);
+    /* If a target-supplied instrumented custom mutator ran, clear its counters before executing target. */
+    if (!g_default_mutator_used) clear_counters();
     if (nsz > g_cfg.max_len) nsz = g_cfg.max_len;
     if (g_cfg.only_ascii) enforce_ascii(work, nsz);
 
@@ -1994,6 +2457,7 @@ int main(int argc, char **argv) {
     }
   }
 
+  stop_watchdog();
   free(work);
   update_rss_kb();
 

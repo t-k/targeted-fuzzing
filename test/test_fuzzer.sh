@@ -5,7 +5,7 @@ W=$(mktemp -d "${TMPDIR:-/tmp}/tf-fuzzer.XXXXXX")
 trap 'rm -rf "$W"' EXIT
 
 CC=${CC:-/usr/bin/clang}
-CFLAGS="-std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
+CFLAGS="-std=c11 -O1 -g -pthread -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
 
 # 1. Build libtf_fuzzer object and link against -fsanitize=fuzzer-no-link targets
 $CC $CFLAGS -I"$ROOT/engine" -c "$ROOT/engine/tf_fuzzer.c" -o "$W/tf_fuzzer.o"
@@ -148,7 +148,7 @@ set -e
 check_summary "$W/cov_replay.json" "crash" 77
 
 # 6b. Verify non-ASan static libtf_fuzzer.a + ASan target catches 1-byte OOB and invokes death callback
-$CC -std=c11 -O2 -g -Wall -Wextra -Werror -I"$ROOT/engine" -c "$ROOT/engine/tf_fuzzer.c" -o "$W/tf_fuzzer_noasan.o"
+$CC -std=c11 -O2 -g -pthread -Wall -Wextra -Werror -I"$ROOT/engine" -c "$ROOT/engine/tf_fuzzer.c" -o "$W/tf_fuzzer_noasan.o"
 ar rcs "$W/libtf_fuzzer_noasan.a" "$W/tf_fuzzer_noasan.o"
 $CC $CFLAGS "$W/target.o" "$W/libtf_fuzzer_noasan.a" -o "$W/fuzz_static_asan"
 mkdir -p "$W/oob_art"
@@ -194,6 +194,10 @@ mkdir -p "$W/reject_corpus"
 TF_TEST_MODE=reject "$W/fuzz_target" -seed=1 -runs=20 -tf_summary="$W/reject_summary.json" "$W/reject_corpus" >/dev/null 2>&1
 check_summary "$W/reject_summary.json" "ok" 0
 [ -z "$(/bin/ls -A "$W/reject_corpus")" ] || { echo "FAIL: rejected input saved to corpus"; exit 1; }
+
+# 6e2. Verify strcmp/strncmp weak hooks do not read past NUL terminator or mismatch boundary under ASan
+TF_TEST_MODE=strhooks "$W/fuzz_target" -seed=1 -runs=20 -tf_summary="$W/strhooks_summary.json" >/dev/null 2>&1
+check_summary "$W/strhooks_summary.json" "ok" 0
 
 # 6f. CLI numeric/flag boundary checks (from tmtc mutation gaps)
 TF_TEST_MODE=ok "$W/fuzz_target" -help >/dev/null 2>&1
