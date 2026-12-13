@@ -32,6 +32,11 @@ tf-cc -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
 # C++ harness
 tf-cxx -std=c++17 -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
   my_fuzz_target.cpp -o my_fuzz_target
+
+# With Proof-Guided Sanitizer (pgs-cc): elide ASan/UBSan in PAL-verified kernels while retaining standard ASan+UBSan in unverified code
+tf-cc --pgs-cert=build/pgs.cert.json --pgs-strict -O3 -std=c11 \
+  -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
+  verified_kernels.c my_fuzz_target.c -o my_fuzz_target
 ```
 
 ### 3. Run Fuzzing & Operational Workflows
@@ -133,9 +138,13 @@ On previously unkilled surviving mutants (including all classification, sharing,
 
 ## Verification
 
-- **Z3 SMT checks** (`verify/z3_simd_cov.py`):
-  - Parses the 256-entry coverage bucket LUT directly from `engine/tf_fuzzer.c` and proves bit-for-bit equivalence against the bucket specification.
-  - Proves algebraic equivalence of the AArch64 NEON, x86_64 AVX2, and scalar 256-byte and 64-byte all-zero check expressions (model-level; direct LLVM-IR verification via PulseEquiv is planned).
+- **PulseEquiv LLVM-IR equivalence proofs** (`verify/pequiv.json`, `make verify-pequiv`):
+  - Compiles `engine/tf_simd_cov.h` directly to LLVM IR and proves observational equivalence (no UB/poison, identical return values) of `tf_cov_has_nonzero_64` and `tf_cov_nonzero_mask_256` (AArch64 NEON vs. arm64/x86_64 scalar on 16-byte-aligned 64B/256B buffers) with the F\*-verified LRAT checker (`checked` mode), plus mutation checks (`NotEqual (replayed)`). AVX2, unaligned tail boundaries, and zero-clear writes remain covered by Z3 + `test/test_cov_regions.c`.
+- **Z3 SMT checks** (`verify/z3_simd_cov.py`, `make verify-z3`):
+  - Parses the 256-entry coverage bucket LUT directly from `engine/tf_simd_cov.h` and proves bit-for-bit equivalence against the bucket specification.
+  - Proves algebraic equivalence of the AArch64 NEON, x86_64 AVX2, and scalar 256-byte and 64-byte all-zero check expressions.
+- **Proof-Guided Sanitizer integration** (`test/test_pgs_integration.sh`, `make test-pgs`):
+  - Verifies `bin/tf-cc` + `pgs-cc` (`--pgs-*` auto-routing and `TF_REAL_CC=pgs-cc`), asserts `asan_elided_functions >= 1` and `ubsan_checks_removed >= 1` on a PAL-verified kernel, verifies an unverified heap-buffer-overflow triggers ASan (`exit 77` + crash artifact), and compares 2s throughput on identical seed corpora and LLVM@22 clang (observed on macOS arm64: `540,964` vs `3,614 exec/s`, `~150×` on a tight PAL XOR-copy harness).
 - **F\* proofs**:
   - `fstar/TfInfect.fst`: formally verified infection-set distance geometry, extracted directly via KaRaMeL to `runtime/generated/TfInfect.{h,c}`.
   - `fstar/TfBandit.fst`: formally verified mathematical bounds for the integer adaptive bandit (`harness/tf_bandit.c` is tested against PICT cases in `test/test_bandit.c`).

@@ -12,8 +12,10 @@ LIBFUZZER := build/$(PLAT)/libtf_fuzzer.a
 SAN := -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
 PREFIX ?= /usr/local
+PULSE_EQUIV_DIR ?= $(HOME)/work/pulse-equiv
+PGS_DIR ?= $(HOME)/work/proof-guided-sanitizer
 
-.PHONY: test verify-fstar verify-pict verify-tla verify-z3 stage-tmtc engine install all
+.PHONY: test verify-fstar verify-pict verify-tla verify-z3 verify-pequiv test-pgs stage-tmtc engine install all
 
 all: verify-fstar verify-z3 verify-pict verify-tla engine test
 
@@ -25,7 +27,7 @@ install: $(LIBFUZZER)
 	install -m 644 $(LIBFUZZER) "$(DESTDIR)$(PREFIX)/lib/libtf_fuzzer.a"
 	install -m 644 engine/tf_fuzzer.h "$(DESTDIR)$(PREFIX)/include/tf_fuzzer.h"
 
-$(LIBFUZZER): engine/tf_fuzzer.c engine/tf_fuzzer.h
+$(LIBFUZZER): engine/tf_fuzzer.c engine/tf_fuzzer.h engine/tf_simd_cov.h
 	@mkdir -p build/$(PLAT)
 	$(CC) -std=c11 -O3 -g -pthread -Wall -Wextra -Werror -Iengine -c engine/tf_fuzzer.c -o build/$(PLAT)/tf_fuzzer.o
 	ar rcs $@ build/$(PLAT)/tf_fuzzer.o
@@ -52,7 +54,7 @@ $(PROP): test/test_prop.c runtime/tf_rt.c runtime/tf_rt.h runtime/generated/TfIn
 	$(CC) $(SAN) -Iruntime -Iruntime/generated -I$(RT) test/test_prop.c runtime/generated/TfInfect.c runtime/tf_rt.c \
 	  $(RT)/tmt_c_rt_core.c -o $@
 
-$(COV_REGIONS): test/test_cov_regions.c engine/tf_fuzzer.c engine/tf_fuzzer.h
+$(COV_REGIONS): test/test_cov_regions.c engine/tf_fuzzer.c engine/tf_fuzzer.h engine/tf_simd_cov.h
 	@mkdir -p build/$(PLAT)
 	$(CC) $(SAN) -Wno-unused-function -pthread -Iengine test/test_cov_regions.c -o $@
 
@@ -81,6 +83,14 @@ verify-fstar: stage-tmtc
 
 verify-z3:
 	python3 verify/z3_simd_cov.py
+
+verify-pequiv:
+	@test -f "$(PULSE_EQUIV_DIR)/tools/pequiv-suite.py" || { echo "PulseEquiv not found at $(PULSE_EQUIV_DIR) (set PULSE_EQUIV_DIR)" >&2; exit 1; }
+	python3 "$(PULSE_EQUIV_DIR)/tools/pequiv-suite.py" verify/pequiv.json \
+	  --cache-dir build/pequiv-cache --report build/pequiv-report.json --markdown build/pequiv-summary.md
+
+test-pgs: engine
+	PGS_DIR="$(PGS_DIR)" sh test/test_pgs_integration.sh
 
 verify-pict:
 	pict test/archive.pict /o:3 /e:test/archive.seed.tsv | cmp -s - test/archive.tsv || { echo "test/archive.tsv is stale" >&2; exit 1; }

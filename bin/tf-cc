@@ -13,18 +13,15 @@ DEFAULT_CC=/usr/bin/clang
 [ -x "$DEFAULT_CC" ] || DEFAULT_CC=clang
 DEFAULT_CXX=/usr/bin/clang++
 [ -x "$DEFAULT_CXX" ] || DEFAULT_CXX=clang++
-REAL_CC="${TF_REAL_CC:-$DEFAULT_CC}"
+is_cxx=0
 case "$(basename "$0")" in
-  *cxx*|*++*) REAL_CC="${TF_REAL_CXX:-$DEFAULT_CXX}" ;;
+  *cxx*|*++*) is_cxx=1 ;;
 esac
-
-if [ ! -f "$LIB" ] && [ -f "$ROOT/Makefile" ]; then
-  make -C "$ROOT" CC="${TF_REAL_CC:-$DEFAULT_CC}" engine >/dev/null
-fi
 
 compile_only=0
 is_shared=0
 has_fuzzer=0
+has_pgs=0
 n=$#
 i=0
 while [ "$i" -lt "$n" ]; do
@@ -32,6 +29,20 @@ while [ "$i" -lt "$n" ]; do
   shift
   i=$((i + 1))
   case "$arg" in
+    --pgs-cert|--pgs-key-file|--pgs-stats)
+      has_pgs=1
+      set -- "$@" "$arg"
+      if [ "$i" -lt "$n" ]; then
+        arg2=$1
+        shift
+        i=$((i + 1))
+        set -- "$@" "$arg2"
+      fi
+      ;;
+    --pgs-*)
+      has_pgs=1
+      set -- "$@" "$arg"
+      ;;
     -c|-S|-E)
       compile_only=1
       set -- "$@" "$arg"
@@ -60,8 +71,54 @@ while [ "$i" -lt "$n" ]; do
   esac
 done
 
+if [ "$is_cxx" -eq 1 ]; then
+  REAL_CC="${TF_REAL_CXX:-$DEFAULT_CXX}"
+else
+  REAL_CC="${TF_REAL_CC:-$DEFAULT_CC}"
+fi
+
+# Auto-route --pgs-* flags to pgs-cc / pgs-cxx when TF_REAL_CC(X) is not overridden.
+# Explicit PGS_DIR takes precedence over PATH so pgs-verify and pgs-cc stay matched.
+if [ "$has_pgs" -eq 1 ]; then
+  if [ "$is_cxx" -eq 1 ] && [ -z "${TF_REAL_CXX:-}" ]; then
+    if [ -n "${PGS_DIR:-}" ]; then
+      PGS_BIN="$PGS_DIR/bin/pgs-cxx"
+    else
+      PGS_BIN=$(command -v pgs-cxx 2>/dev/null || printf '%s\n' "$HOME/work/proof-guided-sanitizer/bin/pgs-cxx")
+    fi
+    if [ ! -x "$PGS_BIN" ]; then
+      echo "tf-cxx: --pgs-* requires pgs-cxx (set PGS_DIR or TF_REAL_CXX)" >&2
+      exit 1
+    fi
+    REAL_CC="$PGS_BIN"
+  elif [ "$is_cxx" -eq 0 ] && [ -z "${TF_REAL_CC:-}" ]; then
+    if [ -n "${PGS_DIR:-}" ]; then
+      PGS_BIN="$PGS_DIR/bin/pgs-cc"
+    else
+      PGS_BIN=$(command -v pgs-cc 2>/dev/null || printf '%s\n' "$HOME/work/proof-guided-sanitizer/bin/pgs-cc")
+    fi
+    if [ ! -x "$PGS_BIN" ]; then
+      echo "tf-cc: --pgs-* requires pgs-cc (set PGS_DIR or TF_REAL_CC)" >&2
+      exit 1
+    fi
+    REAL_CC="$PGS_BIN"
+  fi
+fi
+
+# Never build libtf_fuzzer.a with pgs-cc/pgs-cxx (which injects ASan+UBSan by default).
+if [ ! -f "$LIB" ] && [ -f "$ROOT/Makefile" ]; then
+  ENGINE_CC="${TF_ENGINE_CC:-}"
+  if [ -z "$ENGINE_CC" ]; then
+    case "${TF_REAL_CC:-}" in
+      ""|*pgs-*) ENGINE_CC="$DEFAULT_CC" ;;
+      *) ENGINE_CC="$TF_REAL_CC" ;;
+    esac
+  fi
+  make -C "$ROOT" CC="$ENGINE_CC" engine >/dev/null
+fi
+
 if [ "$has_fuzzer" -eq 1 ] && [ "$compile_only" -eq 0 ] && [ "$is_shared" -eq 0 ]; then
-  exec "$REAL_CC" "$@" "$LIB" -pthread
+  exec "$REAL_CC" "$@" -x none "$LIB" -pthread
 else
   exec "$REAL_CC" "$@"
 fi

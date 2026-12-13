@@ -5,6 +5,15 @@ All notable changes to `targeted-fuzzing` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-13
+
+### Added
+- **Direct LLVM-IR equivalence verification via PulseEquiv** (`engine/tf_simd_cov.h`, `verify/pequiv_entries.c`, `verify/pequiv.json`, `Makefile` target `verify-pequiv`): extracted the shipped SIMD coverage scanning and bucket LUT helpers into `engine/tf_simd_cov.h` and added an F\*-verified LRAT proof suite (`6/6` checks: NEON vs. arm64/x86_64 scalar for 16-byte-aligned 64B and 256B zero-skip masks plus non-vacuity mutant checks).
+- **Proof-Guided Sanitizer (`pgs-cc` / `pgs-cxx`) integration** (`bin/tf-cc`, `test/test_pgs_integration.sh`, `Makefile` target `test-pgs`): auto-routes `--pgs-*` flags (including space-separated `--pgs-cert <path>` / `--pgs-key-file <path>`) to `pgs-cc` / `pgs-cxx` when `TF_REAL_CC` is unset (with explicit `PGS_DIR` taking precedence over `PATH`), prevents `libtf_fuzzer.a` auto-builds from inheriting PGS sanitizer instrumentation, and validates ASan/UBSan elision counts + unverified heap OOB crash detection (`exit 77` + artifact; observed `540,964` vs `3,614 exec/s`, `~150×`, on a tight PAL XOR-copy harness with identical LLVM@22 clang and seed corpus on macOS arm64).
+
+### Fixed
+- **`tf-cc` / `tf-cxx` `-x c` / `-x c++` language leak into `libtf_fuzzer.a`** (`bin/tf-cc`, `test/test_fuzzer_advanced.sh`): insert `-x none` before appending `libtf_fuzzer.a` at link time so stdin compiler probes (`echo ... | tf-cc -x c -fsanitize=fuzzer -`) no longer fail trying to parse the archive as C/C++ source.
+
 ## [0.1.4] - 2026-12-13
 
 ### Fixed

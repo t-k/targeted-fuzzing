@@ -12,6 +12,7 @@
 #endif
 
 #include "tf_fuzzer.h"
+#include "tf_simd_cov.h"
 
 #include <dirent.h>
 #include <dlfcn.h>
@@ -33,14 +34,6 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#define TF_SIMD_NEON 1
-#elif defined(__AVX2__)
-#include <immintrin.h>
-#define TF_SIMD_AVX2 1
-#endif
 
 enum {
   TF_MAX_REGIONS = 4096,
@@ -579,26 +572,7 @@ void __sanitizer_weak_hook_memmem(void *caller_pc, const void *s1, size_t len1, 
   vp_mark((uintptr_t)caller_pc, 0);
 }
 
-static uint8_t bucket_bit(uint8_t count) {
-  static const uint8_t lut[256] = {
-      0,   1,   2,   4,   8,   8,   8,   8,   16,  16,  16,  16,  16,  16,  16,  16,
-      32,  32,  32,  32,  32,  32,  32,  32,  32,  32,  32,  32,  32,  32,  32,  32,
-      64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,
-      64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,
-      64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,
-      64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,
-      64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,
-      64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,  64,
-      128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-      128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-      128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-      128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-      128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-      128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-      128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-      128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128};
-  return lut[count];
-}
+static inline uint8_t bucket_bit(uint8_t count) { return tf_cov_bucket_bit(count); }
 
 static bool ensure_global_cov(void) {
   if (g_total_counters <= g_global_cov_cap) return true;
@@ -613,16 +587,6 @@ static bool ensure_global_cov(void) {
   g_global_cov_cap = g_total_counters;
   return true;
 }
-
-#ifdef TF_SIMD_AVX2
-static inline __m256i tf_avx2_loadu(const uint8_t *p) {
-  __m256i v;
-  memcpy(&v, p, sizeof v);
-  return v;
-}
-
-static inline void tf_avx2_storeu(uint8_t *p, __m256i v) { memcpy(p, &v, sizeof v); }
-#endif
 
 static inline uint64_t scan_block_count(const uint8_t *c, size_t n, size_t gbase) {
   uint64_t gained = 0;
@@ -667,90 +631,20 @@ static void clear_counters(void) {
     uint8_t *c = g_regions[r].start;
     size_t len = g_regions[r].len;
     size_t i = 0;
-#ifdef TF_SIMD_NEON
-    const uint8x16_t z16 = vdupq_n_u8(0);
+#if defined(TF_SIMD_NEON) || defined(TF_SIMD_AVX2)
     while (i + 256u <= len) {
-      uint8x16_t a0 = vorrq_u8(vorrq_u8(vld1q_u8(c + i), vld1q_u8(c + i + 16u)),
-                               vorrq_u8(vld1q_u8(c + i + 32u), vld1q_u8(c + i + 48u)));
-      uint8x16_t a1 = vorrq_u8(vorrq_u8(vld1q_u8(c + i + 64u), vld1q_u8(c + i + 80u)),
-                               vorrq_u8(vld1q_u8(c + i + 96u), vld1q_u8(c + i + 112u)));
-      uint8x16_t a2 = vorrq_u8(vorrq_u8(vld1q_u8(c + i + 128u), vld1q_u8(c + i + 144u)),
-                               vorrq_u8(vld1q_u8(c + i + 160u), vld1q_u8(c + i + 176u)));
-      uint8x16_t a3 = vorrq_u8(vorrq_u8(vld1q_u8(c + i + 192u), vld1q_u8(c + i + 208u)),
-                               vorrq_u8(vld1q_u8(c + i + 224u), vld1q_u8(c + i + 240u)));
-      uint8x16_t acc = vorrq_u8(vorrq_u8(a0, a1), vorrq_u8(a2, a3));
-      if (__builtin_expect(vmaxvq_u8(acc) != 0, 0)) {
-        if (vmaxvq_u8(a0) != 0) {
-          vst1q_u8(c + i, z16);
-          vst1q_u8(c + i + 16u, z16);
-          vst1q_u8(c + i + 32u, z16);
-          vst1q_u8(c + i + 48u, z16);
-        }
-        if (vmaxvq_u8(a1) != 0) {
-          vst1q_u8(c + i + 64u, z16);
-          vst1q_u8(c + i + 80u, z16);
-          vst1q_u8(c + i + 96u, z16);
-          vst1q_u8(c + i + 112u, z16);
-        }
-        if (vmaxvq_u8(a2) != 0) {
-          vst1q_u8(c + i + 128u, z16);
-          vst1q_u8(c + i + 144u, z16);
-          vst1q_u8(c + i + 160u, z16);
-          vst1q_u8(c + i + 176u, z16);
-        }
-        if (vmaxvq_u8(a3) != 0) {
-          vst1q_u8(c + i + 192u, z16);
-          vst1q_u8(c + i + 208u, z16);
-          vst1q_u8(c + i + 224u, z16);
-          vst1q_u8(c + i + 240u, z16);
-        }
+      uint32_t mask = tf_cov_nonzero_mask_256(c + i);
+      if (__builtin_expect(mask != 0u, 0)) {
+        if (mask & 1u) tf_cov_clear_block64(c + i);
+        if (mask & 2u) tf_cov_clear_block64(c + i + 64u);
+        if (mask & 4u) tf_cov_clear_block64(c + i + 128u);
+        if (mask & 8u) tf_cov_clear_block64(c + i + 192u);
       }
       i += 256u;
     }
     while (i + 64u <= len) {
-      uint8x16_t acc = vorrq_u8(vorrq_u8(vld1q_u8(c + i), vld1q_u8(c + i + 16u)),
-                                vorrq_u8(vld1q_u8(c + i + 32u), vld1q_u8(c + i + 48u)));
-      if (__builtin_expect(vmaxvq_u8(acc) != 0, 0)) {
-        vst1q_u8(c + i, z16);
-        vst1q_u8(c + i + 16u, z16);
-        vst1q_u8(c + i + 32u, z16);
-        vst1q_u8(c + i + 48u, z16);
-      }
-      i += 64u;
-    }
-#elif defined(TF_SIMD_AVX2)
-    const __m256i z32 = _mm256_setzero_si256();
-    while (i + 256u <= len) {
-      __m256i a0 = _mm256_or_si256(tf_avx2_loadu(c + i), tf_avx2_loadu(c + i + 32u));
-      __m256i a1 = _mm256_or_si256(tf_avx2_loadu(c + i + 64u), tf_avx2_loadu(c + i + 96u));
-      __m256i a2 = _mm256_or_si256(tf_avx2_loadu(c + i + 128u), tf_avx2_loadu(c + i + 160u));
-      __m256i a3 = _mm256_or_si256(tf_avx2_loadu(c + i + 192u), tf_avx2_loadu(c + i + 224u));
-      __m256i acc = _mm256_or_si256(_mm256_or_si256(a0, a1), _mm256_or_si256(a2, a3));
-      if (__builtin_expect(!_mm256_testz_si256(acc, acc), 0)) {
-        if (!_mm256_testz_si256(a0, a0)) {
-          tf_avx2_storeu(c + i, z32);
-          tf_avx2_storeu(c + i + 32u, z32);
-        }
-        if (!_mm256_testz_si256(a1, a1)) {
-          tf_avx2_storeu(c + i + 64u, z32);
-          tf_avx2_storeu(c + i + 96u, z32);
-        }
-        if (!_mm256_testz_si256(a2, a2)) {
-          tf_avx2_storeu(c + i + 128u, z32);
-          tf_avx2_storeu(c + i + 160u, z32);
-        }
-        if (!_mm256_testz_si256(a3, a3)) {
-          tf_avx2_storeu(c + i + 192u, z32);
-          tf_avx2_storeu(c + i + 224u, z32);
-        }
-      }
-      i += 256u;
-    }
-    while (i + 64u <= len) {
-      __m256i acc = _mm256_or_si256(tf_avx2_loadu(c + i), tf_avx2_loadu(c + i + 32u));
-      if (__builtin_expect(!_mm256_testz_si256(acc, acc), 0)) {
-        tf_avx2_storeu(c + i, z32);
-        tf_avx2_storeu(c + i + 32u, z32);
+      if (__builtin_expect(tf_cov_has_nonzero_64(c + i) != 0u, 0)) {
+        tf_cov_clear_block64(c + i);
       }
       i += 64u;
     }
@@ -779,51 +673,19 @@ static uint64_t count_new_coverage(void) {
     const uint8_t *c = g_regions[r].start;
     size_t len = g_regions[r].len;
     size_t i = 0;
-#ifdef TF_SIMD_NEON
+#if defined(TF_SIMD_NEON) || defined(TF_SIMD_AVX2)
     while (i + 256u <= len) {
-      uint8x16_t a0 = vorrq_u8(vorrq_u8(vld1q_u8(c + i), vld1q_u8(c + i + 16u)),
-                               vorrq_u8(vld1q_u8(c + i + 32u), vld1q_u8(c + i + 48u)));
-      uint8x16_t a1 = vorrq_u8(vorrq_u8(vld1q_u8(c + i + 64u), vld1q_u8(c + i + 80u)),
-                               vorrq_u8(vld1q_u8(c + i + 96u), vld1q_u8(c + i + 112u)));
-      uint8x16_t a2 = vorrq_u8(vorrq_u8(vld1q_u8(c + i + 128u), vld1q_u8(c + i + 144u)),
-                               vorrq_u8(vld1q_u8(c + i + 160u), vld1q_u8(c + i + 176u)));
-      uint8x16_t a3 = vorrq_u8(vorrq_u8(vld1q_u8(c + i + 192u), vld1q_u8(c + i + 208u)),
-                               vorrq_u8(vld1q_u8(c + i + 224u), vld1q_u8(c + i + 240u)));
-      uint8x16_t acc = vorrq_u8(vorrq_u8(a0, a1), vorrq_u8(a2, a3));
-      if (__builtin_expect(vmaxvq_u8(acc) != 0, 0)) {
-        if (vmaxvq_u8(a0) != 0) gained += scan_block_count(c + i, 64u, offset + i);
-        if (vmaxvq_u8(a1) != 0) gained += scan_block_count(c + i + 64u, 64u, offset + i + 64u);
-        if (vmaxvq_u8(a2) != 0) gained += scan_block_count(c + i + 128u, 64u, offset + i + 128u);
-        if (vmaxvq_u8(a3) != 0) gained += scan_block_count(c + i + 192u, 64u, offset + i + 192u);
+      uint32_t mask = tf_cov_nonzero_mask_256(c + i);
+      if (__builtin_expect(mask != 0u, 0)) {
+        if (mask & 1u) gained += scan_block_count(c + i, 64u, offset + i);
+        if (mask & 2u) gained += scan_block_count(c + i + 64u, 64u, offset + i + 64u);
+        if (mask & 4u) gained += scan_block_count(c + i + 128u, 64u, offset + i + 128u);
+        if (mask & 8u) gained += scan_block_count(c + i + 192u, 64u, offset + i + 192u);
       }
       i += 256u;
     }
     while (i + 64u <= len) {
-      uint8x16_t acc = vorrq_u8(vorrq_u8(vld1q_u8(c + i), vld1q_u8(c + i + 16u)),
-                                vorrq_u8(vld1q_u8(c + i + 32u), vld1q_u8(c + i + 48u)));
-      if (__builtin_expect(vmaxvq_u8(acc) != 0, 0)) {
-        gained += scan_block_count(c + i, 64u, offset + i);
-      }
-      i += 64u;
-    }
-#elif defined(TF_SIMD_AVX2)
-    while (i + 256u <= len) {
-      __m256i a0 = _mm256_or_si256(tf_avx2_loadu(c + i), tf_avx2_loadu(c + i + 32u));
-      __m256i a1 = _mm256_or_si256(tf_avx2_loadu(c + i + 64u), tf_avx2_loadu(c + i + 96u));
-      __m256i a2 = _mm256_or_si256(tf_avx2_loadu(c + i + 128u), tf_avx2_loadu(c + i + 160u));
-      __m256i a3 = _mm256_or_si256(tf_avx2_loadu(c + i + 192u), tf_avx2_loadu(c + i + 224u));
-      __m256i acc = _mm256_or_si256(_mm256_or_si256(a0, a1), _mm256_or_si256(a2, a3));
-      if (__builtin_expect(!_mm256_testz_si256(acc, acc), 0)) {
-        if (!_mm256_testz_si256(a0, a0)) gained += scan_block_count(c + i, 64u, offset + i);
-        if (!_mm256_testz_si256(a1, a1)) gained += scan_block_count(c + i + 64u, 64u, offset + i + 64u);
-        if (!_mm256_testz_si256(a2, a2)) gained += scan_block_count(c + i + 128u, 64u, offset + i + 128u);
-        if (!_mm256_testz_si256(a3, a3)) gained += scan_block_count(c + i + 192u, 64u, offset + i + 192u);
-      }
-      i += 256u;
-    }
-    while (i + 64u <= len) {
-      __m256i acc = _mm256_or_si256(tf_avx2_loadu(c + i), tf_avx2_loadu(c + i + 32u));
-      if (__builtin_expect(!_mm256_testz_si256(acc, acc), 0)) {
+      if (__builtin_expect(tf_cov_has_nonzero_64(c + i) != 0u, 0)) {
         gained += scan_block_count(c + i, 64u, offset + i);
       }
       i += 64u;
@@ -852,100 +714,33 @@ static uint64_t merge_coverage(void) {
     uint8_t *c = g_regions[r].start;
     size_t len = g_regions[r].len;
     size_t i = 0;
-#ifdef TF_SIMD_NEON
-    const uint8x16_t z16 = vdupq_n_u8(0);
+#if defined(TF_SIMD_NEON) || defined(TF_SIMD_AVX2)
     while (i + 256u <= len) {
-      uint8x16_t a0 = vorrq_u8(vorrq_u8(vld1q_u8(c + i), vld1q_u8(c + i + 16u)),
-                               vorrq_u8(vld1q_u8(c + i + 32u), vld1q_u8(c + i + 48u)));
-      uint8x16_t a1 = vorrq_u8(vorrq_u8(vld1q_u8(c + i + 64u), vld1q_u8(c + i + 80u)),
-                               vorrq_u8(vld1q_u8(c + i + 96u), vld1q_u8(c + i + 112u)));
-      uint8x16_t a2 = vorrq_u8(vorrq_u8(vld1q_u8(c + i + 128u), vld1q_u8(c + i + 144u)),
-                               vorrq_u8(vld1q_u8(c + i + 160u), vld1q_u8(c + i + 176u)));
-      uint8x16_t a3 = vorrq_u8(vorrq_u8(vld1q_u8(c + i + 192u), vld1q_u8(c + i + 208u)),
-                               vorrq_u8(vld1q_u8(c + i + 224u), vld1q_u8(c + i + 240u)));
-      uint8x16_t acc = vorrq_u8(vorrq_u8(a0, a1), vorrq_u8(a2, a3));
-      if (__builtin_expect(vmaxvq_u8(acc) != 0, 0)) {
-        if (vmaxvq_u8(a0) != 0) {
+      uint32_t mask = tf_cov_nonzero_mask_256(c + i);
+      if (__builtin_expect(mask != 0u, 0)) {
+        if (mask & 1u) {
           scan_block_merge(c + i, 64u, offset + i, &gained, &rarity);
-          vst1q_u8(c + i, z16);
-          vst1q_u8(c + i + 16u, z16);
-          vst1q_u8(c + i + 32u, z16);
-          vst1q_u8(c + i + 48u, z16);
+          tf_cov_clear_block64(c + i);
         }
-        if (vmaxvq_u8(a1) != 0) {
+        if (mask & 2u) {
           scan_block_merge(c + i + 64u, 64u, offset + i + 64u, &gained, &rarity);
-          vst1q_u8(c + i + 64u, z16);
-          vst1q_u8(c + i + 80u, z16);
-          vst1q_u8(c + i + 96u, z16);
-          vst1q_u8(c + i + 112u, z16);
+          tf_cov_clear_block64(c + i + 64u);
         }
-        if (vmaxvq_u8(a2) != 0) {
+        if (mask & 4u) {
           scan_block_merge(c + i + 128u, 64u, offset + i + 128u, &gained, &rarity);
-          vst1q_u8(c + i + 128u, z16);
-          vst1q_u8(c + i + 144u, z16);
-          vst1q_u8(c + i + 160u, z16);
-          vst1q_u8(c + i + 176u, z16);
+          tf_cov_clear_block64(c + i + 128u);
         }
-        if (vmaxvq_u8(a3) != 0) {
+        if (mask & 8u) {
           scan_block_merge(c + i + 192u, 64u, offset + i + 192u, &gained, &rarity);
-          vst1q_u8(c + i + 192u, z16);
-          vst1q_u8(c + i + 208u, z16);
-          vst1q_u8(c + i + 224u, z16);
-          vst1q_u8(c + i + 240u, z16);
+          tf_cov_clear_block64(c + i + 192u);
         }
       }
       i += 256u;
     }
     while (i + 64u <= len) {
-      uint8x16_t acc = vorrq_u8(vorrq_u8(vld1q_u8(c + i), vld1q_u8(c + i + 16u)),
-                                vorrq_u8(vld1q_u8(c + i + 32u), vld1q_u8(c + i + 48u)));
-      if (__builtin_expect(vmaxvq_u8(acc) != 0, 0)) {
+      if (__builtin_expect(tf_cov_has_nonzero_64(c + i) != 0u, 0)) {
         scan_block_merge(c + i, 64u, offset + i, &gained, &rarity);
-        vst1q_u8(c + i, z16);
-        vst1q_u8(c + i + 16u, z16);
-        vst1q_u8(c + i + 32u, z16);
-        vst1q_u8(c + i + 48u, z16);
-      }
-      i += 64u;
-    }
-#elif defined(TF_SIMD_AVX2)
-    const __m256i z32 = _mm256_setzero_si256();
-    while (i + 256u <= len) {
-      __m256i a0 = _mm256_or_si256(tf_avx2_loadu(c + i), tf_avx2_loadu(c + i + 32u));
-      __m256i a1 = _mm256_or_si256(tf_avx2_loadu(c + i + 64u), tf_avx2_loadu(c + i + 96u));
-      __m256i a2 = _mm256_or_si256(tf_avx2_loadu(c + i + 128u), tf_avx2_loadu(c + i + 160u));
-      __m256i a3 = _mm256_or_si256(tf_avx2_loadu(c + i + 192u), tf_avx2_loadu(c + i + 224u));
-      __m256i acc = _mm256_or_si256(_mm256_or_si256(a0, a1), _mm256_or_si256(a2, a3));
-      if (__builtin_expect(!_mm256_testz_si256(acc, acc), 0)) {
-        if (!_mm256_testz_si256(a0, a0)) {
-          scan_block_merge(c + i, 64u, offset + i, &gained, &rarity);
-          tf_avx2_storeu(c + i, z32);
-          tf_avx2_storeu(c + i + 32u, z32);
-        }
-        if (!_mm256_testz_si256(a1, a1)) {
-          scan_block_merge(c + i + 64u, 64u, offset + i + 64u, &gained, &rarity);
-          tf_avx2_storeu(c + i + 64u, z32);
-          tf_avx2_storeu(c + i + 96u, z32);
-        }
-        if (!_mm256_testz_si256(a2, a2)) {
-          scan_block_merge(c + i + 128u, 64u, offset + i + 128u, &gained, &rarity);
-          tf_avx2_storeu(c + i + 128u, z32);
-          tf_avx2_storeu(c + i + 160u, z32);
-        }
-        if (!_mm256_testz_si256(a3, a3)) {
-          scan_block_merge(c + i + 192u, 64u, offset + i + 192u, &gained, &rarity);
-          tf_avx2_storeu(c + i + 192u, z32);
-          tf_avx2_storeu(c + i + 224u, z32);
-        }
-      }
-      i += 256u;
-    }
-    while (i + 64u <= len) {
-      __m256i acc = _mm256_or_si256(tf_avx2_loadu(c + i), tf_avx2_loadu(c + i + 32u));
-      if (__builtin_expect(!_mm256_testz_si256(acc, acc), 0)) {
-        scan_block_merge(c + i, 64u, offset + i, &gained, &rarity);
-        tf_avx2_storeu(c + i, z32);
-        tf_avx2_storeu(c + i + 32u, z32);
+        tf_cov_clear_block64(c + i);
       }
       i += 64u;
     }

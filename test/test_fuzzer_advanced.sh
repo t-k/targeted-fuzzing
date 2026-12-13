@@ -171,4 +171,13 @@ cnt = int(m.group(1))
 assert 1 <= cnt < 200, f"expected deduplicated counters < 200, got {cnt}:\n{log}"
 PY
 
+# 11. -x c / -x c++ stdin probes must not leak language override into appended libtf_fuzzer.a
+printf '%s\n' 'int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { (void)d; (void)n; return 0; }' \
+  | "$ROOT/bin/tf-cc" -x c -fsanitize=fuzzer - -o "$W/probe_c"
+"$W/probe_c" -runs=1 >/dev/null 2>&1
+
+printf '%s\n' 'extern "C" int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { (void)d; (void)n; return 0; }' \
+  | "$ROOT/bin/tf-cxx" -x c++ -fsanitize=fuzzer - -o "$W/probe_cxx"
+"$W/probe_cxx" -runs=1 >/dev/null 2>&1
+
 echo "test_fuzzer_advanced: ok"

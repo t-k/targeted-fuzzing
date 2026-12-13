@@ -19,13 +19,13 @@ def run_z3(smt: str, name: str) -> None:
 
 
 def parse_c_bucket_lut() -> list[int]:
-    src = (ROOT / "engine" / "tf_fuzzer.c").read_text(encoding="utf-8")
+    src = (ROOT / "engine" / "tf_simd_cov.h").read_text(encoding="utf-8")
     m = re.search(r"static\s+const\s+uint8_t\s+lut\[256\]\s*=\s*\{([^}]+)\}", src, re.DOTALL)
     if not m:
-        raise AssertionError("Could not find lut[256] in engine/tf_fuzzer.c")
+        raise AssertionError("Could not find lut[256] in engine/tf_simd_cov.h")
     vals = [int(tok, 0) for tok in re.findall(r"0x[0-9a-fA-F]+|\d+", m.group(1))]
     if len(vals) != 256:
-        raise AssertionError(f"Expected 256 LUT entries in engine/tf_fuzzer.c, got {len(vals)}")
+        raise AssertionError(f"Expected 256 LUT entries in engine/tf_simd_cov.h, got {len(vals)}")
     return vals
 
 
