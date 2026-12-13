@@ -1,0 +1,9 @@
+Op: merge, minimize
+InputState: valid_new, duplicate_only, no_crash, missing_path
+DestState: clean, existing_file
+Budget: sufficient, tight
+
+IF [Op] = "merge" THEN [InputState] <> "no_crash";
+IF [Op] = "minimize" THEN [InputState] <> "duplicate_only";
+IF [InputState] = "missing_path" THEN [DestState] = "clean" AND [Budget] = "sufficient";
+IF [Op] = "merge" THEN [Budget] = "sufficient";

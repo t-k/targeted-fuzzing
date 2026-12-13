@@ -1,0 +1,13 @@
+Engine	Outcome	DestExists
+lf_plain	crash_repro	no
+tf_plain	crash_repro	no
+tf_plain	crash_flaky	no
+tf_plain	timeout	no
+lf_plain	none	no
+tf_plain	exec_error	no
+tf_plain	none	yes
+lf_plain	crash_flaky	no
+lf_plain	none	yes
+lf_plain	exec_error	no
+lf_plain	timeout	no
+tf_plain	none	no

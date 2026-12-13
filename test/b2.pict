@@ -1,0 +1,5 @@
+Engine: lf_plain, tf_plain
+Outcome: crash_repro, crash_flaky, timeout, none, exec_error
+DestExists: no, yes
+
+IF [DestExists] = "yes" THEN [Outcome] = "none";

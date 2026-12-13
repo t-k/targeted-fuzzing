@@ -35,6 +35,7 @@ $(FLIP): test/test_flip.c runtime/tf_rt.c runtime/tf_rt.h runtime/generated/TfIn
 test: $(INFECT) $(FLIP) | stage-tmtc
 	python3 -B -m unittest discover -s test -p test_report.py
 	python3 -B -m unittest discover -s test -p test_replacement.py
+	python3 -B -m unittest discover -s test -p test_b2.py
 	./$(INFECT) test/infect.tsv
 	./$(FLIP)
 	sh test/test_survey_watchdog.sh
@@ -43,6 +44,7 @@ test: $(INFECT) $(FLIP) | stage-tmtc
 	sh test/test_history.sh
 	sh test/test_boundary.sh
 	sh test/test_fuzzer.sh
+	sh test/test_fuzzer_ops.sh
 
 verify-fstar: stage-tmtc
 	sh fstar/verify.sh
@@ -60,6 +62,10 @@ verify-pict:
 	pict-check test/boundary.pict test/boundary.seed.tsv test/boundary.tsv
 	pict test/fuzzer.pict /o:3 /e:test/fuzzer.seed.tsv | cmp -s - test/fuzzer.tsv || { echo "test/fuzzer.tsv is stale" >&2; exit 1; }
 	pict-check test/fuzzer.pict test/fuzzer.seed.tsv test/fuzzer.tsv
+	pict test/fuzzer_ops.pict /o:3 /e:test/fuzzer_ops.seed.tsv | cmp -s - test/fuzzer_ops.tsv || { echo "test/fuzzer_ops.tsv is stale" >&2; exit 1; }
+	pict-check test/fuzzer_ops.pict test/fuzzer_ops.seed.tsv test/fuzzer_ops.tsv
+	pict test/b2.pict /o:3 /e:test/b2.seed.tsv | cmp -s - test/b2.tsv || { echo "test/b2.tsv is stale" >&2; exit 1; }
+	pict-check test/b2.pict test/b2.seed.tsv test/b2.tsv
 
 # The campaign controller model (docs/design.md 4.8), and broken variants that it must reject.
 verify-tla:
@@ -67,4 +73,5 @@ verify-tla:
 	cd tla && tla2tools -workers 4 -metadir $(CURDIR)/build/tla-states TfCampaign.tla -config TfCampaign.cfg | grep -q 'No error has been found'
 	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-boundary-states TfBoundary.tla -config TfBoundary.cfg | grep -q 'No error has been found'
 	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-fuzzer-states TfFuzzer.tla -config TfFuzzer.cfg | grep -q 'No error has been found'
+	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-minimize-states TfMinimize.tla -config TfMinimize.cfg | grep -q 'No error has been found'
 	sh tla/check-mutants.sh
