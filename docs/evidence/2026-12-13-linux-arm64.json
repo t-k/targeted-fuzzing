@@ -1,0 +1,73 @@
+{
+  "date": "2026-12-13",
+  "environment": {
+    "os": "Linux",
+    "release": "6.18.56",
+    "arch": "aarch64",
+    "compiler": "Ubuntu clang version 22.1.8 (++20260714014902+ca7933e47d3a-1~exp1~20260714135019.80)"
+  },
+  "compatibility": {
+    "public_api_and_link": {
+      "passed": true,
+      "custom_mutator_rc": 77
+    },
+    "cli": {
+      "passed": true,
+      "unknown_flag_rc": 2,
+      "help_rc": 0,
+      "custom_init_flag_rc": 0
+    },
+    "saved_data": {
+      "passed": true,
+      "seed_sha_preserved": true,
+      "summary_excl_rc": 2
+    },
+    "exit_status": {
+      "passed": true,
+      "codes": {
+        "ok": 0,
+        "config": 2,
+        "crash": 77,
+        "timeout": 77,
+        "interrupt": 130
+      }
+    },
+    "output": {
+      "passed": true,
+      "has_libfuzzer_stats": true
+    },
+    "rollback": {
+      "passed": true,
+      "libfuzzer_repro_rc": 77,
+      "libfuzzer_corpus_load_rc": 0,
+      "rollback_verify_ms": 128.131
+    }
+  },
+  "reliability": {
+    "startup_shutdown_ms": {
+      "launches": 20,
+      "median_ms": 1.204,
+      "p95_ms": 1.558,
+      "max_ms": 1.558
+    },
+    "abnormal_exit_rate": {
+      "abnormal": 0,
+      "unknown": 0,
+      "total": 20
+    },
+    "soak": {
+      "passed": true,
+      "duration_s": 60.057,
+      "execs": 462838555,
+      "execs_per_sec": 7706612.8,
+      "max_rss_kb": 725676,
+      "corpus_files": 0,
+      "disk_bytes": 0
+    },
+    "recovery_interrupt": {
+      "passed": true,
+      "recovery_ms": 35.176
+    }
+  },
+  "all_passed": true
+}

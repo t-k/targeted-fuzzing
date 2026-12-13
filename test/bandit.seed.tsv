@@ -1,0 +1,5 @@
+RewardMode	Steps	FallbackI2S
+i2s_only	1024	no
+gen_only	1024	no
+none	256	no
+both_equal	256	yes

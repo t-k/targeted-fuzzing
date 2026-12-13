@@ -238,7 +238,7 @@ check_summary "$W/dict_summary.json" "crash" 77
 RT="$ROOT/build/eval/tmt-c/src/src/runtime"
 if [ -f "$RT/tmt_c_rt_core.c" ]; then
   $CC $CFLAGS -fsanitize=fuzzer-no-link -I"$ROOT/harness" -I"$ROOT/runtime" -I"$ROOT/runtime/generated" -I"$RT" \
-    "$ROOT/harness/tf_kill.c" "$ROOT/harness/tf_run.c" "$ROOT/harness/tf_i2s.c" "$ROOT/harness/tf_history.c" \
+    "$ROOT/harness/tf_kill.c" "$ROOT/harness/tf_run.c" "$ROOT/harness/tf_i2s.c" "$ROOT/harness/tf_bandit.c" "$ROOT/harness/tf_history.c" \
     "$ROOT/test/boundary_target.c" "$ROOT/runtime/tf_rt.c" "$ROOT/runtime/generated/TfInfect.c" \
     "$RT/tmt_c_rt_core.c" "$W/tf_fuzzer.o" -o "$W/tf_kill_dropin"
   mkdir -p "$W/kill_corpus" "$W/kill_art"

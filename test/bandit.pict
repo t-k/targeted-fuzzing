@@ -1,0 +1,3 @@
+RewardMode: i2s_only, gen_only, both_equal, none
+Steps: 64, 256, 1024
+FallbackI2S: no, yes

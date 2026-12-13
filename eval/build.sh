@@ -165,7 +165,7 @@ compile_tf() {
   shift 2
   obj="$TF_OUT/obj-$fl"
   inc="-I$ROOT/harness -I$ROOT/runtime -I$ROOT/runtime/generated -I$RT"
-  for f in "$ROOT/runtime/tf_rt.c" "$ROOT/runtime/generated/TfInfect.c" "$RT/tmt_c_rt_core.c" "$ROOT/harness/tf_run.c" "$ROOT/harness/tf_i2s.c" "$ROOT/harness/tf_history.c" \
+  for f in "$ROOT/runtime/tf_rt.c" "$ROOT/runtime/generated/TfInfect.c" "$RT/tmt_c_rt_core.c" "$ROOT/harness/tf_run.c" "$ROOT/harness/tf_i2s.c" "$ROOT/harness/tf_bandit.c" "$ROOT/harness/tf_history.c" \
     "$ROOT/harness/tf_survey.c"; do
     # shellcheck disable=SC2086
     "$cc" "$@" -std=c11 -D_GNU_SOURCE $inc -c "$f" -o "$obj/tf_$(basename "$f" .c).o"
@@ -226,7 +226,7 @@ for fl in $FLAVORS; do
         clang $BASE -fsanitize=fuzzer-no-link,address,undefined -I"$ROOT/harness" -I"$ROOT/runtime" -I"$ROOT/runtime/generated" \
           -I"$RT" -c "$ROOT/harness/tf_kill.c" -o "$obj/tf_kill.o"
         # shellcheck disable=SC2086
-        clang -pthread -fsanitize=address,undefined "$obj/tf_fuzzer.o" "$obj/tf_kill.o" "$obj/tf_tf_i2s.o" "$obj/tf_tf_history.o" \
+        clang -pthread -fsanitize=address,undefined "$obj/tf_fuzzer.o" "$obj/tf_kill.o" "$obj/tf_tf_i2s.o" "$obj/tf_tf_bandit.o" "$obj/tf_tf_history.o" \
           $TF_OBJS $OBSERVE "$obj/harness_$h.o" $EXTRA_OBJS $LIB_OBJS $TF_LDLIBS -o "$TF_OUT/tf_kill_engine_$h"
         ;;
       lf)
@@ -234,7 +234,7 @@ for fl in $FLAVORS; do
         clang $BASE -fsanitize=fuzzer,address,undefined -I"$ROOT/harness" -I"$ROOT/runtime" -I"$ROOT/runtime/generated" \
           -I"$RT" -c "$ROOT/harness/tf_kill.c" -o "$obj/tf_kill.o"
         # shellcheck disable=SC2086
-        clang -fsanitize=fuzzer,address,undefined "$obj/tf_kill.o" "$obj/tf_tf_i2s.o" "$obj/tf_tf_history.o" $TF_OBJS $OBSERVE \
+        clang -fsanitize=fuzzer,address,undefined "$obj/tf_kill.o" "$obj/tf_tf_i2s.o" "$obj/tf_tf_bandit.o" "$obj/tf_tf_history.o" $TF_OBJS $OBSERVE \
           "$obj/harness_$h.o" $EXTRA_OBJS $LIB_OBJS $TF_LDLIBS -o "$TF_OUT/tf_kill_$h"
         # The survey has its own main; the sanitizer runtime supplies the coverage callbacks.
         # shellcheck disable=SC2086
@@ -246,7 +246,7 @@ for fl in $FLAVORS; do
         clang $BASE -fsanitize=address,undefined -DTF_NO_CUSTOM_MUTATOR -I"$ROOT/harness" -I"$ROOT/runtime" -I"$ROOT/runtime/generated" \
           -I"$RT" -c "$ROOT/harness/tf_kill.c" -o "$obj/tf_kill.o"
         # shellcheck disable=SC2086
-        afl-clang-fast -fsanitize=fuzzer,address,undefined "$obj/tf_kill.o" "$obj/tf_tf_i2s.o" "$obj/tf_tf_history.o" $TF_OBJS $OBSERVE \
+        afl-clang-fast -fsanitize=fuzzer,address,undefined "$obj/tf_kill.o" "$obj/tf_tf_i2s.o" "$obj/tf_tf_bandit.o" "$obj/tf_tf_history.o" $TF_OBJS $OBSERVE \
           "$obj/harness_$h.o" $EXTRA_OBJS $LIB_OBJS $TF_LDLIBS -o "$TF_OUT/tf_kill_${fl}_$h"
         ;;
     esac
