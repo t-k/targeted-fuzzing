@@ -1,0 +1,4 @@
+Relation: disjoint, exact_dup, subset, superset, overlap_left, overlap_right, adjacent
+ExistingCount: one, two_disjoint
+Phase: before_scan, after_scan
+Size: small_7, medium_64, large_300

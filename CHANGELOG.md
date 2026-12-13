@@ -5,6 +5,22 @@ All notable changes to `targeted-fuzzing` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-13
+
+### Fixed
+- **Deduplicate multi-TU 8-bit counter registrations** (`engine/tf_fuzzer.c`): subtract already-registered intervals in `__sanitizer_cov_8bit_counters_init` so repeated per-TU registrations of the merged `__sancov_cntrs` section no longer inflate `g_total_counters` or rescan the same counter memory $N$ times, while keeping existing `g_global_cov`/`g_edge_freq` offsets stable on late registrations and rejecting table overflows all-or-nothing with a one-time warning.
+- **Unaligned AVX2 access UB & GCC `-Wstringop-overflow` hygiene** (`engine/tf_fuzzer.c`): replace direct `__m256i *` casts in AVX2 counter loops with `memcpy`-based `tf_avx2_loadu`/`tf_avx2_storeu` helpers and clamp `encode_le`/`encode_be` widths to 8 bytes.
+
+### Performance
+- **256-byte hierarchical SIMD zero-skip & Zero-on-Scan `clear_counters`** (`engine/tf_fuzzer.c`, `verify/z3_simd_cov.py`): scan counters in 256-byte (4×64B) NEON/AVX2 blocks before falling back to 64B/8B/1B tails, and clear only non-zero blocks in `clear_counters` to avoid dirtying untouched BSS pages.
+- **Measured macOS arm64 throughput gains**:
+  - `fireemu-fstar` (`FEMU_FUZZ_TARGET_JSON`, 120 TUs): `counters=15,149,948 → 131,543`, `2,974 → 320,680 exec/s` (**107.8×**, **21.3×** vs. LLVM@22 `libFuzzer` 15,058 exec/s).
+  - `eval/bench_large_counters.py` (same compiler, LLVM@22): 120-TU link `3.71M vs 1.41M exec/s` (**2.63×**); 1M unique counters (`1,048,592`) `37,510 vs 3,372 exec/s` (**11.12×**).
+
+### Added
+- PICT-driven unit test suite for counter region normalization and unaligned/boundary SIMD scanning (`test/cov_regions.pict`, `test/test_cov_regions.c`, CI Linux AVX2 + macOS NEON).
+- Large-binary counter throughput regression benchmark (`eval/bench_large_counters.py`).
+
 ## [0.1.3] - 2026-12-13
 
 ### Performance

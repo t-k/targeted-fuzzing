@@ -71,6 +71,48 @@ def prove_simd_64byte_zero_skip() -> None:
     run_z3("\n".join(lines), "simd_64byte_zero_skip_neon_avx2_scalar")
 
 
+def prove_simd_256byte_zero_skip() -> None:
+    # Scope: proves equivalence of the 256-byte hierarchical OR all-zero predicate across
+    # NEON (16x16B), AVX2 (8x32B), and scalar models. C load/store addresses, boundary tails,
+    # and counter clearing are verified at runtime in test/test_cov_regions.c.
+    lines = ["(set-logic QF_BV)"]
+    for i in range(256):
+        lines.append(f"(declare-const b{i} (_ BitVec 8))")
+
+    # 4 x 64B NEON groups: a_g[k] = (b[64g+k] | b[64g+k+16]) | (b[64g+k+32] | b[64g+k+48])
+    neon_group_lanes = []
+    for g in range(4):
+        base = g * 64
+        neon_group_lanes.append(
+            [f"(bvor (bvor b{base+k} b{base+k+16}) (bvor b{base+k+32} b{base+k+48}))" for k in range(16)]
+        )
+    neon_top = [
+        f"(bvor (bvor {neon_group_lanes[0][k]} {neon_group_lanes[1][k]}) "
+        f"(bvor {neon_group_lanes[2][k]} {neon_group_lanes[3][k]}))"
+        for k in range(16)
+    ]
+    neon_all_zero = "(and " + " ".join(f"(= {lane} #x00)" for lane in neon_top) + ")"
+
+    # 4 x 64B AVX2 groups: a_g[k] = b[64g+k] | b[64g+k+32]
+    avx_group_lanes = []
+    for g in range(4):
+        base = g * 64
+        avx_group_lanes.append([f"(bvor b{base+k} b{base+k+32})" for k in range(32)])
+    avx_top = [
+        f"(bvor (bvor {avx_group_lanes[0][k]} {avx_group_lanes[1][k]}) "
+        f"(bvor {avx_group_lanes[2][k]} {avx_group_lanes[3][k]}))"
+        for k in range(32)
+    ]
+    avx_all_zero = "(and " + " ".join(f"(= {lane} #x00)" for lane in avx_top) + ")"
+
+    scalar_all_zero = "(and " + " ".join(f"(= b{i} #x00)" for i in range(256)) + ")"
+
+    lines.append(f"(assert (or (not (= {neon_all_zero} {scalar_all_zero})) (not (= {avx_all_zero} {scalar_all_zero}))))")
+    lines.append("(check-sat)")
+    run_z3("\n".join(lines), "simd_256byte_zero_skip_neon_avx2_scalar")
+
+
 if __name__ == "__main__":
     prove_bucket_lut()
     prove_simd_64byte_zero_skip()
+    prove_simd_256byte_zero_skip()

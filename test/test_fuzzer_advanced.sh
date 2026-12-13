@@ -140,4 +140,35 @@ set -e
 [ "$rc" -eq 130 ] || { echo "FAIL fork parent SIGTERM: expected rc=130, got $rc"; cat "$W/term.log"; exit 1; }
 grep -q 'FORK-DONE workers=2 crashes=0 ' "$W/term.log" || { echo "FAIL fork parent SIGTERM counted as crash"; cat "$W/term.log"; exit 1; }
 
+# 10. Multi-TU link must deduplicate identical __sancov_cntrs registrations (no Nx counter inflation)
+mkdir -p "$W/multitu"
+tu_srcs=""
+for idx in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+  cat >"$W/multitu/tu_${idx}.c" <<EOF
+int tu_fn_${idx}(int x) { return (x & 1) ? (x + ${idx}) : (x - ${idx}); }
+EOF
+  tu_srcs="$tu_srcs $W/multitu/tu_${idx}.c"
+done
+cat >"$W/multitu/main.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+int tu_fn_1(int);
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (size > 0 && tu_fn_1((int)data[0]) == 42) return 0;
+  return 0;
+}
+EOF
+# shellcheck disable=SC2086
+"$ROOT/bin/tf-cc" -std=c11 -O1 -g -fsanitize=fuzzer $tu_srcs "$W/multitu/main.c" -o "$W/multitu_fuzz"
+"$W/multitu_fuzz" -runs=10 >/dev/null 2>"$W/multitu.log"
+python3 - "$W/multitu.log" <<'PY'
+import re, sys
+log = open(sys.argv[1]).read()
+m = re.search(r"counters=(\d+)", log)
+assert m, f"counters= not found in log:\n{log}"
+cnt = int(m.group(1))
+# 17 tiny TUs have ~50 counters total; without dedup this would be 17x (~850+).
+assert 1 <= cnt < 200, f"expected deduplicated counters < 200, got {cnt}:\n{log}"
+PY
+
 echo "test_fuzzer_advanced: ok"

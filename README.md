@@ -3,7 +3,7 @@
 A fast, standalone, drop-in **libFuzzer-compatible fuzzing engine (`libtf_fuzzer`)** and **TMT-C surviving-mutant campaign orchestrator** for C and C++.
 
 - **Drop-in libFuzzer replacement**: Link existing `LLVMFuzzerTestOneInput` / `LLVMFuzzerInitialize` / `LLVMFuzzerCustomMutator` / `LLVMFuzzerMutate` harnesses unchanged via `bin/tf-cc` and `bin/tf-cxx` (works with system Apple Clang on macOS as well as Linux Clang).
-- **Faster & higher detection than libFuzzer**: SIMD (AArch64 NEON / x86_64 AVX2) 64-byte Zero-on-Scan coverage merging, lock-free watchdog thread, dynamic Entropic corpus scheduling, CMP/Mem-TORC AutoDict I2S, and auto-token / balanced-span structure-aware mutation.
+- **Faster & higher detection than libFuzzer**: SIMD (AArch64 NEON / x86_64 AVX2) 256-byte + 64-byte Zero-on-Scan coverage merging with multi-TU counter deduplication, lock-free watchdog thread, dynamic Entropic corpus scheduling, CMP/Mem-TORC AutoDict I2S, and auto-token / balanced-span structure-aware mutation.
 - **Turn surviving mutants into regression tests**: `eval/campaign_targeted.py` classifies surviving TMT-C mutants from `survey` + `flip` data, shares corpora across neighboring targets in the same function/file, guides propagation with downstream divergence feedback (`TF_PROP=1`), and exports verified regression witnesses (`regressions/<id>.input`) within a strict total wall-clock budget.
 
 ## Quick Start
@@ -135,7 +135,7 @@ On previously unkilled surviving mutants (including all classification, sharing,
 
 - **Z3 SMT checks** (`verify/z3_simd_cov.py`):
   - Parses the 256-entry coverage bucket LUT directly from `engine/tf_fuzzer.c` and proves bit-for-bit equivalence against the bucket specification.
-  - Proves algebraic equivalence of the AArch64 NEON, x86_64 AVX2, and scalar 64-byte all-zero check expressions (model-level; direct LLVM-IR verification via PulseEquiv is planned).
+  - Proves algebraic equivalence of the AArch64 NEON, x86_64 AVX2, and scalar 256-byte and 64-byte all-zero check expressions (model-level; direct LLVM-IR verification via PulseEquiv is planned).
 - **F\* proofs**:
   - `fstar/TfInfect.fst`: formally verified infection-set distance geometry, extracted directly via KaRaMeL to `runtime/generated/TfInfect.{h,c}`.
   - `fstar/TfBandit.fst`: formally verified mathematical bounds for the integer adaptive bandit (`harness/tf_bandit.c` is tested against PICT cases in `test/test_bandit.c`).

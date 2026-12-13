@@ -7,6 +7,7 @@ INFECT := build/$(PLAT)/test_infect
 FLIP := build/$(PLAT)/test_flip
 BANDIT := build/$(PLAT)/test_bandit
 PROP := build/$(PLAT)/test_prop
+COV_REGIONS := build/$(PLAT)/test_cov_regions
 LIBFUZZER := build/$(PLAT)/libtf_fuzzer.a
 SAN := -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
@@ -51,7 +52,11 @@ $(PROP): test/test_prop.c runtime/tf_rt.c runtime/tf_rt.h runtime/generated/TfIn
 	$(CC) $(SAN) -Iruntime -Iruntime/generated -I$(RT) test/test_prop.c runtime/generated/TfInfect.c runtime/tf_rt.c \
 	  $(RT)/tmt_c_rt_core.c -o $@
 
-test: $(INFECT) $(FLIP) $(BANDIT) $(PROP) | stage-tmtc
+$(COV_REGIONS): test/test_cov_regions.c engine/tf_fuzzer.c engine/tf_fuzzer.h
+	@mkdir -p build/$(PLAT)
+	$(CC) $(SAN) -Wno-unused-function -pthread -Iengine test/test_cov_regions.c -o $@
+
+test: $(INFECT) $(FLIP) $(BANDIT) $(PROP) $(COV_REGIONS) | stage-tmtc
 	python3 -B -m unittest discover -s test -p test_report.py
 	python3 -B -m unittest discover -s test -p test_replacement.py
 	python3 -B -m unittest discover -s test -p test_b2.py
@@ -60,6 +65,7 @@ test: $(INFECT) $(FLIP) $(BANDIT) $(PROP) | stage-tmtc
 	./$(FLIP)
 	./$(BANDIT) test/bandit.tsv
 	./$(PROP)
+	./$(COV_REGIONS) test/cov_regions.tsv
 	sh test/test_survey_watchdog.sh
 	sh test/test_survey_retry.sh
 	sh test/test_survey_timeout_cap.sh
@@ -97,6 +103,8 @@ verify-pict:
 	pict-check test/bandit.pict test/bandit.seed.tsv test/bandit.tsv
 	pict test/prop_campaign.pict /o:3 /e:test/prop_campaign.seed.tsv | cmp -s - test/prop_campaign.tsv || { echo "test/prop_campaign.tsv is stale" >&2; exit 1; }
 	pict-check test/prop_campaign.pict test/prop_campaign.seed.tsv test/prop_campaign.tsv
+	pict test/cov_regions.pict /o:3 /e:test/cov_regions.seed.tsv | cmp -s - test/cov_regions.tsv || { echo "test/cov_regions.tsv is stale" >&2; exit 1; }
+	pict-check test/cov_regions.pict test/cov_regions.seed.tsv test/cov_regions.tsv
 
 # The campaign controller model (docs/design.md 4.8), and broken variants that it must reject.
 verify-tla:

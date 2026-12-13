@@ -54,12 +54,17 @@ jobs:
           sh test/test_fuzzer_ops.sh
           sh test/test_fuzzer_advanced.sh
 
-      - name: Run bandit & Python unit tests
+      - name: Run bandit, cov_regions & Python unit tests
         env:
           CC: ${{ matrix.cc }}
         run: |
-          make CC="$CC" "build/$(uname -s)-$(uname -m)/test_bandit"
+          make CC="$CC" "build/$(uname -s)-$(uname -m)/test_bandit" "build/$(uname -s)-$(uname -m)/test_cov_regions"
           "./build/$(uname -s)-$(uname -m)/test_bandit" test/bandit.tsv
+          "./build/$(uname -s)-$(uname -m)/test_cov_regions" test/cov_regions.tsv
+          if [ "$(uname -m)" = "x86_64" ] && grep -qw avx2 /proc/cpuinfo; then
+            "$CC" -std=c11 -g -O1 -mavx2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Wno-unused-function -pthread -Iengine test/test_cov_regions.c -o "build/$(uname -s)-$(uname -m)/test_cov_regions_avx2"
+            "./build/$(uname -s)-$(uname -m)/test_cov_regions_avx2" test/cov_regions.tsv
+          fi
           python3 -B -m unittest discover -s test -p 'test_report.py'
           python3 -B -m unittest discover -s test -p 'test_replacement.py'
           python3 -B -m unittest discover -s test -p 'test_b2.py'
