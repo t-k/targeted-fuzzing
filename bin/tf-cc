@@ -4,14 +4,22 @@
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PLAT=$(uname -sm | tr ' ' -)
-LIB="$ROOT/build/$PLAT/libtf_fuzzer.a"
-REAL_CC="${TF_REAL_CC:-/usr/bin/clang}"
+if [ -f "$ROOT/lib/libtf_fuzzer.a" ]; then
+  LIB="$ROOT/lib/libtf_fuzzer.a"
+else
+  LIB="$ROOT/build/$PLAT/libtf_fuzzer.a"
+fi
+DEFAULT_CC=/usr/bin/clang
+[ -x "$DEFAULT_CC" ] || DEFAULT_CC=clang
+DEFAULT_CXX=/usr/bin/clang++
+[ -x "$DEFAULT_CXX" ] || DEFAULT_CXX=clang++
+REAL_CC="${TF_REAL_CC:-$DEFAULT_CC}"
 case "$(basename "$0")" in
-  *cxx*|*++*) REAL_CC="${TF_REAL_CXX:-/usr/bin/clang++}" ;;
+  *cxx*|*++*) REAL_CC="${TF_REAL_CXX:-$DEFAULT_CXX}" ;;
 esac
 
-if [ ! -f "$LIB" ]; then
-  make -C "$ROOT" CC="${TF_REAL_CC:-/usr/bin/clang}" engine >/dev/null
+if [ ! -f "$LIB" ] && [ -f "$ROOT/Makefile" ]; then
+  make -C "$ROOT" CC="${TF_REAL_CC:-$DEFAULT_CC}" engine >/dev/null
 fi
 
 compile_only=0

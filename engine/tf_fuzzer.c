@@ -1397,6 +1397,8 @@ static size_t tf_default_crossover(const uint8_t *d1, size_t s1, const uint8_t *
   return cut1 + tail2;
 }
 
+static bool try_structure_mutate(uint8_t *data, size_t *size_io, size_t max_size, uint64_t *s);
+
 static size_t tf_default_mutate(uint8_t *data, size_t size, size_t max_size, uint64_t *s) {
   if (!max_size) return 0;
   if (size > max_size) size = max_size;
@@ -1415,7 +1417,7 @@ static size_t tf_default_mutate(uint8_t *data, size_t size, size_t max_size, uin
 
   unsigned steps = 1u + (unsigned)(rng_next(s) % 4u);
   for (unsigned step = 0; step < steps; ++step) {
-    unsigned op = (unsigned)(rng_next(s) % 12u);
+    unsigned op = (unsigned)(rng_next(s) % 13u);
     if (op == 0 || op == 11) {
       if ((g_mem_count > 0 || g_autodict_len > 0) && (rng_next(s) & 1u)) {
         if (try_mem_i2s(data, &size, max_size, s)) continue;
@@ -1551,6 +1553,15 @@ static size_t tf_default_mutate(uint8_t *data, size_t size, size_t max_size, uin
         }
         break;
       }
+      case 12: { /* auto-token & balanced-span structure mutation */
+        if (try_structure_mutate(data, &size, max_size, s)) break;
+        /* Fallback to byte arithmetic on purely binary inputs */
+        size_t pos = rng_bound(s, size);
+        int delta = 1 + (int)(rng_next(s) % 35u);
+        if (rng_next(s) & 1u) delta = -delta;
+        data[pos] = (uint8_t)((int)data[pos] + delta);
+        break;
+      }
       default: { /* cmp value injection directly into buffer */
         if (g_cmp_count > 0) {
           const cmp_entry *e = &g_cmp_ring[rng_bound(s, g_cmp_count)];
@@ -1576,6 +1587,197 @@ static size_t tf_default_mutate(uint8_t *data, size_t size, size_t max_size, uin
 
 /* ---------- Corpus & dictionary I/O ---------- */
 
+enum { TF_TOKEN_MAX = 512, TF_TOKEN_MAX_LEN = 64 };
+typedef struct {
+  uint8_t bytes[TF_TOKEN_MAX_LEN];
+  uint8_t len;
+  uint32_t hash;
+} token_entry;
+static token_entry g_tokens[TF_TOKEN_MAX];
+static size_t g_token_len = 0;
+static size_t g_token_head = 0;
+
+static inline bool is_ident_byte(uint8_t c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+static inline bool is_op_byte(uint8_t c) {
+  return c == '=' || c == '!' || c == '<' || c == '>' || c == '&' || c == '|' || c == '+' || c == '-' ||
+         c == '*' || c == '/' || c == ':';
+}
+
+static inline uint8_t closing_delim(uint8_t open_c) {
+  if (open_c == '(') return ')';
+  if (open_c == '[') return ']';
+  if (open_c == '{') return '}';
+  if (open_c == '"') return '"';
+  return 0;
+}
+
+static uint32_t token_fnv1a(const uint8_t *p, size_t n) {
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 16777619u;
+  return h;
+}
+
+static void token_add(const uint8_t *p, size_t n) {
+  if (n < 2u || n > TF_TOKEN_MAX_LEN) return;
+  uint32_t h = token_fnv1a(p, n);
+  for (size_t i = 0; i < g_token_len; ++i) {
+    if (g_tokens[i].hash == h && g_tokens[i].len == n && memcmp(g_tokens[i].bytes, p, n) == 0) return;
+  }
+  size_t slot = (g_token_len < TF_TOKEN_MAX) ? g_token_len++ : (g_token_head++ % TF_TOKEN_MAX);
+  memcpy(g_tokens[slot].bytes, p, n);
+  g_tokens[slot].len = (uint8_t)n;
+  g_tokens[slot].hash = h;
+}
+
+static bool find_balanced_span(const uint8_t *data, size_t size, size_t start, size_t *out_end) {
+  if (start >= size) return false;
+  uint8_t open_c = data[start];
+  uint8_t close_c = closing_delim(open_c);
+  if (!close_c) return false;
+  size_t lim = start + TF_TOKEN_MAX_LEN;
+  if (lim > size) lim = size;
+  if (open_c == '"') {
+    for (size_t j = start + 1u; j < lim; ++j) {
+      if (data[j] == '\\' && j + 1u < lim) {
+        ++j;
+        continue;
+      }
+      if (data[j] == '"') {
+        *out_end = j + 1u;
+        return true;
+      }
+    }
+    return false;
+  }
+  unsigned depth = 1u;
+  for (size_t j = start + 1u; j < lim; ++j) {
+    if (data[j] == open_c) {
+      if (depth >= 16u) return false;
+      ++depth;
+    } else if (data[j] == close_c) {
+      if (--depth == 0u) {
+        *out_end = j + 1u;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static void token_harvest(const uint8_t *data, size_t size) {
+  size_t lim = size < 1024u ? size : 1024u;
+  unsigned added = 0;
+  for (size_t i = 0; i < lim && added < 24u;) {
+    uint8_t c = data[i];
+    if (is_ident_byte(c)) {
+      size_t j = i + 1u;
+      while (j < lim && is_ident_byte(data[j]) && j - i < 24u) ++j;
+      if (j - i >= 2u) {
+        token_add(data + i, j - i);
+        ++added;
+      }
+      i = j;
+    } else if (is_op_byte(c)) {
+      size_t j = i + 1u;
+      while (j < lim && is_op_byte(data[j]) && j - i < 3u) ++j;
+      if (j - i >= 2u) {
+        token_add(data + i, j - i);
+        ++added;
+      }
+      i = j;
+    } else if (closing_delim(c) != 0) {
+      size_t end = 0;
+      if (find_balanced_span(data, lim, i, &end) && end - i >= 2u && end - i <= TF_TOKEN_MAX_LEN) {
+        token_add(data + i, end - i);
+        ++added;
+      }
+      ++i;
+    } else {
+      ++i;
+    }
+  }
+}
+
+static bool try_structure_mutate(uint8_t *data, size_t *size_io, size_t max_size, uint64_t *s) {
+  size_t size = *size_io;
+  if (g_token_len == 0 || size < 2u) return false;
+  unsigned mode = (unsigned)(rng_next(s) % 3u);
+  if (mode == 0u) {
+    /* Replace an identifier/number or balanced span with a harvested token */
+    size_t probe = rng_bound(s, size);
+    size_t st = size, en = size;
+    for (size_t off = 0; off < size; ++off) {
+      size_t idx = (probe + off) % size;
+      if (is_ident_byte(data[idx])) {
+        st = idx;
+        while (st > 0 && is_ident_byte(data[st - 1u])) --st;
+        en = idx + 1u;
+        while (en < size && is_ident_byte(data[en]) && en - st < 32u) ++en;
+        break;
+      }
+      if (closing_delim(data[idx]) != 0 && find_balanced_span(data, size, idx, &en)) {
+        st = idx;
+        break;
+      }
+    }
+    if (st < en) {
+      const token_entry *te = &g_tokens[rng_bound(s, g_token_len)];
+      size_t old_len = en - st;
+      size_t new_len = te->len;
+      if (size - old_len + new_len <= max_size) {
+        memmove(data + st + new_len, data + en, size - en);
+        memcpy(data + st, te->bytes, new_len);
+        *size_io = size - old_len + new_len;
+        return true;
+      }
+    }
+    return false;
+  }
+  if (mode == 1u) {
+    /* Insert a harvested token at a token boundary */
+    const token_entry *te = &g_tokens[rng_bound(s, g_token_len)];
+    if (size + te->len > max_size) return false;
+    size_t pos = rng_bound(s, size + 1u);
+    for (size_t off = 0; off < size; ++off) {
+      size_t idx = (pos + off) % size;
+      if (!is_ident_byte(data[idx])) {
+        pos = idx + 1u;
+        break;
+      }
+    }
+    if (pos > size) pos = size;
+    memmove(data + pos + te->len, data + pos, size - pos);
+    memcpy(data + pos, te->bytes, te->len);
+    *size_io = size + te->len;
+    return true;
+  }
+  /* mode == 2: Duplicate or delete a balanced bracket/quote span */
+  size_t probe = rng_bound(s, size);
+  for (size_t off = 0; off < size; ++off) {
+    size_t idx = (probe + off) % size;
+    size_t en = 0;
+    if (closing_delim(data[idx]) != 0 && find_balanced_span(data, size, idx, &en)) {
+      size_t slen = en - idx;
+      if ((rng_next(s) & 1u) && size + slen <= max_size) {
+        memmove(data + en + slen, data + en, size - en);
+        memcpy(data + en, data + idx, slen);
+        *size_io = size + slen;
+        return true;
+      }
+      if (size > slen) {
+        memmove(data + idx, data + en, size - en);
+        *size_io = size - slen;
+        return true;
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
 static bool corpus_add_mem(const uint8_t *data, size_t size, uint64_t weight) {
   if (g_corpus_len >= TF_MAX_CORPUS) return false;
   if (g_corpus_len == g_corpus_cap) {
@@ -1595,6 +1797,7 @@ static bool corpus_add_mem(const uint8_t *data, size_t size, uint64_t weight) {
   g_corpus[g_corpus_len].num_rare_edges = g_last_rare_count;
   for (uint8_t i = 0; i < g_last_rare_count; ++i) g_corpus[g_corpus_len].rare_edges[i] = g_last_rare_edges[i];
   ++g_corpus_len;
+  token_harvest(data, size);
   return true;
 }
 

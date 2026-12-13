@@ -48,4 +48,26 @@ d = json.load(open(sys.argv[1]))
 assert d["status"] == "ok" and d["exit_code"] == 0, d
 PY
 
+# 6. Auto-token & balanced-span structure mutator test
+cat >"$W/struct_target.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (size >= 16 && memcmp(data, "fn(alpha)(alpha)", 16) == 0) __builtin_trap();
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -std=c11 -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
+  "$W/struct_target.c" -o "$W/struct_fuzz"
+mkdir -p "$W/struct_corp" "$W/struct_art"
+printf 'fn(alpha)' >"$W/struct_corp/s1"
+printf 'fn(beta)' >"$W/struct_corp/s2"
+set +e
+"$W/struct_fuzz" -seed=42 -max_len=32 -runs=50000 -artifact_prefix="$W/struct_art/" \
+  -tf_summary="$W/struct_summary.json" "$W/struct_corp" >/dev/null 2>"$W/struct.log"
+rc=$?
+set -e
+[ "$rc" -eq 77 ] || { echo "FAIL structure mutator: expected rc=77, got $rc"; cat "$W/struct.log"; exit 1; }
+
 echo "test_fuzzer_advanced: ok"

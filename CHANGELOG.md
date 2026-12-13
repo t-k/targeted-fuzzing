@@ -1,0 +1,25 @@
+# Changelog
+
+All notable changes to `targeted-fuzzing` will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-13
+
+### Added
+- **Standalone libFuzzer-compatible engine (`libtf_fuzzer.a`)** (`engine/tf_fuzzer.{h,c}`):
+  - Drop-in compatibility with `LLVMFuzzerTestOneInput`, `LLVMFuzzerInitialize`, `LLVMFuzzerCustomMutator`, `LLVMFuzzerCustomCrossOver`, and `LLVMFuzzerMutate`.
+  - Drop-in compiler wrappers (`bin/tf-cc`, `bin/tf-cxx`) that rewrite `-fsanitize=...fuzzer...` to `fuzzer-no-link` and link `libtf_fuzzer.a` automatically, including on macOS Apple Clang.
+  - SIMD (AArch64 NEON / x86_64 AVX2) 64-byte Zero-on-Scan coverage merging with Z3 equivalence proof (`verify/z3_simd_cov.py`).
+  - Lock-free watchdog thread, `PROT_NONE` end-guard zero-malloc input buffer (non-ASan builds), dynamic Entropic corpus scheduling, CMP/Mem-TORC AutoDict I2S, and auto-token / balanced-span structure-aware mutator.
+  - Full operational CLI: `-runs`, `-max_total_time`, `-max_len`, `-seed`, `-timeout`, `-rss_limit_mb`, `-artifact_prefix`, `-exact_artifact_path`, `-only_ascii`, `-use_value_profile`, `-dict`, `-merge=1`, `-minimize_crash=1`, `-cleanse_crash=1`, `-fork=N`, `-ignore_crashes=1`, `-tf_summary=PATH`.
+- **Targeted Mutation Fuzzing & Surviving-Mutant Campaign Orchestrator**:
+  - 2-arm integer adaptive bandit (`harness/tf_bandit.{h,c}`) with F* proof (`fstar/TfBandit.fst`) for dynamically balancing generic vs. target-operand I2S mutation.
+  - Downstream propagation divergence feedback (`runtime/tf_rt.{h,c}`, `TF_PROP=1`) covering integer, float, pointer, and logical sites with bounded resynchronization and truncation detection.
+  - Adaptive surviving-mutant campaign orchestrator (`eval/campaign_targeted.py`) with 4-class classification from `survey` + `flip`, function/file corpus sharing, Probe→Exploit budget allocation, strict wall-clock deadline enforcement, verified regression witness export (`regressions/*.input`), and oracle-gap/equivalent candidate reporting.
+- **Verification & Evaluation Infrastructure**:
+  - Official B1+B2 replacement criteria evaluator (`eval/replacement.py`) and archived evidence (`docs/evidence/`).
+  - TLA+ models (`tla/*.tla`), PICT combinatorial suites (`test/*.pict`), F* proofs (`fstar/*.fst`), Z3 proofs (`verify/z3_simd_cov.py`), and GitHub Actions CI (Linux x86_64 + macOS arm64).
+- **Distribution**:
+  - MIT License (`LICENSE`) and `make install PREFIX=...` target.

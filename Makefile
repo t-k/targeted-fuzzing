@@ -10,11 +10,19 @@ PROP := build/$(PLAT)/test_prop
 LIBFUZZER := build/$(PLAT)/libtf_fuzzer.a
 SAN := -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
-.PHONY: test verify-fstar verify-pict verify-tla verify-z3 stage-tmtc engine all
+PREFIX ?= /usr/local
+
+.PHONY: test verify-fstar verify-pict verify-tla verify-z3 stage-tmtc engine install all
 
 all: verify-fstar verify-z3 verify-pict verify-tla engine test
 
 engine: $(LIBFUZZER)
+
+install: $(LIBFUZZER)
+	@mkdir -p "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(PREFIX)/lib" "$(DESTDIR)$(PREFIX)/include"
+	install -m 755 bin/tf-cc bin/tf-cxx "$(DESTDIR)$(PREFIX)/bin/"
+	install -m 644 $(LIBFUZZER) "$(DESTDIR)$(PREFIX)/lib/libtf_fuzzer.a"
+	install -m 644 engine/tf_fuzzer.h "$(DESTDIR)$(PREFIX)/include/tf_fuzzer.h"
 
 $(LIBFUZZER): engine/tf_fuzzer.c engine/tf_fuzzer.h
 	@mkdir -p build/$(PLAT)

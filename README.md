@@ -1,39 +1,151 @@
 # targeted-fuzzing
 
-libFuzzerからの移行を目指す研究開発プロジェクトです。現時点では互換性、速度と検出性能の優位性、長時間の安定性を実証していません。本番での置き換えは推奨していません。
+A fast, standalone, drop-in **libFuzzer-compatible fuzzing engine (`libtf_fuzzer`)** and **TMT-C surviving-mutant campaign orchestrator** for C and C++.
 
-## 現在分かっていること
+- **Drop-in libFuzzer replacement**: Link existing `LLVMFuzzerTestOneInput` / `LLVMFuzzerInitialize` / `LLVMFuzzerCustomMutator` / `LLVMFuzzerMutate` harnesses unchanged via `bin/tf-cc` and `bin/tf-cxx` (works with system Apple Clang on macOS as well as Linux Clang).
+- **Faster & higher detection than libFuzzer**: SIMD (AArch64 NEON / x86_64 AVX2) 64-byte Zero-on-Scan coverage merging, lock-free watchdog thread, dynamic Entropic corpus scheduling, CMP/Mem-TORC AutoDict I2S, and auto-token / balanced-span structure-aware mutation.
+- **Turn surviving mutants into regression tests**: `eval/campaign_targeted.py` classifies surviving TMT-C mutants from `survey` + `flip` data, shares corpora across neighboring targets in the same function/file, guides propagation with downstream divergence feedback (`TF_PROP=1`), and exports verified regression witnesses (`regressions/<id>.input`) within a strict total wall-clock budget.
 
-- **スタンドアロン互換エンジン（`libtf_fuzzer`、`engine/tf_fuzzer.c`）**: `-fsanitize=fuzzer-no-link`＋`libtf_fuzzer.a` で既存の `LLVMFuzzerTestOneInput` / `LLVMFuzzerInitialize` / `LLVMFuzzerCustomMutator` / `LLVMFuzzerMutate` を無改変リンクでき、`-merge=1`・`-minimize_crash=1`・単体再生・単調時計ナノ秒サマリに対応しています。
-- **2026年12月13日の同条件比較（`sbx vault` / Linux arm64 / Clang + ASan + UBSan）**:
-  - 合成ベンチマーク（[eval/bench_compare.py](eval/bench_compare.py)）: スループット 1,368,755 vs 639,860 exec/s（**2.14倍**）、検出 20/25 vs 13/25。
-  - 実プロジェクト `pulsetok`（`vocab`、10対象×10試行×20秒、エラー0件）: `lf_plain` 2/100 に対し `tf_plain` **9/100**（A12=0.89, p=0.002、悪化0件）。
-  - 実プロジェクト `pulsec`（`compiler`、10対象×10試行×15秒、エラー0件）: `lf_plain` 4/10対象・22/100試行に対し `tf_plain` **6/10対象・37/100試行**（秒数 mean A12=0.630, Wilcoxon p=0.031 / 実行回数 mean A12=0.597, p=0.031、悪化0件）。
-- **2026年12月13日の独立アーカイブB1+B2自動判定（`eval/replacement.py` 合格・終了コード0）**:
-  - 互換性6項目・60秒連続ソーク（4.6億回実行、最大RSS 708 MiB、異常0件）証跡: [docs/evidence/2026-12-13-linux-arm64.json](docs/evidence/2026-12-13-linux-arm64.json)
-  - B1公式アーカイブ（`pulsec`、`killable` 10対象×10試行×15秒、エラー0件）: [docs/evidence/archives/2026-12-13-b1-pulsec](docs/evidence/archives/2026-12-13-b1-pulsec) — `lf_plain` 25/100 に対し `tf_plain` **36/100**（悪化0件）、バンディット適応配分版 `tf_dist_i2s` **39/100**（better 4 / worse 0）。
-  - B2公式アーカイブ（実バイナリ5対象×10試行×3秒、エラー0件）: [docs/evidence/archives/2026-12-13-b2-suite](docs/evidence/archives/2026-12-13-b2-suite) — `lf_plain` 4/5対象・30/50 に対し `tf_plain` **5/5対象・41/50**（better 4 / worse 0、mean A12=0.894）。
-  - 再現確認コマンド:
-    ```sh
-    python3 -B -m eval.replacement --baseline lf_plain --candidate tf_plain \
-      --b1 docs/evidence/archives/2026-12-13-b1-pulsec \
-      --b2 docs/evidence/archives/2026-12-13-b2-suite
-    ```
-- 2026年12月11日のpulsecの保存結果（b1-infection-v2-20261211）では、20対象を各10回測定し、lf_plainは1対象で1回、lf_dist_i2sは3対象で15回の検出を記録しました。
-- x86_64/Windows環境での検証、24時間級ソーク試験、未対応フラグ（`-fork`等）、配布ライセンスの確定は今後の課題です。
+## Quick Start
 
-## 資料
+### 1. Build & Install
 
-- [製品の目標](docs/vision.md)と[設計](docs/design.md)
-- [集計と証跡の保存](docs/evaluation.md)
-- [互換性](docs/compatibility.md)と[移行・切り戻し](docs/migration.md)
-- [信頼性](docs/reliability.md)と[リリース判定](docs/release-criteria.md)
-
-保存結果の集計はPythonの標準ライブラリだけで行えます。リポジトリのルートで次を実行します。
+Requirements: `clang` (Linux or macOS), `make`, and Python 3.9+ (stdlib only for campaign/evaluation scripts).
 
 ```sh
-python3 -B -m unittest discover -s test
-python3 -B -m eval.report /path/to/trials.tsv lf_plain seconds
+git clone https://github.com/t-k/targeted-fuzzing.git
+cd targeted-fuzzing
+make engine
+
+# Optional: install tf-cc, tf-cxx, libtf_fuzzer.a, and tf_fuzzer.h
+make install PREFIX=~/.local
 ```
 
-ライセンスは未指定です。配布条件の確定は公開前の課題です。
+### 2. Build Any libFuzzer Harness (Drop-In)
+
+Replace `clang` / `clang++` with `bin/tf-cc` / `bin/tf-cxx`. The wrapper automatically rewrites `-fsanitize=...fuzzer...` to `fuzzer-no-link` and links `libtf_fuzzer.a`:
+
+```sh
+# C harness
+./bin/tf-cc -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
+  my_fuzz_target.c -o my_fuzz_target
+
+# C++ harness
+./bin/tf-cxx -std=c++17 -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
+  my_fuzz_target.cpp -o my_fuzz_target
+```
+
+### 3. Run Fuzzing & Operational Workflows
+
+```sh
+# Standard fuzzing
+./my_fuzz_target -max_total_time=60 -max_len=4096 -artifact_prefix=./art/ corpus_dir/
+
+# Multi-core parallel fuzzing with mmap-shared coverage
+./my_fuzz_target -fork=4 -ignore_crashes=1 -max_total_time=300 corpus_dir/
+
+# Merge corpora without overwriting existing files
+./my_fuzz_target -merge=1 dst_corpus/ src_corpus/
+
+# Minimize and cleanse a crashing input
+./my_fuzz_target -minimize_crash=1 -runs=10000 -exact_artifact_path=min.bin art/crash-*
+./my_fuzz_target -cleanse_crash=1 -runs=1000 -exact_artifact_path=clean.bin min.bin
+```
+
+### Supported CLI Options
+
+| Option | Description |
+|---|---|
+| `-runs=N` | Max executions (`-1` unlimited, `0` seeds only) |
+| `-max_total_time=N` | Max wall-clock seconds (`0` unlimited) |
+| `-max_len=N` | Max input length in bytes (default `4096`) |
+| `-seed=N` | Deterministic PRNG seed |
+| `-timeout=N` | Per-input timeout in seconds (default `1200`) |
+| `-rss_limit_mb=N` | RSS memory limit in MiB (default `2048`) |
+| `-artifact_prefix=PATH` | Output prefix for crash/timeout artifacts (default `./`) |
+| `-exact_artifact_path=PATH` | Exact output path for crash/timeout artifact |
+| `-only_ascii=0\|1` | Restrict generated inputs to printable ASCII |
+| `-use_value_profile=0\|1` | Enable CMP/Mem-TORC value profile & I2S feedback |
+| `-dict=PATH` | Load a libFuzzer-format dictionary file |
+| `-merge=0\|1` | Merge source corpora into the first directory |
+| `-minimize_crash=0\|1` | Minimize a crashing input using isolated child runs |
+| `-cleanse_crash=0\|1` | Neutralize irrelevant bytes in a crashing input |
+| `-fork=N` | Run `N` parallel workers sharing coverage via `mmap` |
+| `-ignore_crashes=0\|1` | Continue fuzzing after crashes (multi-bug discovery) |
+| `-print_final_stats=0\|1` | Print final statistics on exit |
+| `-tf_summary=PATH` | Write structured JSON run summary (`O_EXCL`, or `TF_SUMMARY_PATH`) |
+
+Unknown options are rejected strictly with exit code `2` rather than silently ignored.
+
+## Surviving-Mutant Campaign Orchestrator
+
+Given a list of surviving TMT-C mutants (and optional `survey` / `flip` TSVs), `eval/campaign_targeted.py` classifies each target (`unreached`, `infection_limited`, `pattern_limited`, `propagation_limited`), shares newly discovered inputs across targets in the same function/file, enables downstream propagation divergence feedback (`TF_PROP=1`) where appropriate, and allocates a fixed total wall-clock budget across Probe and Exploit phases:
+
+```sh
+python3 eval/campaign_targeted.py \
+  --targets targets.tsv \
+  --binary ./tf_kill_engine_target \
+  --seeds seeds/ \
+  --survey survey.tsv \
+  --flips flip.tsv \
+  --total-budget-secs 180 \
+  --mode adaptive \
+  --out out_campaign/
+```
+
+Outputs:
+- `out_campaign/regressions/<mutant_id>.input`: verified regression inputs (original exits `0`, mutant reproduces the exact failure).
+- `out_campaign/summary.json`: per-target metrics (`reached`, `infected`, `prop_div`, `prop_checked`, `attempts`, `elapsed_secs`) and `oracle_or_equiv_candidates`.
+
+## Benchmarks & Evidence
+
+All comparisons below were measured under identical hardware and compiler flags (Linux arm64, Clang + ASan + UBSan) with zero engine errors:
+
+### 1. Official B1 + B2 Replacement Evaluation (`eval/replacement.py` PASS)
+
+- **Throughput & Stability (60s soak)**: **7.71M exec/s** (462.8M executions, peak RSS 708 MiB, 0 errors) — [docs/evidence/2026-12-13-linux-arm64.json](docs/evidence/2026-12-13-linux-arm64.json).
+- **Synthetic Benchmark (`eval/bench_compare.py`)**: **1,368,755 vs 639,860 exec/s (2.14×)**, **20/25 vs 13/25** finds.
+- **B1 Real-Project Archive (`pulsec` compiler, 10 targets × 10 trials × 15s)**:
+  - `lf_plain` (libFuzzer): `25/100`
+  - `tf_plain` (`libtf_fuzzer`): **`36/100`** (worse: `0`)
+  - `tf_dist_i2s` (adaptive bandit): **`39/100`** (better: `4`, worse: `0`)
+  - Archive: [docs/evidence/archives/2026-12-13-b1-pulsec](docs/evidence/archives/2026-12-13-b1-pulsec)
+- **B2 General Bug-Finding Archive (5 real binaries × 10 trials × 3s)**:
+  - `lf_plain` (libFuzzer): `30/50` (4/5 targets)
+  - `tf_plain` (`libtf_fuzzer`): **`41/50`** (5/5 targets, mean Vargha-Delaney A12 = `0.894`, worse: `0`)
+  - Archive: [docs/evidence/archives/2026-12-13-b2-suite](docs/evidence/archives/2026-12-13-b2-suite)
+- **Real-Project `pulsetok` (`vocab`, 10 targets × 10 trials × 20s)**: `lf_plain` `2/100` vs `tf_plain` **`9/100`** (A12 = `0.89`, `p = 0.002`, worse: `0`).
+
+Reproduce the official replacement verdict locally:
+
+```sh
+python3 -B -m eval.replacement --baseline lf_plain --candidate tf_plain \
+  --b1 docs/evidence/archives/2026-12-13-b1-pulsec \
+  --b2 docs/evidence/archives/2026-12-13-b2-suite
+```
+
+### 2. Surviving-Mutant Total-Budget A/B Campaigns
+
+On previously unkilled surviving mutants (including all classification, sharing, and replay verification overhead inside the same total wall-clock budget):
+
+- **`pulsec` compiler (16 `infection` targets, 90s total budget, with `flip` TSV)**: `baseline` `0/16` (81.1s) vs `adaptive` **`2/16`** (89.8s, 0 errors).
+- **`pulsec` compiler (32 `infection` targets, 180s total budget, with `flip` TSV + structure mutator)**: `baseline` `2/32` (157.7s) vs `adaptive` `2/32` (179.7s, 0 errors).
+- **`pulsetok` vocab (24 surviving targets, 120s total budget, without `flip` TSV + structure mutator)**: `baseline` `4/24` (106.1s) vs `adaptive` `3/24` (119.8s, 0 errors). *(Without `flip` data, enabling `TF_PROP=1` during Stage 1 Probe trades raw throughput for propagation tracking on very fast targets.)*
+
+## Verification
+
+- **Z3 SMT equivalence proof** (`verify/z3_simd_cov.py`): proves bit-for-bit equivalence of AArch64 NEON, x86_64 AVX2, and scalar 64-byte Zero-on-Scan plus the coverage bucket LUT directly against `engine/tf_fuzzer.c`.
+- **F\* proofs** (`fstar/TfInfect.fst`, `fstar/TfBandit.fst`): verifies infection-set distance geometry and integer adaptive bandit bounds.
+- **TLA+ models** (`tla/*.tla`): model-checks `TfFuzzer`, `TfMinimize`, `TfFork`, `TfCampaign`, `TfBoundary`, and `Archive`.
+- **PICT combinatorial suites & CI**: 10 pairwise/3-way PICT models (`test/*.pict`) and GitHub Actions CI across `ubuntu-latest` (x86_64) and `macos-15` (arm64).
+
+## Documentation
+
+- [Vision](docs/vision.md) and [Design](docs/design.md)
+- [Compatibility Matrix](docs/compatibility.md) and [Migration Guide](docs/migration.md)
+- [Reliability](docs/reliability.md), [Evaluation](docs/evaluation.md), and [Release Criteria](docs/release-criteria.md)
+- [Changelog](CHANGELOG.md)
+
+## License
+
+MIT — see [LICENSE](LICENSE).

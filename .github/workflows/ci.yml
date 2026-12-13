@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cc: clang
+            cxx: clang++
+          - os: macos-15
+            cc: /usr/bin/clang
+            cxx: /usr/bin/clang++
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang python3-z3
+
+      - name: Build standalone fuzzer engine
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          make CC="$CC" engine
+
+      - name: Run standalone engine & wrapper test suites
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          sh test/test_fuzzer.sh
+          sh test/test_fuzzer_ops.sh
+          sh test/test_fuzzer_advanced.sh
+
+      - name: Run bandit & Python unit tests
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          make CC="$CC" "build/$(uname -s)-$(uname -m)/test_bandit"
+          "./build/$(uname -s)-$(uname -m)/test_bandit" test/bandit.tsv
+          python3 -B -m unittest discover -s test -p 'test_report.py'
+          python3 -B -m unittest discover -s test -p 'test_replacement.py'
+          python3 -B -m unittest discover -s test -p 'test_b2.py'
+          python3 -B -m unittest discover -s test -p 'test_campaign_targeted.py'
+
+      - name: Verify SIMD/LUT equivalence with Z3 (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python3 verify/z3_simd_cov.py
