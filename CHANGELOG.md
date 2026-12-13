@@ -5,6 +5,15 @@ All notable changes to `targeted-fuzzing` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-13
+
+### Performance
+- **Zero-`snprintf` ASCII I2S + deferred target formatting** (`engine/tf_fuzzer.c`): replaced `snprintf` (`vfprintf`/`localeconv_l`) in `try_cmp_i2s_ascii` with a fast inline integer formatter (`fmt_u64_fast`) and `memchr` scan, formatting replacement values only on match.
+- **Zero-PLT-`memcmp` inline register I2S scans** (`engine/tf_fuzzer.c`): replaced per-offset libc `memcmp` loops in `try_cmp_i2s_width` and `try_mem_i2s` with register-width integer comparisons (`uint16_t`/`uint32_t`/`uint64_t`) and `memchr` pre-filtering.
+- **Zero-malloc splice & single-copy execution** (`engine/tf_fuzzer.c`): reused a preallocated `g_splice_buf` in crossover/splice mutations and eliminated the duplicate per-execution `memcpy(g_cur_input, ...)` while preserving signal-safe crash artifact capture.
+- **Integer cached Entropic tournament & division-free `rng_bound`** (`engine/tf_fuzzer.c`, `Makefile`): replaced per-iteration `double` divisions in 4-way Entropic selection with cached integer rarity + 128-bit cross-multiplication, switched `rng_bound` to multiply-high (`umulh`), and built `libtf_fuzzer.a` with `-O3`.
+- **Measured macOS arm64 throughput gains**: `null_target` (no-ASan, `corp=7`) `4.17M → 8.19M exec/s` (**1.96×**), `null_target` (ASan, `corp=7`) `1.80M → 4.39M exec/s` (**2.43×**).
+
 ## [0.1.2] - 2026-12-13
 
 ### Fixed

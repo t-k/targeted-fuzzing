@@ -783,6 +783,7 @@ typedef struct {
   uint64_t weight;
   uint64_t exec_count;
   uint32_t rare_edges[TF_SEED_RARE_MAX];
+  uint32_t cached_rarity;
   uint8_t num_rare_edges;
 } corpus_entry;
 
@@ -798,9 +799,11 @@ typedef struct {
 static dict_entry g_dict[TF_DICT_MAX];
 static size_t g_dict_len = 0;
 
-/* Signal-safe execution state */
-static uint8_t *g_cur_input = NULL;
+/* Signal-safe execution state: points directly to the caller's untouched input buffer during target run. */
+static const uint8_t * volatile g_cur_input = NULL;
 static volatile size_t g_cur_size = 0;
+static uint8_t *g_splice_buf = NULL;
+static size_t g_splice_cap = 0;
 
 /* Page-aligned end-guard input buffer: used when ASan is absent so ASan keeps left-redzone & UAF checks. */
 static uint8_t *g_guard_map = NULL;
@@ -1242,7 +1245,9 @@ static uint64_t rng_next(uint64_t *s) {
   return x * UINT64_C(0x2545f4914f6cdd1d);
 }
 
-static size_t rng_bound(uint64_t *s, size_t n) { return n ? (size_t)(rng_next(s) % n) : 0; }
+static inline size_t rng_bound(uint64_t *s, size_t n) {
+  return n ? (size_t)(((unsigned __int128)rng_next(s) * (unsigned __int128)n) >> 64) : 0;
+}
 
 static uint8_t to_printable_ascii(uint8_t b) {
   if ((b >= 0x20u && b <= 0x7eu) || b == '\t' || b == '\n') return b;
@@ -1272,8 +1277,54 @@ static bool try_cmp_i2s_width(uint8_t *data, size_t size, uint64_t needle_val, u
     encode_le(needle_val, width, needle);
     encode_le(target, width, repl);
   }
+  if (width == 1u) {
+    uint8_t *hit = memchr(data, needle[0], size);
+    if (!hit) return false;
+    *hit = repl[0];
+    return true;
+  }
+  if (width == 2u) {
+    uint16_t n16;
+    memcpy(&n16, needle, 2u);
+    for (size_t i = 0; i + 2u <= size; ++i) {
+      uint16_t cur;
+      memcpy(&cur, data + i, 2u);
+      if (cur == n16) {
+        memcpy(data + i, repl, 2u);
+        return true;
+      }
+    }
+    return false;
+  }
+  if (width == 4u) {
+    uint32_t n32;
+    memcpy(&n32, needle, 4u);
+    for (size_t i = 0; i + 4u <= size; ++i) {
+      uint32_t cur;
+      memcpy(&cur, data + i, 4u);
+      if (cur == n32) {
+        memcpy(data + i, repl, 4u);
+        return true;
+      }
+    }
+    return false;
+  }
+  if (width == 8u) {
+    uint64_t n64;
+    memcpy(&n64, needle, 8u);
+    for (size_t i = 0; i + 8u <= size; ++i) {
+      uint64_t cur;
+      memcpy(&cur, data + i, 8u);
+      if (cur == n64) {
+        memcpy(data + i, repl, 8u);
+        return true;
+      }
+    }
+    return false;
+  }
+  uint8_t n0 = needle[0];
   for (size_t i = 0; i + width <= size; ++i) {
-    if (memcmp(data + i, needle, width) == 0) {
+    if (data[i] == n0 && memcmp(data + i + 1u, needle + 1u, width - 1u) == 0) {
       memcpy(data + i, repl, width);
       return true;
     }
@@ -1281,24 +1332,52 @@ static bool try_cmp_i2s_width(uint8_t *data, size_t size, uint64_t needle_val, u
   return false;
 }
 
+static size_t fmt_u64_fast(uint64_t v, bool hex_fmt, char out[24]) {
+  static const char hex_digits[] = "0123456789abcdef";
+  char tmp[24];
+  size_t n = 0;
+  if (v == 0) {
+    out[0] = '0';
+    return 1u;
+  }
+  if (hex_fmt) {
+    while (v) {
+      tmp[n++] = hex_digits[v & 15u];
+      v >>= 4;
+    }
+  } else {
+    while (v) {
+      uint64_t q = v / 10u;
+      tmp[n++] = (char)('0' + (v - q * 10u));
+      v = q;
+    }
+  }
+  for (size_t i = 0; i < n; ++i) out[i] = tmp[n - 1u - i];
+  return n;
+}
+
 static bool try_cmp_i2s_ascii(uint8_t *data, size_t *size_io, size_t max_size, uint64_t needle_val,
                               uint64_t target, bool hex_fmt) {
-  char nbuf[32], tbuf[32];
-  int nlen = hex_fmt ? snprintf(nbuf, sizeof nbuf, "%" PRIx64, needle_val)
-                     : snprintf(nbuf, sizeof nbuf, "%" PRIu64, needle_val);
-  int tlen = hex_fmt ? snprintf(tbuf, sizeof tbuf, "%" PRIx64, target)
-                     : snprintf(tbuf, sizeof tbuf, "%" PRIu64, target);
-  if (nlen <= 0 || tlen <= 0) return false;
-  size_t nl = (size_t)nlen, tl = (size_t)tlen;
+  char nbuf[24];
+  size_t nl = fmt_u64_fast(needle_val, hex_fmt, nbuf);
   size_t size = *size_io;
-  if (nl > size || (size - nl + tl) > max_size) return false;
-  for (size_t i = 0; i + nl <= size; ++i) {
-    if (memcmp(data + i, nbuf, nl) == 0) {
+  if (nl > size) return false;
+  uint8_t n0 = (uint8_t)nbuf[0];
+  size_t pos = 0;
+  while (pos + nl <= size) {
+    uint8_t *hit = memchr(data + pos, n0, (size - nl) - pos + 1u);
+    if (!hit) return false;
+    size_t i = (size_t)(hit - data);
+    if (nl == 1u || memcmp(hit + 1u, nbuf + 1u, nl - 1u) == 0) {
+      char tbuf[24];
+      size_t tl = fmt_u64_fast(target, hex_fmt, tbuf);
+      if ((size - nl + tl) > max_size) return false;
       if (tl != nl) memmove(data + i + tl, data + i + nl, size - (i + nl));
       memcpy(data + i, tbuf, tl);
       *size_io = size - nl + tl;
       return true;
     }
+    pos = i + 1u;
   }
   return false;
 }
@@ -1307,7 +1386,7 @@ static bool try_cmp_i2s(uint8_t *data, size_t *size_io, size_t max_size, uint64_
   size_t size = *size_io;
   if (!g_cmp_count || !size) return false;
   bool recent = (rng_next(s) & 1u) != 0;
-  size_t limit = g_cmp_count < 16u ? g_cmp_count : 16u;
+  size_t limit = g_cmp_count < 8u ? g_cmp_count : 8u;
   size_t rand_start = rng_bound(s, g_cmp_count);
   for (size_t attempt = 0; attempt < limit; ++attempt) {
     size_t idx;
@@ -1363,7 +1442,7 @@ static bool try_mem_i2s(uint8_t *data, size_t *size_io, size_t max_size, uint64_
   size_t size = *size_io;
   if (g_mem_count > 0 && size > 0) {
     bool recent = (rng_next(s) & 1u) != 0;
-    size_t limit = g_mem_count < 16u ? g_mem_count : 16u;
+    size_t limit = g_mem_count < 8u ? g_mem_count : 8u;
     size_t rand_start = rng_bound(s, g_mem_count);
     for (size_t attempt = 0; attempt < limit; ++attempt) {
       size_t idx;
@@ -1382,11 +1461,16 @@ static bool try_mem_i2s(uint8_t *data, size_t *size_io, size_t max_size, uint64_
       bool swap = (rng_next(s) & 1u) != 0;
       const uint8_t *needle = swap ? e->s2 : e->s1;
       const uint8_t *repl = swap ? e->s1 : e->s2;
-      for (size_t i = 0; i + e->len <= size; ++i) {
-        if (memcmp(data + i, needle, e->len) == 0) {
-          memcpy(data + i, repl, e->len);
+      uint8_t n0 = needle[0];
+      size_t pos = 0;
+      while (pos + e->len <= size) {
+        uint8_t *hit = memchr(data + pos, n0, (size - e->len) - pos + 1u);
+        if (!hit) break;
+        if (e->len == 1u || memcmp(hit + 1u, needle + 1u, e->len - 1u) == 0) {
+          memcpy(hit, repl, e->len);
           return true;
         }
+        pos = (size_t)(hit - data) + 1u;
       }
     }
   }
@@ -1459,9 +1543,9 @@ static size_t tf_default_mutate(uint8_t *data, size_t size, size_t max_size, uin
     return size;
   }
 
-  unsigned steps = 1u + (unsigned)(rng_next(s) % 4u);
+  unsigned steps = 1u + (unsigned)(rng_next(s) & 3u);
   for (unsigned step = 0; step < steps; ++step) {
-    unsigned op = (unsigned)(rng_next(s) % 13u);
+    unsigned op = (unsigned)rng_bound(s, 13u);
     if (op == 0 || op == 11) {
       if ((g_mem_count > 0 || g_autodict_len > 0) && (rng_next(s) & 1u)) {
         if (try_mem_i2s(data, &size, max_size, s)) continue;
@@ -1482,7 +1566,7 @@ static size_t tf_default_mutate(uint8_t *data, size_t size, size_t max_size, uin
       }
       case 3: { /* arithmetic +-1..35 */
         size_t pos = rng_bound(s, size);
-        int delta = 1 + (int)(rng_next(s) % 35u);
+        int delta = 1 + (int)rng_bound(s, 35u);
         if (rng_next(s) & 1u) delta = -delta;
         data[pos] = (uint8_t)((int)data[pos] + delta);
         break;
@@ -1507,7 +1591,7 @@ static size_t tf_default_mutate(uint8_t *data, size_t size, size_t max_size, uin
         break;
       }
       case 6: { /* interesting 8/16/32 */
-        unsigned w = (unsigned)(rng_next(s) % 3u);
+        unsigned w = (unsigned)rng_bound(s, 3u);
         if (w == 0 || size < 2) {
           size_t pos = rng_bound(s, size);
           data[pos] = (uint8_t)interesting8[rng_bound(s, sizeof interesting8 / sizeof interesting8[0])];
@@ -1579,11 +1663,18 @@ static size_t tf_default_mutate(uint8_t *data, size_t size, size_t max_size, uin
         }
         break;
       }
-      case 10: { /* splice with another corpus entry */
+      case 10: { /* splice with another corpus entry (reuses g_splice_buf, zero malloc/free) */
         if (g_corpus_len > 1) {
           const corpus_entry *other = &g_corpus[rng_bound(s, g_corpus_len)];
           if (other->size > 0) {
-            uint8_t *tmp = malloc(max_size);
+            uint8_t *tmp = NULL;
+            bool owned = false;
+            if (g_splice_buf && max_size <= g_splice_cap) {
+              tmp = g_splice_buf;
+            } else {
+              tmp = malloc(max_size);
+              owned = true;
+            }
             if (tmp) {
               size_t n = LLVMFuzzerCustomCrossOver(data, size, other->data, other->size, tmp, max_size,
                                                    (unsigned int)rng_next(s));
@@ -1591,7 +1682,7 @@ static size_t tf_default_mutate(uint8_t *data, size_t size, size_t max_size, uin
                 memcpy(data, tmp, n);
                 size = n;
               }
-              free(tmp);
+              if (owned) free(tmp);
             }
           }
         }
@@ -1822,6 +1913,22 @@ static bool try_structure_mutate(uint8_t *data, size_t *size_io, size_t max_size
   return false;
 }
 
+static uint32_t compute_entry_rarity(const corpus_entry *ce) {
+  if (g_edge_freq && ce->num_rare_edges > 0) {
+    uint32_t r = 16u;
+    for (uint8_t ei = 0; ei < ce->num_rare_edges; ++ei) {
+      uint32_t eidx = ce->rare_edges[ei];
+      if (eidx < g_global_cov_cap) {
+        uint16_t f = g_edge_freq[eidx];
+        if (f > 0) r += 512u / (uint32_t)f;
+      }
+    }
+    return r;
+  }
+  uint64_t w = ce->weight ? ce->weight : 1u;
+  return w > UINT32_MAX / 16u ? UINT32_MAX : (uint32_t)(w * 16u);
+}
+
 static bool corpus_add_mem(const uint8_t *data, size_t size, uint64_t weight) {
   if (g_corpus_len >= TF_MAX_CORPUS) return false;
   if (g_corpus_len == g_corpus_cap) {
@@ -1834,12 +1941,14 @@ static bool corpus_add_mem(const uint8_t *data, size_t size, uint64_t weight) {
   uint8_t *copy = malloc(size ? size : 1u);
   if (!copy) return false;
   if (size) memcpy(copy, data, size);
-  g_corpus[g_corpus_len].data = copy;
-  g_corpus[g_corpus_len].size = size;
-  g_corpus[g_corpus_len].weight = weight ? weight : 1u;
-  g_corpus[g_corpus_len].exec_count = 0;
-  g_corpus[g_corpus_len].num_rare_edges = g_last_rare_count;
-  for (uint8_t i = 0; i < g_last_rare_count; ++i) g_corpus[g_corpus_len].rare_edges[i] = g_last_rare_edges[i];
+  corpus_entry *ce = &g_corpus[g_corpus_len];
+  ce->data = copy;
+  ce->size = size;
+  ce->weight = weight ? weight : 1u;
+  ce->exec_count = 0;
+  ce->num_rare_edges = g_last_rare_count;
+  for (uint8_t i = 0; i < g_last_rare_count; ++i) ce->rare_edges[i] = g_last_rare_edges[i];
+  ce->cached_rarity = compute_entry_rarity(ce);
   ++g_corpus_len;
   token_harvest(data, size);
   return true;
@@ -1984,8 +2093,8 @@ static bool load_dict(const char *path) {
 static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, bool commit_cov,
                            uint64_t *out_gained) {
   if (size > g_cfg.max_len) size = g_cfg.max_len;
-  /* Save exact copy for signal-safe artifact writing */
-  if (size) memcpy(g_cur_input, data, size);
+  /* Caller's `data` stays alive & untouched while target runs on `exact` -> zero extra memcpy! */
+  g_cur_input = data;
   g_cur_size = size;
 
   /* Place input right before PROT_NONE guard page (zero malloc/free, hardware 1-byte OOB detection). */
@@ -1996,6 +2105,7 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
   } else {
     exact = size ? malloc(size) : malloc(1u);
     if (!exact) {
+      g_cur_input = NULL;
       *out_gained = 0;
       return false;
     }
@@ -2017,11 +2127,12 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
   }
   int ret = LLVMFuzzerTestOneInput(exact, size);
   if (g_watchdog_active) {
-    atomic_store_explicit(&g_in_target_atomic, false, memory_order_release);
+    atomic_store_explicit(&g_in_target_atomic, false, memory_order_relaxed);
   } else if (g_cfg.timeout_sec > 0) {
     alarm(0);
   }
   g_in_target = 0;
+  g_cur_input = NULL;
   g_trace_cmps = false;
   g_vp_enabled = false;
   if (used_malloc) free(exact);
@@ -2843,9 +2954,11 @@ static void cleanup_state(void) {
   free(g_edge_freq);
   if (g_shared_cov && !g_is_child) munmap(g_shared_cov, g_shared_cov_len);
   if (g_shared_stats && !g_is_child) munmap(g_shared_stats, sizeof *g_shared_stats);
-  free(g_cur_input);
   g_cur_input = NULL;
   g_cur_size = 0;
+  free(g_splice_buf);
+  g_splice_buf = NULL;
+  g_splice_cap = 0;
   free_guard_buffer();
   free(g_cfg.positionals);
 }
@@ -2891,8 +3004,9 @@ int main(int argc, char **argv) {
   }
   g_rng = g_cfg.seed;
 
-  g_cur_input = malloc(g_cfg.max_len ? g_cfg.max_len : 1u);
-  if (!g_cur_input) {
+  g_splice_cap = g_cfg.max_len ? g_cfg.max_len : 1u;
+  g_splice_buf = malloc(g_splice_cap);
+  if (!g_splice_buf) {
     write_summary_safe("error", TF_EXIT_CONFIG, 0);
     cleanup_state();
     return TF_EXIT_CONFIG;
@@ -3203,10 +3317,11 @@ worker_entry:
       }
     }
 
-    /* Dynamic Entropic-inspired 4-way tournament: recompute energy from live g_edge_freq[] */
+    /* Dynamic Entropic-inspired 4-way tournament: integer cross-multiplication (zero float div in hot loop) */
     size_t best_idx = rng_bound(&g_rng, g_corpus_len);
     if (g_corpus_len > 1) {
-      double best_score = -1.0;
+      uint64_t best_num = 0;
+      uint64_t best_den = 1;
       for (int k = 0; k < 4; ++k) {
         size_t cand_idx;
         if (k == 0) cand_idx = best_idx;
@@ -3214,21 +3329,15 @@ worker_entry:
           cand_idx = g_corpus_len - 1u - rng_bound(&g_rng, g_corpus_len < 8u ? g_corpus_len : 8u);
         else
           cand_idx = rng_bound(&g_rng, g_corpus_len);
-        const corpus_entry *ce = &g_corpus[cand_idx];
-        double dyn_rarity = 1.0;
-        if (g_edge_freq && ce->num_rare_edges > 0) {
-          for (uint8_t ei = 0; ei < ce->num_rare_edges; ++ei) {
-            uint32_t eidx = ce->rare_edges[ei];
-            if (eidx < g_global_cov_cap && g_edge_freq[eidx] > 0) {
-              dyn_rarity += 32.0 / (double)g_edge_freq[eidx];
-            }
-          }
-        } else {
-          dyn_rarity = (double)ce->weight;
+        corpus_entry *ce = &g_corpus[cand_idx];
+        if ((ce->exec_count & 63u) == 0 && ce->exec_count > 0) {
+          ce->cached_rarity = compute_entry_rarity(ce);
         }
-        double sc = dyn_rarity / ((1.0 + (double)ce->exec_count / 16.0) * (8.0 + (double)ce->size));
-        if (sc > best_score) {
-          best_score = sc;
+        uint64_t num = ce->cached_rarity ? (uint64_t)ce->cached_rarity : 16u;
+        uint64_t den = (16u + (ce->exec_count >> 2)) * (8u + (uint64_t)ce->size);
+        if (k == 0 || (unsigned __int128)num * best_den > (unsigned __int128)best_num * den) {
+          best_num = num;
+          best_den = den;
           best_idx = cand_idx;
         }
       }
