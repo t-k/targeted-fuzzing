@@ -1,0 +1,1506 @@
+/*
+ * libtf_fuzzer: libFuzzer互換のスタンドアロンファザーエンジン
+ *
+ * 既存の LLVMFuzzerTestOneInput / LLVMFuzzerInitialize / LLVMFuzzerCustomMutator /
+ * LLVMFuzzerMutate と -fsanitize=fuzzer-no-link のカバレッジコールバックを受け、
+ * カバレッジ誘導・CmpTrace(I2S)ミューテーション・コーパス管理・クラッシュ成果物保存・
+ * 単調時計ナノ秒計測・構造化終了記録を提供する。
+ */
+#define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+
+#include "tf_fuzzer.h"
+
+#include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+enum {
+  TF_MAX_REGIONS = 4096,
+  TF_MAX_CORPUS = 65536,
+  TF_MAX_INPUT_LIMIT = 1024 * 1024,
+  TF_DEFAULT_MAX_LEN = 4096,
+  TF_CMP_RING = 256,
+  TF_DICT_MAX = 1024,
+  TF_DICT_ENTRY_MAX = 128,
+  TF_EXIT_OK = 0,
+  TF_EXIT_CONFIG = 2,
+  TF_EXIT_CRASH = 77,
+  TF_EXIT_INTERRUPT = 130,
+};
+
+/* ---------- Weak defaults for optional target hooks ---------- */
+
+static size_t tf_default_mutate(uint8_t *data, size_t size, size_t max_size, uint64_t *rng_state);
+static size_t tf_default_crossover(const uint8_t *d1, size_t s1, const uint8_t *d2, size_t s2,
+                                   uint8_t *out, size_t max_out, uint64_t *rng_state);
+
+static uint64_t g_rng = UINT64_C(0x9e3779b97f4a7c15);
+
+__attribute__((weak)) int LLVMFuzzerInitialize(int *argc, char ***argv) {
+  (void)argc;
+  (void)argv;
+  return 0;
+}
+
+__attribute__((weak)) size_t LLVMFuzzerCustomMutator(uint8_t *Data, size_t Size, size_t MaxSize,
+                                                     unsigned int Seed) {
+  uint64_t local_rng = ((uint64_t)Seed << 32) ^ g_rng ^ UINT64_C(0x517cc1b727220a95);
+  size_t n = tf_default_mutate(Data, Size, MaxSize, &local_rng);
+  g_rng ^= local_rng;
+  return n;
+}
+
+__attribute__((weak)) size_t LLVMFuzzerCustomCrossOver(const uint8_t *Data1, size_t Size1,
+                                                       const uint8_t *Data2, size_t Size2,
+                                                       uint8_t *Out, size_t MaxOutSize,
+                                                       unsigned int Seed) {
+  uint64_t local_rng = ((uint64_t)Seed << 32) ^ g_rng ^ UINT64_C(0x2545f4914f6cdd1d);
+  size_t n = tf_default_crossover(Data1, Size1, Data2, Size2, Out, MaxOutSize, &local_rng);
+  g_rng ^= local_rng;
+  return n;
+}
+
+size_t LLVMFuzzerMutate(uint8_t *Data, size_t Size, size_t MaxSize) {
+  return tf_default_mutate(Data, Size, MaxSize, &g_rng);
+}
+
+/* ---------- Compact SHA-256 (async-signal-safe, no heap/libc calls) ---------- */
+
+static uint32_t rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
+
+static void sha256_bytes(const uint8_t *msg, size_t len, uint8_t out[32]) {
+  static const uint32_t k[64] = {
+      0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u,
+      0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu,
+      0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu,
+      0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau, 0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+      0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu,
+      0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
+      0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u,
+      0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+      0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u,
+      0xc67178f2u};
+  uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                   0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+  uint64_t total_bits = (uint64_t)len * 8u;
+  size_t full_blocks = len / 64u;
+  size_t rem = len % 64u;
+  size_t total_blocks = full_blocks + (rem + 9u <= 64u ? 1u : 2u);
+
+  for (size_t b = 0; b < total_blocks; ++b) {
+    uint8_t blk[64];
+    if (b < full_blocks) {
+      for (size_t i = 0; i < 64u; ++i) blk[i] = msg[b * 64u + i];
+    } else {
+      for (size_t i = 0; i < 64u; ++i) blk[i] = 0;
+      if (b == full_blocks) {
+        for (size_t i = 0; i < rem; ++i) blk[i] = msg[full_blocks * 64u + i];
+        blk[rem] = 0x80u;
+      }
+      if (b + 1u == total_blocks) {
+        for (int i = 0; i < 8; ++i) blk[56 + i] = (uint8_t)(total_bits >> (56 - i * 8));
+      }
+    }
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) {
+      w[i] = ((uint32_t)blk[i * 4] << 24) | ((uint32_t)blk[i * 4 + 1] << 16) |
+             ((uint32_t)blk[i * 4 + 2] << 8) | (uint32_t)blk[i * 4 + 3];
+    }
+    for (int i = 16; i < 64; ++i) {
+      uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h[0], bb = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 64; ++i) {
+      uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+      uint32_t ch = (e & f) ^ ((~e) & g);
+      uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+      uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+      uint32_t maj = (a & bb) ^ (a & c) ^ (bb & c);
+      uint32_t t2 = S0 + maj;
+      hh = g;
+      g = f;
+      f = e;
+      e = d + t1;
+      d = c;
+      c = bb;
+      bb = a;
+      a = t1 + t2;
+    }
+    h[0] += a;
+    h[1] += bb;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+    h[5] += f;
+    h[6] += g;
+    h[7] += hh;
+  }
+  for (int i = 0; i < 8; ++i) {
+    out[i * 4] = (uint8_t)(h[i] >> 24);
+    out[i * 4 + 1] = (uint8_t)(h[i] >> 16);
+    out[i * 4 + 2] = (uint8_t)(h[i] >> 8);
+    out[i * 4 + 3] = (uint8_t)(h[i]);
+  }
+}
+
+static void hex16_of_sha256(const uint8_t *data, size_t size, char out[17]) {
+  static const char hex[] = "0123456789abcdef";
+  uint8_t digest[32];
+  sha256_bytes(data, size, digest);
+  for (int i = 0; i < 8; ++i) {
+    out[i * 2] = hex[digest[i] >> 4];
+    out[i * 2 + 1] = hex[digest[i] & 0x0fu];
+  }
+  out[16] = '\0';
+}
+
+/* ---------- Monotonic clock ---------- */
+
+static uint64_t monotonic_ns(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+/* ---------- SanitizerCoverage state ---------- */
+
+typedef struct {
+  uint8_t *start;
+  size_t len;
+} cov_region;
+
+static cov_region g_regions[TF_MAX_REGIONS];
+static size_t g_num_regions = 0;
+static size_t g_total_counters = 0;
+static uint8_t *g_global_cov = NULL;
+static size_t g_global_cov_cap = 0;
+static uint64_t g_total_features = 0;
+
+typedef struct {
+  uint64_t a;
+  uint64_t b;
+  uint8_t width;
+} cmp_entry;
+
+static cmp_entry g_cmp_ring[TF_CMP_RING];
+static size_t g_cmp_head = 0;
+static size_t g_cmp_count = 0;
+static bool g_trace_cmps = false;
+
+/* Single-threaded fuzz target assumption: CmpTrace ring is updated without locks. */
+static void record_cmp(uint64_t a, uint64_t b, uint8_t width) {
+  if (!g_trace_cmps || a == b) return;
+  g_cmp_ring[g_cmp_head].a = a;
+  g_cmp_ring[g_cmp_head].b = b;
+  g_cmp_ring[g_cmp_head].width = width;
+  g_cmp_head = (g_cmp_head + 1u) % TF_CMP_RING;
+  if (g_cmp_count < TF_CMP_RING) ++g_cmp_count;
+}
+
+void __sanitizer_cov_8bit_counters_init(uint8_t *start, uint8_t *stop) {
+  if (!start || !stop || stop <= start) return;
+  if (g_num_regions >= TF_MAX_REGIONS) return;
+  size_t len = (size_t)(stop - start);
+  g_regions[g_num_regions].start = start;
+  g_regions[g_num_regions].len = len;
+  ++g_num_regions;
+  g_total_counters += len;
+}
+
+void __sanitizer_cov_pcs_init(const uintptr_t *pcs_beg, const uintptr_t *pcs_end) {
+  (void)pcs_beg;
+  (void)pcs_end;
+}
+
+void __sanitizer_cov_trace_cmp1(uint8_t Arg1, uint8_t Arg2) { record_cmp(Arg1, Arg2, 1); }
+void __sanitizer_cov_trace_cmp2(uint16_t Arg1, uint16_t Arg2) { record_cmp(Arg1, Arg2, 2); }
+void __sanitizer_cov_trace_cmp4(uint32_t Arg1, uint32_t Arg2) { record_cmp(Arg1, Arg2, 4); }
+void __sanitizer_cov_trace_cmp8(uint64_t Arg1, uint64_t Arg2) { record_cmp(Arg1, Arg2, 8); }
+/* LLVM SanitizerCoverage calls trace_const_cmp(ConstArg, VariableArg), so swap to (var, const). */
+void __sanitizer_cov_trace_const_cmp1(uint8_t Arg1, uint8_t Arg2) { record_cmp(Arg2, Arg1, 1); }
+void __sanitizer_cov_trace_const_cmp2(uint16_t Arg1, uint16_t Arg2) { record_cmp(Arg2, Arg1, 2); }
+void __sanitizer_cov_trace_const_cmp4(uint32_t Arg1, uint32_t Arg2) { record_cmp(Arg2, Arg1, 4); }
+void __sanitizer_cov_trace_const_cmp8(uint64_t Arg1, uint64_t Arg2) { record_cmp(Arg2, Arg1, 8); }
+
+void __sanitizer_cov_trace_switch(uint64_t Val, uint64_t *Cases) {
+  if (!g_trace_cmps || !Cases) return;
+  uint64_t n = Cases[0];
+  uint64_t bits = Cases[1];
+  uint8_t w = (bits <= 8) ? 1 : (bits <= 16) ? 2 : (bits <= 32) ? 4 : 8;
+  uint64_t limit = n < 16 ? n : 16;
+  for (uint64_t i = 0; i < limit; ++i) record_cmp(Val, Cases[2 + i], w);
+}
+
+void __sanitizer_cov_trace_div4(uint32_t Val) { record_cmp(Val, 0, 4); }
+void __sanitizer_cov_trace_div8(uint64_t Val) { record_cmp(Val, 0, 8); }
+void __sanitizer_cov_trace_gep(uintptr_t Idx) { (void)Idx; }
+void __sanitizer_cov_trace_pc_indir(uintptr_t Callee) { (void)Callee; }
+
+static uint8_t bucket_bit(uint8_t count) {
+  if (count == 0) return 0;
+  if (count == 1) return 1u << 0;
+  if (count == 2) return 1u << 1;
+  if (count == 3) return 1u << 2;
+  if (count < 8) return 1u << 3;
+  if (count < 16) return 1u << 4;
+  if (count < 32) return 1u << 5;
+  if (count < 128) return 1u << 6;
+  return 1u << 7;
+}
+
+static bool ensure_global_cov(void) {
+  if (g_total_counters <= g_global_cov_cap) return true;
+  uint8_t *grown = realloc(g_global_cov, g_total_counters);
+  if (!grown) return false;
+  memset(grown + g_global_cov_cap, 0, g_total_counters - g_global_cov_cap);
+  g_global_cov = grown;
+  g_global_cov_cap = g_total_counters;
+  return true;
+}
+
+static void clear_counters(void) {
+  for (size_t r = 0; r < g_num_regions; ++r) {
+    memset(g_regions[r].start, 0, g_regions[r].len);
+  }
+}
+
+static uint64_t merge_coverage(void) {
+  if (!ensure_global_cov()) return 0;
+  uint64_t gained = 0;
+  size_t offset = 0;
+  for (size_t r = 0; r < g_num_regions; ++r) {
+    const uint8_t *c = g_regions[r].start;
+    size_t len = g_regions[r].len;
+    for (size_t i = 0; i < len; ++i) {
+      if (c[i]) {
+        uint8_t bit = bucket_bit(c[i]);
+        if (!(g_global_cov[offset + i] & bit)) {
+          g_global_cov[offset + i] |= bit;
+          ++gained;
+        }
+      }
+    }
+    offset += len;
+  }
+  g_total_features += gained;
+  return gained;
+}
+
+/* ---------- Configuration & global runtime state (signal-accessible) ---------- */
+
+typedef struct {
+  int64_t runs;
+  uint64_t max_total_time;
+  size_t max_len;
+  uint64_t seed;
+  unsigned timeout_sec;
+  uint64_t rss_limit_mb;
+  bool seed_set;
+  bool print_final_stats;
+  bool only_ascii;
+  bool use_value_profile;
+  bool show_help;
+  const char *artifact_prefix;
+  const char *exact_artifact_path;
+  const char *dict_path;
+  const char *summary_path;
+  const char **positionals;
+  size_t num_positionals;
+} fuzzer_config;
+
+static fuzzer_config g_cfg;
+
+typedef struct {
+  uint8_t *data;
+  size_t size;
+  uint64_t weight;
+} corpus_entry;
+
+static corpus_entry *g_corpus = NULL;
+static size_t g_corpus_len = 0;
+static size_t g_corpus_cap = 0;
+
+typedef struct {
+  uint8_t bytes[TF_DICT_ENTRY_MAX];
+  size_t len;
+} dict_entry;
+
+static dict_entry g_dict[TF_DICT_MAX];
+static size_t g_dict_len = 0;
+
+/* Signal-safe execution state */
+static uint8_t *g_cur_input = NULL;
+static volatile size_t g_cur_size = 0;
+static volatile sig_atomic_t g_in_target = 0;
+static volatile sig_atomic_t g_interrupted = 0;
+static volatile sig_atomic_t g_interrupt_sig = 0;
+static volatile sig_atomic_t g_crash_handled = 0;
+static uint64_t g_start_ns = 0;
+static uint64_t g_init_ns = 0;
+static volatile uint64_t g_execs = 0;
+static volatile uint64_t g_cached_rss_kb = 0;
+static char g_saved_artifact[4096];
+
+/* ---------- Async-signal-safe helpers ---------- */
+
+static void write_all_fd(int fd, const char *buf, size_t len) {
+  while (len > 0) {
+    ssize_t w = write(fd, buf, len);
+    if (w <= 0) break;
+    buf += (size_t)w;
+    len -= (size_t)w;
+  }
+}
+
+static bool append_str_checked(char *dst, size_t *pos, size_t cap, const char *s) {
+  while (*s) {
+    if (*pos + 1 >= cap) return false;
+    dst[(*pos)++] = *s++;
+  }
+  dst[*pos] = '\0';
+  return true;
+}
+
+static bool append_u64_checked(char *dst, size_t *pos, size_t cap, uint64_t v) {
+  char tmp[32];
+  size_t n = 0;
+  do {
+    tmp[n++] = (char)('0' + (v % 10u));
+    v /= 10u;
+  } while (v && n < sizeof tmp);
+  while (n > 0) {
+    if (*pos + 1 >= cap) return false;
+    dst[(*pos)++] = tmp[--n];
+  }
+  dst[*pos] = '\0';
+  return true;
+}
+
+static bool append_json_escaped_checked(char *dst, size_t *pos, size_t cap, const char *s) {
+  static const char hex[] = "0123456789abcdef";
+  while (*s) {
+    unsigned char ch = (unsigned char)*s++;
+    if (ch == '"' || ch == '\\') {
+      if (*pos + 2 >= cap) return false;
+      dst[(*pos)++] = '\\';
+      dst[(*pos)++] = (char)ch;
+    } else if (ch < 0x20u || ch == 0x7fu) {
+      if (*pos + 6 >= cap) return false;
+      dst[(*pos)++] = '\\';
+      dst[(*pos)++] = 'u';
+      dst[(*pos)++] = '0';
+      dst[(*pos)++] = '0';
+      dst[(*pos)++] = hex[ch >> 4];
+      dst[(*pos)++] = hex[ch & 0x0fu];
+    } else {
+      /* Preserve ASCII and UTF-8 bytes verbatim */
+      if (*pos + 1 >= cap) return false;
+      dst[(*pos)++] = (char)ch;
+    }
+  }
+  dst[*pos] = '\0';
+  return true;
+}
+
+static uint64_t update_rss_kb(void) {
+  struct rusage ru;
+  if (getrusage(RUSAGE_SELF, &ru) != 0) return g_cached_rss_kb;
+#ifdef __APPLE__
+  g_cached_rss_kb = (uint64_t)ru.ru_maxrss / 1024u;
+#else
+  g_cached_rss_kb = (uint64_t)ru.ru_maxrss;
+#endif
+  return g_cached_rss_kb;
+}
+
+/* Async-signal-safe summary writer: never overwrites existing files or follows symlinks. */
+static bool write_summary_safe(const char *status, int exit_code, int sig) {
+  if (!g_cfg.summary_path || !g_cfg.summary_path[0]) return true;
+  uint64_t now = monotonic_ns();
+  uint64_t elapsed = now >= g_start_ns ? (now - g_start_ns) : 0;
+  char buf[8192];
+  size_t p = 0;
+  buf[0] = '\0';
+  bool ok = true;
+  ok = ok && append_str_checked(buf, &p, sizeof buf, "{\"status\":\"");
+  ok = ok && append_str_checked(buf, &p, sizeof buf, status);
+  ok = ok && append_str_checked(buf, &p, sizeof buf, "\",\"exit_code\":");
+  ok = ok && append_u64_checked(buf, &p, sizeof buf, (uint64_t)(exit_code < 0 ? 0 : exit_code));
+  ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"signal\":");
+  ok = ok && append_u64_checked(buf, &p, sizeof buf, (uint64_t)(sig < 0 ? 0 : sig));
+  ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"elapsed_ns\":");
+  ok = ok && append_u64_checked(buf, &p, sizeof buf, elapsed);
+  ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"init_ns\":");
+  ok = ok && append_u64_checked(buf, &p, sizeof buf, g_init_ns);
+  ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"execs\":");
+  ok = ok && append_u64_checked(buf, &p, sizeof buf, g_execs);
+  ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"corpus_size\":");
+  ok = ok && append_u64_checked(buf, &p, sizeof buf, g_corpus_len);
+  ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"features\":");
+  ok = ok && append_u64_checked(buf, &p, sizeof buf, g_total_features);
+  ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"seed\":");
+  ok = ok && append_u64_checked(buf, &p, sizeof buf, g_cfg.seed);
+  ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"max_rss_kb\":");
+  ok = ok && append_u64_checked(buf, &p, sizeof buf, g_cached_rss_kb);
+  ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"artifact_path\":\"");
+  ok = ok && append_json_escaped_checked(buf, &p, sizeof buf, g_saved_artifact);
+  ok = ok && append_str_checked(buf, &p, sizeof buf, "\"}\n");
+  if (!ok) return false;
+
+  int fd = open(g_cfg.summary_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+  if (fd < 0) return false;
+  size_t rem = p;
+  const char *src = buf;
+  while (rem > 0) {
+    ssize_t w = write(fd, src, rem);
+    if (w <= 0) {
+      ok = false;
+      break;
+    }
+    src += (size_t)w;
+    rem -= (size_t)w;
+  }
+  if (close(fd) != 0) ok = false;
+  if (!ok) unlink(g_cfg.summary_path);
+  return ok;
+}
+
+static bool save_artifact_safe(const char *kind) {
+  if (!g_in_target || !g_cur_input) return false;
+  char path[4096];
+  size_t p = 0;
+  path[0] = '\0';
+  bool ok = true;
+  if (g_cfg.exact_artifact_path && g_cfg.exact_artifact_path[0]) {
+    ok = append_str_checked(path, &p, sizeof path, g_cfg.exact_artifact_path);
+  } else {
+    char hex[17];
+    hex16_of_sha256(g_cur_input, g_cur_size, hex);
+    const char *prefix = (g_cfg.artifact_prefix && g_cfg.artifact_prefix[0]) ? g_cfg.artifact_prefix : "./";
+    ok = ok && append_str_checked(path, &p, sizeof path, prefix);
+    ok = ok && append_str_checked(path, &p, sizeof path, kind);
+    ok = ok && append_str_checked(path, &p, sizeof path, "-");
+    ok = ok && append_str_checked(path, &p, sizeof path, hex);
+  }
+  if (!ok || p >= sizeof g_saved_artifact) return false;
+
+  /* 既存ファイル・シンボリックリンクを上書きしないため O_EXCL | O_NOFOLLOW を使用 */
+  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+  if (fd < 0) return false;
+  size_t rem = g_cur_size;
+  const uint8_t *src = g_cur_input;
+  while (rem > 0) {
+    ssize_t w = write(fd, src, rem);
+    if (w <= 0) {
+      ok = false;
+      break;
+    }
+    src += (size_t)w;
+    rem -= (size_t)w;
+  }
+  if (close(fd) != 0) ok = false;
+  if (!ok) {
+    unlink(path);
+    return false;
+  }
+  for (size_t i = 0; i <= p; ++i) g_saved_artifact[i] = path[i];
+  return true;
+}
+
+static void handle_crash_signal(int sig) {
+  if (g_crash_handled) _exit(TF_EXIT_CRASH);
+  g_crash_handled = 1;
+  alarm(0);
+  const char *kind = (sig == SIGALRM) ? "timeout" : "crash";
+  bool saved = save_artifact_safe(kind);
+  char msg[512];
+  size_t p = 0;
+  msg[0] = '\0';
+  append_str_checked(msg, &p, sizeof msg, "TF_FUZZER: ");
+  append_str_checked(msg, &p, sizeof msg, kind);
+  append_str_checked(msg, &p, sizeof msg, " (signal=");
+  append_u64_checked(msg, &p, sizeof msg, (uint64_t)sig);
+  append_str_checked(msg, &p, sizeof msg, ", execs=");
+  append_u64_checked(msg, &p, sizeof msg, g_execs);
+  if (saved) {
+    append_str_checked(msg, &p, sizeof msg, ", artifact=");
+    append_str_checked(msg, &p, sizeof msg, g_saved_artifact);
+  }
+  append_str_checked(msg, &p, sizeof msg, ")\n");
+  write_all_fd(STDERR_FILENO, msg, p);
+  write_summary_safe(kind, TF_EXIT_CRASH, sig);
+  _exit(TF_EXIT_CRASH);
+}
+
+static void handle_interrupt_signal(int sig) {
+  g_interrupt_sig = sig;
+  g_interrupted = 1;
+}
+
+static void handle_asan_death(void) {
+  if (g_crash_handled) return;
+  g_crash_handled = 1;
+  alarm(0);
+  bool saved = save_artifact_safe("crash");
+  char msg[512];
+  size_t p = 0;
+  msg[0] = '\0';
+  append_str_checked(msg, &p, sizeof msg, "TF_FUZZER: sanitizer crash (execs=");
+  append_u64_checked(msg, &p, sizeof msg, g_execs);
+  if (saved) {
+    append_str_checked(msg, &p, sizeof msg, ", artifact=");
+    append_str_checked(msg, &p, sizeof msg, g_saved_artifact);
+  }
+  append_str_checked(msg, &p, sizeof msg, ")\n");
+  write_all_fd(STDERR_FILENO, msg, p);
+  write_summary_safe("crash", TF_EXIT_CRASH, SIGABRT);
+  _exit(TF_EXIT_CRASH);
+}
+
+static void install_signal_handlers(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = handle_crash_signal;
+  sigfillset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  sigaction(SIGABRT, &sa, NULL);
+  sigaction(SIGSEGV, &sa, NULL);
+  sigaction(SIGBUS, &sa, NULL);
+  sigaction(SIGILL, &sa, NULL);
+  sigaction(SIGFPE, &sa, NULL);
+  sigaction(SIGTRAP, &sa, NULL);
+  sigaction(SIGALRM, &sa, NULL);
+
+  struct sigaction si;
+  memset(&si, 0, sizeof si);
+  si.sa_handler = handle_interrupt_signal;
+  sigfillset(&si.sa_mask);
+  si.sa_flags = 0;
+  sigaction(SIGINT, &si, NULL);
+  sigaction(SIGTERM, &si, NULL);
+
+  /* Register ASan death callback dynamically so static libtf_fuzzer.a works with ASan targets. */
+  typedef void (*set_death_cb_fn)(void (*)(void));
+  void *sym = dlsym(RTLD_DEFAULT, "__sanitizer_set_death_callback");
+  if (sym) {
+    set_death_cb_fn fn;
+    memcpy(&fn, &sym, sizeof fn);
+    fn(handle_asan_death);
+  }
+}
+
+static void uninstall_signal_handlers(void) {
+  signal(SIGABRT, SIG_DFL);
+  signal(SIGSEGV, SIG_DFL);
+  signal(SIGBUS, SIG_DFL);
+  signal(SIGILL, SIG_DFL);
+  signal(SIGFPE, SIG_DFL);
+  signal(SIGTRAP, SIG_DFL);
+  signal(SIGALRM, SIG_DFL);
+  signal(SIGINT, SIG_DFL);
+  signal(SIGTERM, SIG_DFL);
+}
+
+/* ---------- PRNG & Mutator ---------- */
+
+static uint64_t rng_next(uint64_t *s) {
+  uint64_t x = *s;
+  if (!x) x = UINT64_C(0x9e3779b97f4a7c15);
+  x ^= x >> 12;
+  x ^= x << 25;
+  x ^= x >> 27;
+  *s = x;
+  return x * UINT64_C(0x2545f4914f6cdd1d);
+}
+
+static size_t rng_bound(uint64_t *s, size_t n) { return n ? (size_t)(rng_next(s) % n) : 0; }
+
+static uint8_t to_printable_ascii(uint8_t b) {
+  if ((b >= 0x20u && b <= 0x7eu) || b == '\t' || b == '\n') return b;
+  return (uint8_t)(0x20u + (b % 95u));
+}
+
+static void enforce_ascii(uint8_t *data, size_t size) {
+  for (size_t i = 0; i < size; ++i) data[i] = to_printable_ascii(data[i]);
+}
+
+static void encode_le(uint64_t v, uint8_t width, uint8_t out[8]) {
+  for (uint8_t i = 0; i < width; ++i) out[i] = (uint8_t)(v >> (i * 8u));
+}
+
+static void encode_be(uint64_t v, uint8_t width, uint8_t out[8]) {
+  for (uint8_t i = 0; i < width; ++i) out[width - 1u - i] = (uint8_t)(v >> (i * 8u));
+}
+
+static bool try_cmp_i2s_width(uint8_t *data, size_t size, uint64_t needle_val, uint64_t target,
+                              uint8_t width, bool be) {
+  if (width == 0 || width > size) return false;
+  uint8_t needle[8], repl[8];
+  if (be) {
+    encode_be(needle_val, width, needle);
+    encode_be(target, width, repl);
+  } else {
+    encode_le(needle_val, width, needle);
+    encode_le(target, width, repl);
+  }
+  for (size_t i = 0; i + width <= size; ++i) {
+    if (memcmp(data + i, needle, width) == 0) {
+      memcpy(data + i, repl, width);
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool try_cmp_i2s(uint8_t *data, size_t size, uint64_t *s) {
+  if (!g_cmp_count || !size) return false;
+  bool recent = (rng_next(s) & 1u) != 0;
+  size_t limit = g_cmp_count < 16u ? g_cmp_count : 16u;
+  size_t rand_start = rng_bound(s, g_cmp_count);
+  for (size_t attempt = 0; attempt < limit; ++attempt) {
+    size_t idx;
+    if (recent) {
+      if (g_cmp_count < TF_CMP_RING) {
+        if (attempt >= g_cmp_head) break;
+        idx = g_cmp_head - 1u - attempt;
+      } else {
+        idx = (g_cmp_head + TF_CMP_RING - 1u - attempt) % TF_CMP_RING;
+      }
+    } else {
+      idx = (rand_start + attempt) % g_cmp_count;
+    }
+    const cmp_entry *e = &g_cmp_ring[idx];
+    uint64_t target = e->b;
+    uint64_t mode = rng_next(s) % 4u;
+    if (mode == 1) target = e->b - 1u;
+    else if (mode == 2) target = e->b + 1u;
+    else if (mode == 3) target = e->a;
+
+    uint64_t needle_val = (mode == 3) ? e->b : e->a;
+    bool be = (rng_next(s) & 1u) != 0;
+    if (try_cmp_i2s_width(data, size, needle_val, target, e->width, be)) return true;
+    /* Cの整数拡張で1バイト・2バイト比較が4バイト比較として記録される場合に対応する */
+    if (e->width > 1 && needle_val <= 0xffu && target <= 0xffu) {
+      if (try_cmp_i2s_width(data, size, needle_val, target, 1, false)) return true;
+    }
+    if (e->width > 2 && needle_val <= 0xffffu && target <= 0xffffu) {
+      if (try_cmp_i2s_width(data, size, needle_val, target, 2, be)) return true;
+    }
+  }
+  return false;
+}
+
+static size_t tf_default_crossover(const uint8_t *d1, size_t s1, const uint8_t *d2, size_t s2,
+                                   uint8_t *out, size_t max_out, uint64_t *s) {
+  if (!max_out) return 0;
+  if (!s1 && !s2) return 0;
+  if (!s1) {
+    size_t n = s2 < max_out ? s2 : max_out;
+    memcpy(out, d2, n);
+    return n;
+  }
+  if (!s2) {
+    size_t n = s1 < max_out ? s1 : max_out;
+    memcpy(out, d1, n);
+    return n;
+  }
+  size_t cut1 = rng_bound(s, s1 + 1);
+  size_t cut2 = rng_bound(s, s2);
+  size_t tail2 = s2 - cut2;
+  if (cut1 > max_out) cut1 = max_out;
+  if (cut1 + tail2 > max_out) tail2 = max_out - cut1;
+  memcpy(out, d1, cut1);
+  if (tail2) memcpy(out + cut1, d2 + cut2, tail2);
+  return cut1 + tail2;
+}
+
+static size_t tf_default_mutate(uint8_t *data, size_t size, size_t max_size, uint64_t *s) {
+  if (!max_size) return 0;
+  if (size > max_size) size = max_size;
+
+  static const int8_t interesting8[] = {-128, -1, 0, 1, 16, 32, 64, 100, 127};
+  static const int16_t interesting16[] = {-32768, -129, 128, 255, 256, 512, 1000, 1024, 4096, 32767};
+  static const int32_t interesting32[] = {-2147483648, -100663046, -32769, 32768, 65535, 65536, 100663045, 2147483647};
+
+  if (size == 0) {
+    size_t lim = max_size < 16u ? max_size : 16u;
+    size = 1u + rng_bound(s, lim);
+    for (size_t i = 0; i < size; ++i) data[i] = (uint8_t)rng_next(s);
+    if (g_cfg.only_ascii) enforce_ascii(data, size);
+    return size;
+  }
+
+  unsigned steps = 1u + (unsigned)(rng_next(s) % 4u);
+  for (unsigned step = 0; step < steps; ++step) {
+    unsigned op = (unsigned)(rng_next(s) % 12u);
+    if ((op == 0 || op == 11) && g_cmp_count > 0 && try_cmp_i2s(data, size, s)) {
+      continue;
+    }
+    switch (op) {
+      case 0:
+      case 1: { /* bit flip */
+        size_t pos = rng_bound(s, size);
+        data[pos] ^= (uint8_t)(1u << (rng_next(s) & 7u));
+        break;
+      }
+      case 2: { /* byte replace */
+        size_t pos = rng_bound(s, size);
+        data[pos] = (uint8_t)rng_next(s);
+        break;
+      }
+      case 3: { /* arithmetic +-1..35 */
+        size_t pos = rng_bound(s, size);
+        int delta = 1 + (int)(rng_next(s) % 35u);
+        if (rng_next(s) & 1u) delta = -delta;
+        data[pos] = (uint8_t)((int)data[pos] + delta);
+        break;
+      }
+      case 4: { /* insert byte */
+        if (size < max_size) {
+          size_t pos = rng_bound(s, size + 1);
+          memmove(data + pos + 1, data + pos, size - pos);
+          data[pos] = (uint8_t)rng_next(s);
+          ++size;
+        }
+        break;
+      }
+      case 5: { /* erase byte(s) */
+        if (size > 1) {
+          size_t pos = rng_bound(s, size);
+          size_t del = 1u + rng_bound(s, (size - pos < 8u ? size - pos : 8u));
+          if (del >= size) del = size - 1u;
+          memmove(data + pos, data + pos + del, size - pos - del);
+          size -= del;
+        }
+        break;
+      }
+      case 6: { /* interesting 8/16/32 */
+        unsigned w = (unsigned)(rng_next(s) % 3u);
+        if (w == 0 || size < 2) {
+          size_t pos = rng_bound(s, size);
+          data[pos] = (uint8_t)interesting8[rng_bound(s, sizeof interesting8 / sizeof interesting8[0])];
+        } else if (w == 1 || size < 4) {
+          size_t pos = rng_bound(s, size - 1u);
+          uint16_t v = (uint16_t)interesting16[rng_bound(s, sizeof interesting16 / sizeof interesting16[0])];
+          data[pos] = (uint8_t)v;
+          data[pos + 1] = (uint8_t)(v >> 8);
+        } else {
+          size_t pos = rng_bound(s, size - 3u);
+          uint32_t v = (uint32_t)interesting32[rng_bound(s, sizeof interesting32 / sizeof interesting32[0])];
+          memcpy(data + pos, &v, 4);
+        }
+        break;
+      }
+      case 7: { /* copy part */
+        if (size >= 2) {
+          size_t src = rng_bound(s, size);
+          size_t len = 1u + rng_bound(s, (size - src < 16u ? size - src : 16u));
+          if (size + len <= max_size && (rng_next(s) & 1u)) {
+            size_t dst = rng_bound(s, size + 1u);
+            memmove(data + dst + len, data + dst, size - dst);
+            memmove(data + dst, data + (src >= dst ? src + len : src), len);
+            size += len;
+          } else if (len <= size) {
+            size_t dst = rng_bound(s, size - len + 1u);
+            memmove(data + dst, data + src, len);
+          }
+        }
+        break;
+      }
+      case 8: { /* insert repeated byte */
+        if (size < max_size) {
+          size_t avail = max_size - size;
+          size_t rep = 1u + rng_bound(s, avail < 16u ? avail : 16u);
+          size_t pos = rng_bound(s, size + 1u);
+          memmove(data + pos + rep, data + pos, size - pos);
+          memset(data + pos, (int)(rng_next(s) & 0xffu), rep);
+          size += rep;
+        }
+        break;
+      }
+      case 9: { /* dictionary insert/overwrite */
+        if (g_dict_len > 0) {
+          const dict_entry *de = &g_dict[rng_bound(s, g_dict_len)];
+          if (de->len > 0 && de->len <= max_size) {
+            if (size + de->len <= max_size && (rng_next(s) & 1u)) {
+              size_t pos = rng_bound(s, size + 1u);
+              memmove(data + pos + de->len, data + pos, size - pos);
+              memcpy(data + pos, de->bytes, de->len);
+              size += de->len;
+            } else if (de->len <= size) {
+              size_t pos = rng_bound(s, size - de->len + 1u);
+              memcpy(data + pos, de->bytes, de->len);
+            }
+          }
+        }
+        break;
+      }
+      case 10: { /* splice with another corpus entry */
+        if (g_corpus_len > 1) {
+          const corpus_entry *other = &g_corpus[rng_bound(s, g_corpus_len)];
+          if (other->size > 0) {
+            uint8_t *tmp = malloc(max_size);
+            if (tmp) {
+              size_t n = LLVMFuzzerCustomCrossOver(data, size, other->data, other->size, tmp, max_size,
+                                                   (unsigned int)rng_next(s));
+              if (n > 0 && n <= max_size) {
+                memcpy(data, tmp, n);
+                size = n;
+              }
+              free(tmp);
+            }
+          }
+        }
+        break;
+      }
+      default: { /* cmp value injection directly into buffer */
+        if (g_cmp_count > 0) {
+          const cmp_entry *e = &g_cmp_ring[rng_bound(s, g_cmp_count)];
+          uint64_t val = (rng_next(s) & 1u) ? e->b : e->a;
+          uint8_t enc[8];
+          if (rng_next(s) & 1u) encode_be(val, e->width, enc);
+          else encode_le(val, e->width, enc);
+          if (e->width <= size) {
+            size_t pos = rng_bound(s, size - e->width + 1u);
+            memcpy(data + pos, enc, e->width);
+          } else if (size + e->width <= max_size) {
+            memcpy(data + size, enc, e->width);
+            size += e->width;
+          }
+        }
+        break;
+      }
+    }
+  }
+  if (g_cfg.only_ascii) enforce_ascii(data, size);
+  return size;
+}
+
+/* ---------- Corpus & dictionary I/O ---------- */
+
+static bool corpus_add_mem(const uint8_t *data, size_t size, uint64_t weight) {
+  if (g_corpus_len >= TF_MAX_CORPUS) return false;
+  if (g_corpus_len == g_corpus_cap) {
+    size_t ncap = g_corpus_cap ? g_corpus_cap * 2u : 64u;
+    corpus_entry *grown = realloc(g_corpus, ncap * sizeof *grown);
+    if (!grown) return false;
+    g_corpus = grown;
+    g_corpus_cap = ncap;
+  }
+  uint8_t *copy = malloc(size ? size : 1u);
+  if (!copy) return false;
+  if (size) memcpy(copy, data, size);
+  g_corpus[g_corpus_len].data = copy;
+  g_corpus[g_corpus_len].size = size;
+  g_corpus[g_corpus_len].weight = weight ? weight : 1u;
+  ++g_corpus_len;
+  return true;
+}
+
+static void corpus_save_new_file(const char *dir, const uint8_t *data, size_t size) {
+  if (!dir || !dir[0]) return;
+  char hex[17];
+  hex16_of_sha256(data, size, hex);
+  char path[4096];
+  int n = snprintf(path, sizeof path, "%s/%s", dir, hex);
+  if (n <= 0 || (size_t)n >= sizeof path) return;
+  /* 既存ファイル・シンボリックリンクは上書きしない */
+  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+  if (fd < 0) return;
+  size_t rem = size;
+  const uint8_t *src = data;
+  bool ok = true;
+  while (rem > 0) {
+    ssize_t w = write(fd, src, rem);
+    if (w <= 0) {
+      ok = false;
+      break;
+    }
+    src += (size_t)w;
+    rem -= (size_t)w;
+  }
+  if (close(fd) != 0 || !ok) unlink(path);
+}
+
+static bool read_fd_bounded(int fd, size_t max_len, uint8_t **out_data, size_t *out_size) {
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  uint8_t *buf = malloc(max_len ? max_len : 1u);
+  if (!buf) return false;
+  size_t total = 0;
+  while (total < max_len) {
+    ssize_t r = read(fd, buf + total, max_len - total);
+    if (r == 0) break;
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      free(buf);
+      return false;
+    }
+    total += (size_t)r;
+  }
+  *out_data = buf;
+  *out_size = total;
+  return true;
+}
+
+static bool read_file_bounded(const char *path, size_t max_len, uint8_t **out_data, size_t *out_size) {
+  int fd = open(path, O_RDONLY | O_NONBLOCK);
+  if (fd < 0) return false;
+  bool ok = read_fd_bounded(fd, max_len, out_data, out_size);
+  close(fd);
+  return ok;
+}
+
+static bool load_dict(const char *path) {
+  FILE *f = fopen(path, "r");
+  if (!f) {
+    fprintf(stderr, "TF_FUZZER: cannot open dictionary: %s\n", path);
+    return false;
+  }
+  char line[1024];
+  while (fgets(line, sizeof line, f) && g_dict_len < TF_DICT_MAX) {
+    char *p = line;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p == '\0' || *p == '\n' || *p == '#') continue;
+    char *q = strchr(p, '"');
+    if (!q) continue;
+    ++q;
+    dict_entry *de = &g_dict[g_dict_len];
+    de->len = 0;
+    while (*q && *q != '"' && de->len < TF_DICT_ENTRY_MAX) {
+      if (*q == '\\' && q[1] == 'x' && q[2] && q[3]) {
+        char hx[3] = {q[2], q[3], '\0'};
+        char *end = NULL;
+        unsigned long v = strtoul(hx, &end, 16);
+        if (end == hx + 2) {
+          de->bytes[de->len++] = (uint8_t)v;
+          q += 4;
+          continue;
+        }
+      } else if (*q == '\\' && q[1]) {
+        ++q;
+      }
+      de->bytes[de->len++] = (uint8_t)*q++;
+    }
+    if (de->len > 0) ++g_dict_len;
+  }
+  fclose(f);
+  return true;
+}
+
+/* ---------- Execute one input ---------- */
+
+static bool execute_one(const uint8_t *data, size_t size, bool track_cmp, uint64_t *out_gained) {
+  if (size > g_cfg.max_len) size = g_cfg.max_len;
+  /* Save exact copy for signal-safe artifact writing */
+  if (size) memcpy(g_cur_input, data, size);
+  g_cur_size = size;
+
+  /* Allocate exact-sized buffer for target so ASan catches 1-byte OOB reads past size */
+  uint8_t *exact = size ? malloc(size) : malloc(1u);
+  if (!exact) {
+    *out_gained = 0;
+    return false;
+  }
+  if (size) memcpy(exact, data, size);
+
+  clear_counters();
+  g_trace_cmps = track_cmp;
+  ++g_execs;
+  g_in_target = 1;
+  if (g_cfg.timeout_sec > 0) alarm(g_cfg.timeout_sec);
+  int ret = LLVMFuzzerTestOneInput(exact, size);
+  if (g_cfg.timeout_sec > 0) alarm(0);
+  g_in_target = 0;
+  g_trace_cmps = false;
+  free(exact);
+
+  if (ret == -1) {
+    /* libFuzzer contract: return -1 rejects this input from being added to corpus */
+    *out_gained = 0;
+    return true;
+  }
+  *out_gained = merge_coverage();
+  return true;
+}
+
+/* ---------- Strict CLI parsing (never silently ignore unknown flags) ---------- */
+
+static bool parse_u64(const char *s, uint64_t max_val, uint64_t *out) {
+  if (!s || *s < '0' || *s > '9') return false;
+  char *end = NULL;
+  errno = 0;
+  unsigned long long v = strtoull(s, &end, 10);
+  if (errno || !end || *end != '\0' || (uint64_t)v > max_val) return false;
+  *out = (uint64_t)v;
+  return true;
+}
+
+static bool parse_i64(const char *s, int64_t *out) {
+  if (!s || (*s != '-' && (*s < '0' || *s > '9'))) return false;
+  if (*s == '-' && (s[1] < '0' || s[1] > '9')) return false;
+  char *end = NULL;
+  errno = 0;
+  long long v = strtoll(s, &end, 10);
+  if (errno || !end || *end != '\0') return false;
+  *out = (int64_t)v;
+  return true;
+}
+
+static bool parse_bool_flag(const char *s, bool *out) {
+  if (strcmp(s, "0") == 0) {
+    *out = false;
+    return true;
+  }
+  if (strcmp(s, "1") == 0) {
+    *out = true;
+    return true;
+  }
+  return false;
+}
+
+static void print_help(const char *prog) {
+  fprintf(stderr,
+          "Usage: %s [options] [corpus_dir ... | input_file ...]\n"
+          "Supported libFuzzer-compatible options:\n"
+          "  -runs=N                 Max fuzzing runs (-1=unlimited, 0=seeds only)\n"
+          "  -max_total_time=N       Max wall-clock seconds (0=unlimited)\n"
+          "  -max_len=N              Max input length in bytes (1..%d, default %d)\n"
+          "  -seed=N                 PRNG seed\n"
+          "  -timeout=N              Per-input timeout in seconds (0=disable, default 1200)\n"
+          "  -rss_limit_mb=N         RSS limit in MiB (0=disable, default 2048)\n"
+          "  -artifact_prefix=PATH   Prefix for crash/timeout files (default ./)\n"
+          "  -exact_artifact_path=P  Exact output path for crash/timeout artifact\n"
+          "  -print_final_stats=0|1  Print summary stats on exit\n"
+          "  -only_ascii=0|1         Restrict generated inputs to printable ASCII\n"
+          "  -use_value_profile=0|1  Enable CmpTrace I2S feedback\n"
+          "  -dict=PATH              Load libFuzzer dictionary file\n"
+          "  -tf_summary=PATH        Write structured JSON run summary (O_EXCL, or env TF_SUMMARY_PATH)\n"
+          "  -help=1                 Show this help\n"
+          "Unknown options are rejected with exit code %d.\n",
+          prog, TF_MAX_INPUT_LIMIT, TF_DEFAULT_MAX_LEN, TF_EXIT_CONFIG);
+}
+
+static bool parse_args(int argc, char **argv) {
+  memset(&g_cfg, 0, sizeof g_cfg);
+  g_cfg.runs = -1;
+  g_cfg.max_total_time = 0;
+  g_cfg.max_len = TF_DEFAULT_MAX_LEN;
+  g_cfg.timeout_sec = 1200;
+  g_cfg.rss_limit_mb = 2048;
+  g_cfg.use_value_profile = true;
+  g_cfg.artifact_prefix = "./";
+  g_cfg.summary_path = getenv("TF_SUMMARY_PATH");
+
+  g_cfg.positionals = calloc((size_t)(argc > 0 ? argc : 1), sizeof(const char *));
+  if (!g_cfg.positionals) return false;
+
+  bool end_of_flags = false;
+  for (int i = 1; i < argc; ++i) {
+    const char *arg = argv[i];
+    if (!end_of_flags && strcmp(arg, "--") == 0) {
+      end_of_flags = true;
+      continue;
+    }
+    if (!end_of_flags && arg[0] == '-') {
+      const char *eq = strchr(arg, '=');
+      if (strcmp(arg, "-help") == 0 || strcmp(arg, "--help") == 0) {
+        g_cfg.show_help = true;
+        continue;
+      }
+      if (!eq) {
+        fprintf(stderr, "TF_FUZZER: unsupported or malformed option: %s\n", arg);
+        return false;
+      }
+      size_t klen = (size_t)(eq - (arg + 1));
+      const char *key = arg + 1;
+      const char *val = eq + 1;
+      if (klen == 4 && memcmp(key, "runs", 4) == 0) {
+        if (!parse_i64(val, &g_cfg.runs) || g_cfg.runs < -1) {
+          fprintf(stderr, "TF_FUZZER: invalid -runs: %s\n", val);
+          return false;
+        }
+      } else if (klen == 14 && memcmp(key, "max_total_time", 14) == 0) {
+        if (!parse_u64(val, UINT64_MAX / UINT64_C(1000000000), &g_cfg.max_total_time)) {
+          fprintf(stderr, "TF_FUZZER: invalid -max_total_time: %s\n", val);
+          return false;
+        }
+      } else if (klen == 7 && memcmp(key, "max_len", 7) == 0) {
+        uint64_t ml = 0;
+        if (!parse_u64(val, TF_MAX_INPUT_LIMIT, &ml) || ml == 0) {
+          fprintf(stderr, "TF_FUZZER: invalid -max_len: %s\n", val);
+          return false;
+        }
+        g_cfg.max_len = (size_t)ml;
+      } else if (klen == 4 && memcmp(key, "seed", 4) == 0) {
+        if (!parse_u64(val, UINT64_MAX, &g_cfg.seed)) {
+          fprintf(stderr, "TF_FUZZER: invalid -seed: %s\n", val);
+          return false;
+        }
+        g_cfg.seed_set = true;
+      } else if (klen == 7 && memcmp(key, "timeout", 7) == 0) {
+        uint64_t t = 0;
+        if (!parse_u64(val, 86400u, &t)) {
+          fprintf(stderr, "TF_FUZZER: invalid -timeout: %s\n", val);
+          return false;
+        }
+        g_cfg.timeout_sec = (unsigned)t;
+      } else if (klen == 12 && memcmp(key, "rss_limit_mb", 12) == 0) {
+        if (!parse_u64(val, 1024u * 1024u, &g_cfg.rss_limit_mb)) {
+          fprintf(stderr, "TF_FUZZER: invalid -rss_limit_mb: %s\n", val);
+          return false;
+        }
+      } else if (klen == 15 && memcmp(key, "artifact_prefix", 15) == 0) {
+        g_cfg.artifact_prefix = val;
+      } else if (klen == 19 && memcmp(key, "exact_artifact_path", 19) == 0) {
+        g_cfg.exact_artifact_path = val;
+      } else if (klen == 17 && memcmp(key, "print_final_stats", 17) == 0) {
+        if (!parse_bool_flag(val, &g_cfg.print_final_stats)) {
+          fprintf(stderr, "TF_FUZZER: invalid -print_final_stats: %s\n", val);
+          return false;
+        }
+      } else if (klen == 10 && memcmp(key, "only_ascii", 10) == 0) {
+        if (!parse_bool_flag(val, &g_cfg.only_ascii)) {
+          fprintf(stderr, "TF_FUZZER: invalid -only_ascii: %s\n", val);
+          return false;
+        }
+      } else if (klen == 17 && memcmp(key, "use_value_profile", 17) == 0) {
+        if (!parse_bool_flag(val, &g_cfg.use_value_profile)) {
+          fprintf(stderr, "TF_FUZZER: invalid -use_value_profile: %s\n", val);
+          return false;
+        }
+      } else if (klen == 4 && memcmp(key, "dict", 4) == 0) {
+        g_cfg.dict_path = val;
+      } else if (klen == 10 && memcmp(key, "tf_summary", 10) == 0) {
+        g_cfg.summary_path = val;
+      } else if (klen == 4 && memcmp(key, "help", 4) == 0) {
+        if (!parse_bool_flag(val, &g_cfg.show_help)) {
+          fprintf(stderr, "TF_FUZZER: invalid -help: %s\n", val);
+          return false;
+        }
+      } else {
+        fprintf(stderr, "TF_FUZZER: unsupported option: %s\n", arg);
+        return false;
+      }
+    } else {
+      g_cfg.positionals[g_cfg.num_positionals++] = arg;
+    }
+  }
+  return true;
+}
+
+static bool is_dir_path(const char *path) {
+  struct stat st;
+  return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool is_reg_path(const char *path) {
+  struct stat st;
+  return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static int cmp_str_ptr(const void *a, const void *b) {
+  const char *sa = *(const char *const *)a;
+  const char *sb = *(const char *const *)b;
+  return strcmp(sa, sb);
+}
+
+static bool load_corpus_dir(const char *dir, uint64_t deadline_ns) {
+  DIR *dp = opendir(dir);
+  if (!dp) {
+    fprintf(stderr, "TF_FUZZER: cannot open corpus dir: %s\n", dir);
+    return false;
+  }
+  int dfd = dirfd(dp);
+  char **names = NULL;
+  size_t count = 0, cap = 0;
+  struct dirent *de;
+  while ((de = readdir(dp)) != NULL) {
+    if (de->d_name[0] == '.') continue;
+    if (count == cap) {
+      size_t ncap = cap ? cap * 2u : 64u;
+      char **grown = realloc(names, ncap * sizeof *grown);
+      if (!grown) {
+        closedir(dp);
+        for (size_t i = 0; i < count; ++i) free(names[i]);
+        free(names);
+        return false;
+      }
+      names = grown;
+      cap = ncap;
+    }
+    size_t nlen = strlen(de->d_name);
+    names[count] = malloc(nlen + 1u);
+    if (!names[count]) {
+      closedir(dp);
+      for (size_t i = 0; i < count; ++i) free(names[i]);
+      free(names);
+      return false;
+    }
+    memcpy(names[count], de->d_name, nlen + 1u);
+    ++count;
+  }
+  if (count > 1) qsort(names, count, sizeof *names, cmp_str_ptr);
+
+  for (size_t i = 0; i < count && !g_interrupted; ++i) {
+    if (deadline_ns && monotonic_ns() >= deadline_ns) break;
+    int fd = openat(dfd, names[i], O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd >= 0) {
+      uint8_t *data = NULL;
+      size_t sz = 0;
+      if (read_fd_bounded(fd, g_cfg.max_len, &data, &sz)) {
+        uint64_t gained = 0;
+        if (execute_one(data, sz, g_cfg.use_value_profile, &gained)) {
+          corpus_add_mem(data, sz, gained ? gained + 1u : 1u);
+        }
+        free(data);
+      }
+      close(fd);
+    }
+  }
+  for (size_t i = 0; i < count; ++i) free(names[i]);
+  free(names);
+  closedir(dp);
+  return true;
+}
+
+static void cleanup_state(void) {
+  g_in_target = 0;
+  uninstall_signal_handlers();
+  for (size_t i = 0; i < g_corpus_len; ++i) free(g_corpus[i].data);
+  free(g_corpus);
+  free(g_global_cov);
+  free(g_cur_input);
+  g_cur_input = NULL;
+  g_cur_size = 0;
+  free(g_cfg.positionals);
+}
+
+int main(int argc, char **argv) {
+  g_start_ns = monotonic_ns();
+  update_rss_kb();
+
+  /* libFuzzer contract: invoke LLVMFuzzerInitialize before flag parsing so targets can consume custom args. */
+  int init_argc = argc;
+  char **init_argv = argv;
+  if (LLVMFuzzerInitialize(&init_argc, &init_argv) != 0) {
+    fprintf(stderr, "TF_FUZZER: LLVMFuzzerInitialize returned non-zero\n");
+    return TF_EXIT_CONFIG;
+  }
+  g_init_ns = monotonic_ns() - g_start_ns;
+
+  if (!parse_args(init_argc, init_argv)) {
+    write_summary_safe("error", TF_EXIT_CONFIG, 0);
+    cleanup_state();
+    return TF_EXIT_CONFIG;
+  }
+  if (g_cfg.show_help) {
+    print_help(init_argc > 0 ? init_argv[0] : "tf_fuzzer");
+    cleanup_state();
+    return TF_EXIT_OK;
+  }
+  if (g_cfg.dict_path && !load_dict(g_cfg.dict_path)) {
+    write_summary_safe("error", TF_EXIT_CONFIG, 0);
+    cleanup_state();
+    return TF_EXIT_CONFIG;
+  }
+  if (!g_cfg.seed_set) {
+    g_cfg.seed = monotonic_ns() ^ ((uint64_t)getpid() << 32) ^ UINT64_C(0x9e3779b97f4a7c15);
+    if (!g_cfg.seed) g_cfg.seed = 1u;
+  }
+  g_rng = g_cfg.seed;
+
+  g_cur_input = malloc(g_cfg.max_len ? g_cfg.max_len : 1u);
+  if (!g_cur_input) {
+    write_summary_safe("error", TF_EXIT_CONFIG, 0);
+    cleanup_state();
+    return TF_EXIT_CONFIG;
+  }
+
+  install_signal_handlers();
+
+  fprintf(stderr, "INFO: libtf_fuzzer seed=%" PRIu64 " counters=%zu max_len=%zu\n",
+          g_cfg.seed, g_total_counters, g_cfg.max_len);
+
+  /* Classify positional arguments: single-file replay mode vs corpus directory fuzz mode */
+  bool any_file = false;
+  bool any_dir = false;
+  const char *out_corpus_dir = NULL;
+  for (size_t i = 0; i < g_cfg.num_positionals; ++i) {
+    if (is_dir_path(g_cfg.positionals[i])) {
+      any_dir = true;
+      if (!out_corpus_dir) out_corpus_dir = g_cfg.positionals[i];
+    } else if (is_reg_path(g_cfg.positionals[i])) {
+      any_file = true;
+    } else {
+      fprintf(stderr, "TF_FUZZER: input path not found: %s\n", g_cfg.positionals[i]);
+      write_summary_safe("error", TF_EXIT_CONFIG, 0);
+      cleanup_state();
+      return TF_EXIT_CONFIG;
+    }
+  }
+
+  uint64_t deadline_ns = 0;
+  if (g_cfg.max_total_time) {
+    uint64_t span = g_cfg.max_total_time * UINT64_C(1000000000);
+    deadline_ns = (UINT64_MAX - g_start_ns < span) ? UINT64_MAX : (g_start_ns + span);
+  }
+
+  if (any_file && !any_dir) {
+    /* Replay mode: execute each file once and exit */
+    for (size_t i = 0; i < g_cfg.num_positionals && !g_interrupted; ++i) {
+      uint8_t *data = NULL;
+      size_t sz = 0;
+      if (!read_file_bounded(g_cfg.positionals[i], g_cfg.max_len, &data, &sz)) {
+        fprintf(stderr, "TF_FUZZER: failed to read input: %s\n", g_cfg.positionals[i]);
+        write_summary_safe("error", TF_EXIT_CONFIG, 0);
+        cleanup_state();
+        return TF_EXIT_CONFIG;
+      }
+      uint64_t gained = 0;
+      execute_one(data, sz, false, &gained);
+      free(data);
+    }
+    update_rss_kb();
+    int rc = g_interrupted ? TF_EXIT_INTERRUPT : TF_EXIT_OK;
+    if (!write_summary_safe(g_interrupted ? "interrupted" : "ok", rc, g_interrupted ? g_interrupt_sig : 0)) {
+      fprintf(stderr, "TF_FUZZER: failed to write summary: %s\n", g_cfg.summary_path);
+      rc = TF_EXIT_CONFIG;
+    }
+    if (g_cfg.print_final_stats) {
+      fprintf(stderr, "stat::number_of_executed_units: %" PRIu64 "\n", g_execs);
+      fprintf(stderr, "stat::peak_rss_mb: %" PRIu64 "\n", g_cached_rss_kb / 1024u);
+    }
+    cleanup_state();
+    return rc;
+  }
+
+  /* Corpus loading phase */
+  for (size_t i = 0; i < g_cfg.num_positionals && !g_interrupted; ++i) {
+    if (deadline_ns && monotonic_ns() >= deadline_ns) break;
+    if (is_dir_path(g_cfg.positionals[i])) {
+      if (!load_corpus_dir(g_cfg.positionals[i], deadline_ns)) {
+        write_summary_safe("error", TF_EXIT_CONFIG, 0);
+        cleanup_state();
+        return TF_EXIT_CONFIG;
+      }
+    } else {
+      uint8_t *data = NULL;
+      size_t sz = 0;
+      if (read_file_bounded(g_cfg.positionals[i], g_cfg.max_len, &data, &sz)) {
+        uint64_t gained = 0;
+        if (execute_one(data, sz, g_cfg.use_value_profile, &gained)) {
+          corpus_add_mem(data, sz, gained ? gained + 1u : 1u);
+        }
+        free(data);
+      }
+    }
+  }
+
+  /* If corpus is empty and we are allowed to run, seed with a minimal unit */
+  if (g_corpus_len == 0 && !g_interrupted && (!deadline_ns || monotonic_ns() < deadline_ns)) {
+    uint8_t empty[1] = {'\n'};
+    size_t sz = g_cfg.only_ascii ? 1u : 0u;
+    uint64_t gained = 0;
+    if (execute_one(empty, sz, g_cfg.use_value_profile, &gained)) {
+      corpus_add_mem(empty, sz, gained ? gained + 1u : 1u);
+    }
+  }
+
+  /* Fuzzing loop */
+  uint8_t *work = malloc(g_cfg.max_len ? g_cfg.max_len : 1u);
+  if (!work) {
+    write_summary_safe("error", TF_EXIT_CONFIG, 0);
+    cleanup_state();
+    return TF_EXIT_CONFIG;
+  }
+
+  uint64_t fuzz_runs = 0;
+  bool oom_hit = false;
+
+  while (!g_interrupted) {
+    if (g_cfg.runs >= 0 && fuzz_runs >= (uint64_t)g_cfg.runs) break;
+    if (deadline_ns && monotonic_ns() >= deadline_ns) break;
+    if (g_cfg.rss_limit_mb > 0 && (fuzz_runs & 255u) == 0) {
+      if (update_rss_kb() > g_cfg.rss_limit_mb * 1024u) {
+        oom_hit = true;
+        break;
+      }
+    }
+
+    size_t idx;
+    if (g_corpus_len > 4 && (rng_next(&g_rng) & 1u)) {
+      size_t win = g_corpus_len < 8u ? g_corpus_len : 8u;
+      idx = g_corpus_len - 1u - rng_bound(&g_rng, win);
+    } else {
+      idx = rng_bound(&g_rng, g_corpus_len);
+    }
+    const corpus_entry *base = &g_corpus[idx];
+    size_t sz = base->size <= g_cfg.max_len ? base->size : g_cfg.max_len;
+    if (sz) memcpy(work, base->data, sz);
+
+    unsigned int mseed = (unsigned int)rng_next(&g_rng);
+    size_t nsz = LLVMFuzzerCustomMutator(work, sz, g_cfg.max_len, mseed);
+    if (nsz > g_cfg.max_len) nsz = g_cfg.max_len;
+    if (g_cfg.only_ascii) enforce_ascii(work, nsz);
+
+    uint64_t gained = 0;
+    execute_one(work, nsz, g_cfg.use_value_profile, &gained);
+    ++fuzz_runs;
+
+    if (gained > 0) {
+      corpus_add_mem(work, nsz, gained + 1u);
+      if (out_corpus_dir) corpus_save_new_file(out_corpus_dir, work, nsz);
+    }
+  }
+
+  free(work);
+  update_rss_kb();
+
+  int rc = TF_EXIT_OK;
+  const char *status = "ok";
+  int sig = 0;
+  if (oom_hit) {
+    rc = TF_EXIT_CRASH;
+    status = "oom";
+  } else if (g_interrupted) {
+    rc = TF_EXIT_INTERRUPT;
+    status = "interrupted";
+    sig = g_interrupt_sig;
+  }
+
+  uint64_t elapsed_ns = monotonic_ns() - g_start_ns;
+  double secs = (double)elapsed_ns / 1e9;
+  uint64_t eps = secs > 0.0 ? (uint64_t)((double)g_execs / secs) : g_execs;
+  fprintf(stderr, "DONE  cov: %" PRIu64 " corp: %zu execs: %" PRIu64 " exec/s: %" PRIu64 " time: %.6fs\n",
+          g_total_features, g_corpus_len, g_execs, eps, secs);
+  if (g_cfg.print_final_stats) {
+    fprintf(stderr, "stat::number_of_executed_units: %" PRIu64 "\n", g_execs);
+    fprintf(stderr, "stat::average_exec_per_sec: %" PRIu64 "\n", eps);
+    fprintf(stderr, "stat::peak_rss_mb: %" PRIu64 "\n", g_cached_rss_kb / 1024u);
+  }
+  if (!write_summary_safe(status, rc, sig)) {
+    fprintf(stderr, "TF_FUZZER: failed to write summary: %s\n", g_cfg.summary_path);
+    rc = TF_EXIT_CONFIG;
+  }
+  cleanup_state();
+  return rc;
+}

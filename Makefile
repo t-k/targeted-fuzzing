@@ -5,11 +5,19 @@ RT := build/eval/tmt-c/src/src/runtime
 PLAT := $(shell uname -sm | tr ' ' -)
 INFECT := build/$(PLAT)/test_infect
 FLIP := build/$(PLAT)/test_flip
+LIBFUZZER := build/$(PLAT)/libtf_fuzzer.a
 SAN := -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
-.PHONY: test verify-fstar verify-pict verify-tla stage-tmtc all
+.PHONY: test verify-fstar verify-pict verify-tla stage-tmtc engine all
 
-all: verify-fstar verify-pict verify-tla test
+all: verify-fstar verify-pict verify-tla engine test
+
+engine: $(LIBFUZZER)
+
+$(LIBFUZZER): engine/tf_fuzzer.c engine/tf_fuzzer.h
+	@mkdir -p build/$(PLAT)
+	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -Iengine -c engine/tf_fuzzer.c -o build/$(PLAT)/tf_fuzzer.o
+	ar rcs $@ build/$(PLAT)/tf_fuzzer.o
 
 stage-tmtc:
 	@test -f $(RT)/tmt_c_rt.h || sh eval/stage.sh
@@ -34,6 +42,7 @@ test: $(INFECT) $(FLIP) | stage-tmtc
 	sh test/test_survey_timeout_cap.sh
 	sh test/test_history.sh
 	sh test/test_boundary.sh
+	sh test/test_fuzzer.sh
 
 verify-fstar: stage-tmtc
 	sh fstar/verify.sh
@@ -49,10 +58,13 @@ verify-pict:
 	pict-check test/replacement.pict test/replacement.seed.tsv test/replacement.tsv
 	pict test/boundary.pict /o:3 /e:test/boundary.seed.tsv | cmp -s - test/boundary.tsv || { echo "test/boundary.tsv is stale" >&2; exit 1; }
 	pict-check test/boundary.pict test/boundary.seed.tsv test/boundary.tsv
+	pict test/fuzzer.pict /o:3 /e:test/fuzzer.seed.tsv | cmp -s - test/fuzzer.tsv || { echo "test/fuzzer.tsv is stale" >&2; exit 1; }
+	pict-check test/fuzzer.pict test/fuzzer.seed.tsv test/fuzzer.tsv
 
 # The campaign controller model (docs/design.md 4.8), and broken variants that it must reject.
 verify-tla:
 	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-archive-states Archive.tla -config Archive.cfg | grep -q 'No error has been found'
 	cd tla && tla2tools -workers 4 -metadir $(CURDIR)/build/tla-states TfCampaign.tla -config TfCampaign.cfg | grep -q 'No error has been found'
 	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-boundary-states TfBoundary.tla -config TfBoundary.cfg | grep -q 'No error has been found'
+	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-fuzzer-states TfFuzzer.tla -config TfFuzzer.cfg | grep -q 'No error has been found'
 	sh tla/check-mutants.sh

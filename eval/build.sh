@@ -9,6 +9,7 @@
 #   afl     afl-clang-fast with ASan and UBSan: tf_kill_afl_<h> (AFL++'s libFuzzer driver)
 #   cmplog  afl-clang-fast with AFL_LLVM_CMPLOG=1: tf_kill_cmplog_<h>
 #   boundary  libFuzzerをリンクしない比較境界ランナー: tf_boundary_<h>
+#   tf_engine libtf_fuzzer（libFuzzer互換スタンドアロンエンジン）: tf_kill_engine_<h>
 # Every flavor instruments the same sources in the same order, so site IDs agree across flavors;
 # the script checks this against the lf site table.
 #
@@ -174,6 +175,7 @@ compile_tf() {
 for fl in $FLAVORS; do
   case $fl in
     lf) CC=clang COV="-fsanitize=fuzzer-no-link,address,undefined" ;;
+    tf_engine) CC=clang COV="-fsanitize=fuzzer-no-link,address,undefined" ;;
     boundary) CC=clang COV="-fsanitize=address,undefined" ;;
     afl|cmplog) CC=afl-clang-fast COV="-fsanitize=address,undefined" ;;
     *) echo "unknown flavor $fl" >&2; exit 2 ;;
@@ -216,6 +218,16 @@ for fl in $FLAVORS; do
         clang $BASE -fsanitize=address,undefined -I"$ROOT/harness" -I"$ROOT/runtime" \
           "$ROOT/harness/tf_boundary.c" "$obj/tf_tf_i2s.o" $TF_OBJS $OBSERVE \
           "$obj/harness_$h.o" $EXTRA_OBJS $LIB_OBJS $TF_LDLIBS -o "$TF_OUT/tf_boundary_$h"
+        ;;
+      tf_engine)
+        # shellcheck disable=SC2086
+        clang $BASE -fsanitize=address,undefined -I"$ROOT/engine" -c "$ROOT/engine/tf_fuzzer.c" -o "$obj/tf_fuzzer.o"
+        # shellcheck disable=SC2086
+        clang $BASE -fsanitize=fuzzer-no-link,address,undefined -I"$ROOT/harness" -I"$ROOT/runtime" -I"$ROOT/runtime/generated" \
+          -I"$RT" -c "$ROOT/harness/tf_kill.c" -o "$obj/tf_kill.o"
+        # shellcheck disable=SC2086
+        clang -fsanitize=address,undefined "$obj/tf_fuzzer.o" "$obj/tf_kill.o" "$obj/tf_tf_i2s.o" "$obj/tf_tf_history.o" \
+          $TF_OBJS $OBSERVE "$obj/harness_$h.o" $EXTRA_OBJS $LIB_OBJS $TF_LDLIBS -o "$TF_OUT/tf_kill_engine_$h"
         ;;
       lf)
         # shellcheck disable=SC2086

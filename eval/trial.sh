@@ -14,6 +14,9 @@
 #   afl           AFL++ (afl-fuzz), stopping at the first crash
 #   afl_cmplog    AFL++ with a CmpLog binary (-c)
 #   boundary      比較に現れた値を使って初期シードを編集する独立ランナー
+#   tf_plain      libtf_fuzzerスタンドアロンエンジン（フィードバックなし）
+#   tf_dist       libtf_fuzzer + 距離フィードバック
+#   tf_dist_i2s   libtf_fuzzer + 距離フィードバック + 標的I2Sミューテータ
 #
 # Environment: TRIALS (10), RUNS (2000000), SECS (300), JOBS (nproc), MAX_LEN (8193).
 # Writes results/<target>/<run name>/trials.tsv, one line per trial:
@@ -74,6 +77,8 @@ mkdir -p "\$d"
 start=\$(date +%s)
 art=""
 execs=""
+secs_override=""
+tf_status=""
 failed=0
 case \$v in
   boundary)
@@ -92,6 +97,46 @@ case \$v in
       rc=\$?
       # 予算切れ以外の終了は評価不能としてログを残す。
       if [ "\$rc" -ne 124 ]; then failed=1; fi
+    fi
+    ;;
+  tf_*)
+    case \$v in tf_plain) fb=0 i2s=0 ;; tf_dist) fb=1 i2s=0 ;; tf_dist_i2s) fb=1 i2s=1 ;; esac
+    mkdir -p "\$d/corpus"
+    TF_HISTORY_DIR="\$d" TF_FEEDBACK=\$fb TF_I2S=\$i2s "$OUT/tf_kill_engine_$H" -seed=\$s -runs=$RUNS -max_total_time=$SECS -max_len=$MAX_LEN \\
+      -timeout=10 -rss_limit_mb=2048 -use_value_profile=1 -print_final_stats=1 -artifact_prefix="\$d/" -tf_summary="\$d/summary.json" \\
+      "\$d/corpus" "$D/corpus.\$t" >"\$d/log" 2>&1
+    rc=\$?
+    if [ -f "\$d/summary.json" ]; then
+      eval "\$(python3 - "\$d/summary.json" <<'PY'
+import json, shlex, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    print("tf_status=parse_error")
+    raise SystemExit(0)
+print("tf_status=" + shlex.quote(str(d.get("status", ""))))
+print("execs=" + shlex.quote(str(d.get("execs", ""))))
+print("art=" + shlex.quote(str(d.get("artifact_path", ""))))
+ns = d.get("elapsed_ns")
+if isinstance(ns, int) and ns >= 0:
+    print(f"secs_override={ns / 1e9:.6f}")
+PY
+)"
+      case "\$tf_status:\$rc" in
+        ok:0)
+          if [ -n "\$art" ]; then failed=1; art=""; fi
+          ;;
+        crash:77|timeout:77)
+          if [ -z "\$art" ] || [ ! -f "\$art" ]; then failed=1; art=""; fi
+          ;;
+        *)
+          failed=1
+          art=""
+          ;;
+      esac
+    else
+      failed=1
+      art=""
     fi
     ;;
   lf_*)
@@ -118,6 +163,8 @@ case \$v in
     ;;
 esac
 end=\$(date +%s)
+secs=\$((end - start))
+[ -n "\${secs_override:-}" ] && secs="\$secs_override"
 # A run that ends at once without a finding failed to start: keep its log (build/ does not survive
 # the sandbox).
 if [ "\$failed" -eq 1 ] || { [ "\$v" != boundary ] && [ -z "\$art" ] && [ \$((end - start)) -lt 3 ]; }; then
@@ -182,7 +229,7 @@ rm -f "\$d/history.bin" "\$d"/history-*
 prog=\$(sed -n 's/^TF: runs=[0-9]* reached=\\([0-9]*\\) infected=\\([0-9]*\\) best=\\(-*[0-9]*\\).*/\\1\\t\\2\\t\\3/p' "\$d/log" | tail -n 1)
 best=\$(echo "\$prog" | cut -f3)
 prog=\$(echo "\$prog" | cut -f1,2)
-printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "\$id" "\$v" "\$s" "\$result" "\${execs:-?}" "\${prog:-?	?}" "\$((end - start))" "\$label" "\${best:-?}"
+printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "\$id" "\$v" "\$s" "\$result" "\${execs:-?}" "\${prog:-?	?}" "\$secs" "\$label" "\${best:-?}"
 EOF
 chmod +x "$D/trial.sh"
 

@@ -1,0 +1,8 @@
+Mode: fuzz, replay, seed_only
+Target: ok, crash_cov, crash_now
+Corpus: empty, seeded
+Flag: valid, unknown, only_ascii
+
+IF [Flag] = "unknown" THEN [Mode] = "fuzz" AND [Target] = "ok" AND [Corpus] = "empty";
+IF [Mode] = "replay" THEN [Corpus] = "seeded" AND [Flag] = "valid";
+IF [Mode] = "seed_only" THEN [Flag] = "valid";

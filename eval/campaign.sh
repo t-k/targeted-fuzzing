@@ -47,6 +47,7 @@ case $mode in
     case " ${*:-afl afl_cmplog} " in *" afl "*) flavors="$flavors afl" ;; esac
     case " ${*:-afl afl_cmplog} " in *" afl_cmplog "*) flavors="$flavors cmplog" ;; esac
     case " $* " in *" boundary "*) flavors="$flavors boundary" ;; esac
+    case " $* " in *" tf_plain "*|*" tf_dist "*|*" tf_dist_i2s "*) flavors="$flavors tf_engine" ;; esac
     # shellcheck disable=SC2086
     build "$t" $flavors
     mkdir -p "$ROOT/results/$t/$run"
