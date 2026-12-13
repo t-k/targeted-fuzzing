@@ -389,6 +389,31 @@ class TestCampaignTargeted(unittest.TestCase):
             )
             self.assertEqual(res["killed_count"], 0)
 
+            # Verify _prepare_seed_dir copies kept seeds as REGULAR files (not symlinks!)
+            # so O_NOFOLLOW in libtf_fuzzer loads them, while excluding excluded seeds.
+            work_check = base / "work_check"
+            work_check.mkdir()
+            filtered = ct._prepare_seed_dir(seed_dir, {"good_seed"}, work_check, max_len=4096)
+            self.assertIsNotNone(filtered)
+            self.assertFalse((filtered / "good_seed").exists())
+            kept = filtered / "other_seed"
+            self.assertTrue(kept.is_file())
+            self.assertFalse(kept.is_symlink())
+            self.assertEqual(kept.read_bytes(), b"PLAIN")
+
+            # Also verify kept seed actually triggers site 2 when a DIFFERENT seed is excluded
+            targets_kept = base / "targets_kept.tsv"
+            targets_kept.write_text("m2\t2\t1\t2\t0\tother_seed\tsrc/a.c:1:1 f: x < y\n", encoding="utf-8")
+            res_kept = ct.run_campaign(
+                targets_tsv=targets_kept,
+                binary=str(mock_bin),
+                out_dir=base / "out_kept",
+                total_budget_secs=2.0,
+                mode="baseline",
+                seed_dir=seed_dir,
+            )
+            self.assertEqual(res_kept["killed_count"], 1)
+
             # FIFO inside a directory FD must be rejected without blocking
             fifo_dir = base / "fifo_dir"
             fifo_dir.mkdir()

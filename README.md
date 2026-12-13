@@ -109,7 +109,7 @@ All comparisons below were measured under identical hardware and compiler flags 
   - `tf_plain` (`libtf_fuzzer`): **`36/100`** (worse: `0`)
   - `tf_dist_i2s` (adaptive bandit): **`39/100`** (better: `4`, worse: `0`)
   - Archive: [docs/evidence/archives/2026-12-13-b1-pulsec](docs/evidence/archives/2026-12-13-b1-pulsec)
-- **B2 General Bug-Finding Archive (5 real binaries × 10 trials × 3s)**:
+- **B2 Synthetic Bug-Finding Archive (5 synthetic targets in `eval/bench_targets.c`: magic, memcmp, TLV, checksum, state machine; 10 trials × 3s each)**:
   - `lf_plain` (libFuzzer): `30/50` (4/5 targets)
   - `tf_plain` (`libtf_fuzzer`): **`41/50`** (5/5 targets, mean Vargha-Delaney A12 = `0.894`, worse: `0`)
   - Archive: [docs/evidence/archives/2026-12-13-b2-suite](docs/evidence/archives/2026-12-13-b2-suite)
@@ -133,8 +133,12 @@ On previously unkilled surviving mutants (including all classification, sharing,
 
 ## Verification
 
-- **Z3 SMT equivalence proof** (`verify/z3_simd_cov.py`): proves bit-for-bit equivalence of AArch64 NEON, x86_64 AVX2, and scalar 64-byte Zero-on-Scan plus the coverage bucket LUT directly against `engine/tf_fuzzer.c`.
-- **F\* proofs** (`fstar/TfInfect.fst`, `fstar/TfBandit.fst`): verifies infection-set distance geometry and integer adaptive bandit bounds.
+- **Z3 SMT checks** (`verify/z3_simd_cov.py`):
+  - Parses the 256-entry coverage bucket LUT directly from `engine/tf_fuzzer.c` and proves bit-for-bit equivalence against the bucket specification.
+  - Proves algebraic equivalence of the AArch64 NEON, x86_64 AVX2, and scalar 64-byte all-zero check expressions (model-level; direct LLVM-IR verification via PulseEquiv is planned).
+- **F\* proofs**:
+  - `fstar/TfInfect.fst`: formally verified infection-set distance geometry, extracted directly via KaRaMeL to `runtime/generated/TfInfect.{h,c}`.
+  - `fstar/TfBandit.fst`: formally verified mathematical bounds for the integer adaptive bandit (`harness/tf_bandit.c` is tested against PICT cases in `test/test_bandit.c`).
 - **TLA+ models** (`tla/*.tla`): model-checks `TfFuzzer`, `TfMinimize`, `TfFork`, `TfCampaign`, `TfBoundary`, and `Archive`.
 - **PICT combinatorial suites & CI**: 10 pairwise/3-way PICT models (`test/*.pict`) and GitHub Actions CI across `ubuntu-latest` (x86_64) and `macos-15` (arm64).
 

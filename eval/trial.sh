@@ -74,10 +74,9 @@ export TF_SITE=\$site TF_RULE=\$rule TF_OP=\$op TF_PARAM=\$param
 export ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1:max_malloc_fill_size=1048576 UBSAN_OPTIONS=halt_on_error=1
 d="$D/runs/\$t-\$v-\$s"
 mkdir -p "\$d"
-start=\$(date +%s)
+start=\$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')
 art=""
 execs=""
-secs_override=""
 tf_status=""
 failed=0
 case \$v in
@@ -117,9 +116,6 @@ except Exception:
 print("tf_status=" + shlex.quote(str(d.get("status", ""))))
 print("execs=" + shlex.quote(str(d.get("execs", ""))))
 print("art=" + shlex.quote(str(d.get("artifact_path", ""))))
-ns = d.get("elapsed_ns")
-if isinstance(ns, int) and ns >= 0:
-    print(f"secs_override={ns / 1e9:.6f}")
 PY
 )"
       case "\$tf_status:\$rc" in
@@ -162,12 +158,12 @@ PY
     [ -n "\$execs" ] || execs=\$(sed -n 's/^execs_done *: *//p' "\$d"/afl/*/fuzzer_stats 2>/dev/null | head -n 1)
     ;;
 esac
-end=\$(date +%s)
-secs=\$((end - start))
-[ -n "\${secs_override:-}" ] && secs="\$secs_override"
+end=\$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')
+secs=\$(python3 -c "print(f'{max(0.0, float(\"\$end\") - float(\"\$start\")):.6f}')")
 # A run that ends at once without a finding failed to start: keep its log (build/ does not survive
 # the sandbox).
-if [ "\$failed" -eq 1 ] || { [ "\$v" != boundary ] && [ -z "\$art" ] && [ \$((end - start)) -lt 3 ]; }; then
+fast_fail=\$(python3 -c "print(1 if float(\"\$secs\") < 3.0 else 0)")
+if [ "\$failed" -eq 1 ] || { [ "\$v" != boundary ] && [ -z "\$art" ] && [ "\$fast_fail" -eq 1 ]; }; then
   mkdir -p "$RES/errors"
   tail -n 40 "\$d/log" >"$RES/errors/\$t-\$v-\$s.log"
 fi

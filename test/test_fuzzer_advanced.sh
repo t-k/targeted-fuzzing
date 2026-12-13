@@ -70,4 +70,74 @@ rc=$?
 set -e
 [ "$rc" -eq 77 ] || { echo "FAIL structure mutator: expected rc=77, got $rc"; cat "$W/struct.log"; exit 1; }
 
+# 7. Target calling exit(42) or exit(0) in -fork=2 must exit 77 and save a crash artifact
+cat >"$W/exit42.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  (void)data; (void)size;
+  exit(42);
+}
+EOF
+"$ROOT/bin/tf-cc" -std=c11 -O1 -g -fsanitize=fuzzer "$W/exit42.c" -o "$W/exit42_fuzz"
+mkdir -p "$W/e42_art"
+set +e
+"$W/exit42_fuzz" -fork=2 -runs=1 -artifact_prefix="$W/e42_art/" \
+  -tf_summary="$W/e42.json" >/dev/null 2>"$W/e42.log"
+rc=$?
+set -e
+[ "$rc" -eq 77 ] || { echo "FAIL fork exit(42): expected rc=77, got $rc"; cat "$W/e42.log"; exit 1; }
+[ -n "$(/bin/ls -A "$W/e42_art")" ] || { echo "FAIL fork exit(42): no crash artifact saved"; cat "$W/e42.log"; exit 1; }
+
+cat >"$W/exit0.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  (void)data; (void)size;
+  exit(0);
+}
+EOF
+"$ROOT/bin/tf-cc" -std=c11 -O1 -g -fsanitize=fuzzer "$W/exit0.c" -o "$W/exit0_fuzz"
+mkdir -p "$W/e0_art"
+set +e
+"$W/exit0_fuzz" -fork=2 -runs=1 -artifact_prefix="$W/e0_art/" \
+  -tf_summary="$W/e0.json" >/dev/null 2>"$W/e0.log"
+rc=$?
+set -e
+[ "$rc" -eq 77 ] || { echo "FAIL fork exit(0): expected rc=77, got $rc"; cat "$W/e0.log"; exit 1; }
+[ -n "$(/bin/ls -A "$W/e0_art")" ] || { echo "FAIL fork exit(0): no crash artifact saved"; cat "$W/e0.log"; exit 1; }
+
+# 8. Supervisor-initiated deadline stop on hung worker must NOT be counted as a crash (rc=0, crashes=0)
+cat >"$W/hang.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <unistd.h>
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  (void)data; (void)size;
+  sleep(30);
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -std=c11 -O1 -g -fsanitize=fuzzer "$W/hang.c" -o "$W/hang_fuzz"
+mkdir -p "$W/hang_art"
+"$W/hang_fuzz" -fork=2 -max_total_time=1 -timeout=10 -artifact_prefix="$W/hang_art/" \
+  -tf_summary="$W/hang.json" >/dev/null 2>"$W/hang.log"
+grep -q 'FORK-DONE workers=2 crashes=0 ' "$W/hang.log" || { echo "FAIL fork deadline stop counted as crash"; cat "$W/hang.log"; exit 1; }
+
+# 9. Parent SIGTERM on -fork=2 must exit 130 (interrupted) with crashes=0
+mkdir -p "$W/term_art"
+"$W/hang_fuzz" -fork=2 -max_total_time=30 -timeout=30 -artifact_prefix="$W/term_art/" \
+  -tf_summary="$W/term.json" >/dev/null 2>"$W/term.log" &
+spid=$!
+sleep 1
+kill -TERM "$spid"
+set +e
+wait "$spid"
+rc=$?
+set -e
+[ "$rc" -eq 130 ] || { echo "FAIL fork parent SIGTERM: expected rc=130, got $rc"; cat "$W/term.log"; exit 1; }
+grep -q 'FORK-DONE workers=2 crashes=0 ' "$W/term.log" || { echo "FAIL fork parent SIGTERM counted as crash"; cat "$W/term.log"; exit 1; }
+
 echo "test_fuzzer_advanced: ok"

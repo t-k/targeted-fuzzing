@@ -216,8 +216,10 @@ typedef struct {
   _Atomic uint64_t total_execs;
   _Atomic uint64_t total_features;
   _Atomic uint64_t total_crashes;
+  _Atomic uint32_t worker_clean_exit[256];
 } shared_stats;
 static shared_stats *g_shared_stats = NULL;
+static int g_worker_slot = -1;
 static uint16_t *g_edge_freq = NULL;
 static size_t g_global_cov_cap = 0;
 static uint64_t g_total_features = 0;
@@ -1138,11 +1140,53 @@ static void handle_asan_death(void) {
   }
   append_str_checked(msg, &p, sizeof msg, ")\n");
   write_all_fd(STDERR_FILENO, msg, p);
+  if (g_shared_stats) {
+    atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
+  }
   write_summary_safe("crash", TF_EXIT_CRASH, SIGABRT);
   _exit(TF_EXIT_CRASH);
 }
 
+static void handle_target_atexit(void) {
+  if (!g_in_target) return;
+  if (g_suppress_child_io) _exit(TF_EXIT_CRASH);
+  if (atomic_exchange_explicit(&g_crash_in_progress, true, memory_order_acq_rel)) return;
+  g_crash_handled = 1;
+  g_trace_cmps = false;
+  g_vp_enabled = false;
+  alarm(0);
+  if (g_watchdog_active) {
+    atomic_store_explicit(&g_in_target_atomic, false, memory_order_release);
+  }
+  bool saved = save_artifact_safe("crash");
+  g_in_target = 0;
+  char msg[512];
+  size_t p = 0;
+  msg[0] = '\0';
+  append_str_checked(msg, &p, sizeof msg, "TF_FUZZER: fuzz target exited (execs=");
+  append_u64_checked(msg, &p, sizeof msg, g_execs);
+  if (saved) {
+    append_str_checked(msg, &p, sizeof msg, ", artifact=");
+    append_str_checked(msg, &p, sizeof msg, g_saved_artifact);
+  }
+  append_str_checked(msg, &p, sizeof msg, ")\n");
+  write_all_fd(STDERR_FILENO, msg, p);
+  if (g_shared_stats) {
+    atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
+  }
+  write_summary_safe("crash", TF_EXIT_CRASH, 0);
+  _exit(TF_EXIT_CRASH);
+}
+
+static bool g_atexit_registered = false;
+
 static void install_signal_handlers(void) {
+  if (!g_atexit_registered) {
+    atexit(handle_target_atexit);
+    g_atexit_registered = true;
+  }
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = handle_crash_signal;
@@ -2921,7 +2965,12 @@ int main(int argc, char **argv) {
     atomic_store_explicit(&g_shared_stats->total_crashes, 0, memory_order_relaxed);
 
     pid_t pids[256];
-    for (unsigned i = 0; i < nworkers; ++i) pids[i] = -1;
+    bool stop_requested[256];
+    for (unsigned i = 0; i < nworkers; ++i) {
+      pids[i] = -1;
+      stop_requested[i] = false;
+      atomic_store_explicit(&g_shared_stats->worker_clean_exit[i], 0u, memory_order_relaxed);
+    }
     uint64_t spawn_seq = 0;
     unsigned active = 0;
     bool crash_stop = false;
@@ -2932,10 +2981,13 @@ int main(int argc, char **argv) {
     uint64_t stop_sent_ns = 0;
 
     for (unsigned i = 0; i < nworkers && !g_interrupted; ++i) {
+      atomic_store_explicit(&g_shared_stats->worker_clean_exit[i], 0u, memory_order_relaxed);
+      stop_requested[i] = false;
       fflush(NULL);
       pid_t pid = fork();
       if (pid == 0) {
         g_is_child = 1;
+        g_worker_slot = (int)i;
         g_cfg.fork_workers = 0;
         g_cfg.ignore_crashes = false;
         g_cfg.summary_path = NULL;
@@ -2959,12 +3011,18 @@ int main(int argc, char **argv) {
         if (stop_sent_ns == 0) {
           stop_sent_ns = now;
           for (unsigned i = 0; i < nworkers; ++i) {
-            if (pids[i] > 0) kill(pids[i], SIGTERM);
+            if (pids[i] > 0) {
+              stop_requested[i] = true;
+              kill(pids[i], SIGTERM);
+            }
           }
         } else if (now >= stop_sent_ns && (now - stop_sent_ns) >= UINT64_C(2000000000)) {
           /* Grace period elapsed: force-kill any hung workers so supervisor always terminates. */
           for (unsigned i = 0; i < nworkers; ++i) {
-            if (pids[i] > 0) kill(pids[i], SIGKILL);
+            if (pids[i] > 0) {
+              stop_requested[i] = true;
+              kill(pids[i], SIGKILL);
+            }
           }
         }
       }
@@ -2977,8 +3035,14 @@ int main(int argc, char **argv) {
           reaped_any = true;
           pids[i] = -1;
           --active;
+          bool clean = atomic_load_explicit(&g_shared_stats->worker_clean_exit[i], memory_order_acquire) != 0u;
           bool config_err = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_CONFIG;
-          bool crashed = WIFSIGNALED(wstatus) || (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_CRASH);
+          bool crashed = false;
+          if (!stop_requested[i]) {
+            crashed = WIFSIGNALED(wstatus) ||
+                      (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_CRASH) ||
+                      (!config_err && !clean);
+          }
           if (config_err) {
             infra_error = true;
           } else if (crashed) {
@@ -2988,10 +3052,13 @@ int main(int argc, char **argv) {
               crash_stop = true;
             } else if (!want_stop && respawns < max_respawns) {
               ++respawns;
+              atomic_store_explicit(&g_shared_stats->worker_clean_exit[i], 0u, memory_order_relaxed);
+              stop_requested[i] = false;
               fflush(NULL);
               pid_t npid = fork();
               if (npid == 0) {
                 g_is_child = 1;
+                g_worker_slot = (int)i;
                 g_cfg.fork_workers = 0;
                 g_cfg.ignore_crashes = false;
                 g_cfg.summary_path = NULL;
@@ -3222,6 +3289,9 @@ worker_entry:
   if (!write_summary_safe(status, rc, sig)) {
     fprintf(stderr, "TF_FUZZER: failed to write summary: %s\n", g_cfg.summary_path);
     rc = TF_EXIT_CONFIG;
+  }
+  if (g_shared_stats && g_worker_slot >= 0 && (rc == TF_EXIT_OK || rc == TF_EXIT_INTERRUPT)) {
+    atomic_store_explicit(&g_shared_stats->worker_clean_exit[g_worker_slot], 1u, memory_order_release);
   }
   cleanup_state();
   return rc;

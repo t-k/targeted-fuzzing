@@ -5,6 +5,17 @@ All notable changes to `targeted-fuzzing` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-13
+
+### Fixed
+- **Target `exit()` handling in single-process and `-fork` modes** (`engine/tf_fuzzer.c`): catch unexpected `exit(N)` / `exit(0)` calls inside `LLVMFuzzerTestOneInput` via `atexit` and per-worker clean-exit tracking in shared memory, saving a crash artifact and exiting with `77` instead of silently reporting `0`.
+- **Supervisor-initiated `-fork` stop classification** (`engine/tf_fuzzer.c`): track supervisor-requested worker stops so deadline expiry (`-max_total_time`) and parent `SIGINT`/`SIGTERM` never miscount killed workers as crashes (`0` on deadline, `130` on interrupt, `crashes=0`).
+- **Filtered seed retention in `eval/campaign_targeted.py`**: copy kept seeds as regular files rather than symlinks in `_prepare_seed_dir()` so `libtf_fuzzer`'s `O_NOFOLLOW` loader actually executes kept seeds when any seed is excluded.
+- **Uniform wall-clock timing in `eval/trial.sh`**: measure all variants (libFuzzer, `libtf_fuzzer`, AFL++, boundary) using the same parent-process monotonic clock instead of mixing external integer seconds with internal `elapsed_ns`.
+
+### Changed
+- Clarified `README.md` B2 benchmark wording (`5 synthetic targets` in `eval/bench_targets.c`) and explicit formal verification scope (C-source-linked vs. model-level proofs).
+
 ## [0.1.1] - 2026-12-13
 
 ### Added

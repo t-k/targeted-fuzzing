@@ -232,22 +232,27 @@ def _select_shared_dirs(func_pool: Path, file_pool: Path) -> list[Path]:
     return []
 
 
-def _prepare_seed_dir(seed_dir: Path | None, excluded: set[str], work: Path) -> Path | None:
+def _prepare_seed_dir(seed_dir: Path | None, excluded: set[str], work: Path, max_len: int) -> Path | None:
     if seed_dir is None or not seed_dir.is_dir():
         return None
     if not excluded:
         return seed_dir
     filtered = work / "filtered_seeds"
     filtered.mkdir()
-    for p in seed_dir.iterdir():
-        if p.is_symlink() or not p.is_file():
-            continue
-        if p.name in excluded:
-            continue
-        try:
-            (filtered / p.name).symlink_to(p.resolve())
-        except OSError:
-            pass
+    seed_fd = _open_dir_fd(seed_dir)
+    try:
+        for name in os.listdir(seed_fd):
+            if name in excluded:
+                continue
+            data = _read_bounded_from_dirfd(seed_fd, name, max_len)
+            if data is None:
+                continue
+            try:
+                (filtered / name).write_bytes(data)
+            except OSError:
+                pass
+    finally:
+        os.close(seed_fd)
     return filtered
 
 
@@ -294,7 +299,7 @@ def _run_target_slice(
         corp_fd = _open_dir_fd(out_corp)
         art_fd = _open_dir_fd(art_dir)
         try:
-            eff_seed_dir = _prepare_seed_dir(seed_dir, t.excluded_seeds, work)
+            eff_seed_dir = _prepare_seed_dir(seed_dir, t.excluded_seeds, work, max_len)
 
             cmd = [
                 binary,
