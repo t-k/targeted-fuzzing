@@ -83,7 +83,7 @@ Unknown options are rejected strictly with exit code `2` rather than silently ig
 
 ## Surviving-Mutant Campaign Orchestrator
 
-Given a list of surviving TMT-C mutants (and optional `survey` / `flip` TSVs), `eval/campaign_targeted.py` classifies each target (`unreached`, `infection_limited`, `pattern_limited`, `propagation_limited`), shares newly discovered inputs across targets in the same function/file, enables downstream propagation divergence feedback (`TF_PROP=1`) where appropriate, and allocates a fixed total wall-clock budget across Probe and Exploit phases:
+Given a list of surviving TMT-C mutants (and optional `survey` / `flip` TSVs), `eval/campaign_targeted.py` classifies each target (`unreached`, `infection_limited`, `pattern_limited`, `propagation_limited`), shares newly discovered inputs across targets in the same function/file, runs Stage 1 Probe on the fast path (`TF_PROP=0`) with a deterministic stratified lightweight seed subset (`--probe-seed-limit`, default `64`, `0` for unlimited), enables downstream propagation divergence feedback (`TF_PROP=1`) with the full seed corpus in Stage 2 Exploit only for targets confirmed as infected yet unkilled, and allocates a fixed total wall-clock budget across both phases:
 
 ```sh
 python3 eval/campaign_targeted.py \
@@ -134,7 +134,7 @@ On previously unkilled surviving mutants (including all classification, sharing,
 
 - **`pulsec` compiler (16 `infection` targets, 90s total budget, with `flip` TSV)**: `baseline` `0/16` (81.1s) vs `adaptive` **`2/16`** (89.8s, 0 errors).
 - **`pulsec` compiler (32 `infection` targets, 180s total budget, with `flip` TSV + structure mutator)**: `baseline` `2/32` (157.7s) vs `adaptive` `2/32` (179.7s, 0 errors).
-- **`pulsetok` vocab (24 surviving targets, 120s total budget, without `flip` TSV + structure mutator)**: `baseline` `4/24` (106.1s) vs `adaptive` `3/24` (119.8s, 0 errors). *(Without `flip` data, enabling `TF_PROP=1` during Stage 1 Probe trades raw throughput for propagation tracking on very fast targets.)*
+- **`pulsetok` vocab (24 surviving targets, 120s total budget, without `flip` TSV + structure mutator, measured on v0.1.0)**: `baseline` `4/24` (106.1s) vs `adaptive` `3/24` (119.8s, 0 errors). *(v0.1.6 keeps Stage 1 Probe on the fast path `TF_PROP=0` with `--probe-seed-limit` and defers `TF_PROP=1` to Stage 2 Exploit for confirmed infected survivors.)*
 
 ## Verification
 
@@ -154,7 +154,7 @@ On previously unkilled surviving mutants (including all classification, sharing,
   - `fstar/TfInfect.fst`: formally verified infection-set distance geometry, extracted directly via KaRaMeL to `runtime/generated/TfInfect.{h,c}`.
   - `fstar/TfBandit.fst`: formally verified mathematical bounds for the integer adaptive bandit (`harness/tf_bandit.c` is tested against PICT cases in `test/test_bandit.c`).
 - **TLA+ models** (`tla/*.tla`): model-checks `TfFuzzer`, `TfMinimize`, `TfFork`, `TfCampaign`, `TfBoundary`, and `Archive`.
-- **PICT combinatorial suites & CI**: 10 pairwise/3-way PICT models (`test/*.pict`) and GitHub Actions CI across `ubuntu-latest` (x86_64) and `macos-15` (arm64).
+- **PICT combinatorial suites & CI**: 11 pairwise/3-way PICT models (`test/*.pict`) and GitHub Actions CI across `ubuntu-latest` (x86_64) and `macos-15` (arm64).
 
 ## Build from Source
 

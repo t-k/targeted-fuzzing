@@ -1,49 +1,57 @@
-MutantClass	SharedPool	ProbeOutcome	BudgetMode
-infection_limited	empty	killed_in_probe	normal
-infection_limited	same_func	reached_only	normal
-pattern_limited	same_func	infected_div	normal
-propagation_limited	same_file	stalled	tight
-unreached	same_func	reached_only	normal
-unreached	empty	stalled	tight
-pattern_limited	empty	killed_in_probe	normal
-infection_limited	same_file	infected_div	tight
-propagation_limited	empty	stalled	normal
-infection_limited	empty	reached_only	tight
-infection_limited	same_func	infected_div	tight
-infection_limited	empty	stalled	tight
-infection_limited	same_func	killed_in_probe	normal
-unreached	empty	reached_only	normal
-unreached	same_file	reached_only	tight
-pattern_limited	same_func	reached_only	tight
-propagation_limited	same_file	reached_only	normal
-unreached	same_file	infected_div	normal
-propagation_limited	empty	killed_in_probe	normal
-propagation_limited	empty	infected_div	tight
-propagation_limited	same_file	infected_div	normal
-propagation_limited	same_file	killed_in_probe	normal
-unreached	same_file	killed_in_probe	normal
-pattern_limited	same_func	killed_in_probe	normal
-propagation_limited	same_func	stalled	normal
-propagation_limited	same_func	killed_in_probe	normal
-unreached	same_func	stalled	tight
-unreached	same_func	infected_div	tight
-pattern_limited	same_file	infected_div	tight
-infection_limited	same_file	killed_in_probe	normal
-pattern_limited	same_file	stalled	normal
-pattern_limited	empty	infected_div	normal
-infection_limited	same_file	reached_only	normal
-unreached	same_func	killed_in_probe	normal
-infection_limited	same_file	stalled	normal
-pattern_limited	empty	stalled	tight
-propagation_limited	same_func	reached_only	tight
-infection_limited	empty	infected_div	normal
-propagation_limited	same_func	infected_div	tight
-pattern_limited	same_file	reached_only	normal
-pattern_limited	same_func	stalled	normal
-unreached	empty	infected_div	tight
-pattern_limited	empty	reached_only	tight
-propagation_limited	empty	reached_only	normal
-infection_limited	same_func	stalled	tight
-pattern_limited	same_file	killed_in_probe	normal
-unreached	same_file	stalled	normal
-unreached	empty	killed_in_probe	normal
+MutantClass	SharedPool	ProbeOutcome	BudgetMode	SeedScale
+infection_limited	empty	killed_in_probe	normal	small
+infection_limited	same_func	reached_only	normal	large_no_excl
+pattern_limited	same_func	infected_div	normal	large_no_excl
+pattern_limited	empty	reached_only	normal	large_with_excl
+propagation_limited	same_file	stalled	tight	large_with_excl
+unreached	same_func	reached_only	normal	small
+unreached	empty	stalled	tight	large_no_excl
+infection_limited	same_file	infected_div	tight	small
+propagation_limited	empty	killed_in_probe	normal	large_no_excl
+propagation_limited	same_func	infected_div	normal	large_with_excl
+propagation_limited	same_file	reached_only	tight	large_no_excl
+pattern_limited	same_func	stalled	tight	small
+infection_limited	empty	infected_div	tight	large_with_excl
+propagation_limited	empty	infected_div	tight	small
+pattern_limited	same_file	killed_in_probe	normal	small
+infection_limited	same_file	killed_in_probe	normal	large_with_excl
+infection_limited	same_func	killed_in_probe	normal	large_no_excl
+unreached	same_file	killed_in_probe	normal	large_no_excl
+pattern_limited	empty	killed_in_probe	normal	large_no_excl
+pattern_limited	same_func	killed_in_probe	normal	large_with_excl
+pattern_limited	empty	infected_div	normal	small
+pattern_limited	empty	stalled	normal	large_with_excl
+unreached	empty	killed_in_probe	normal	small
+propagation_limited	same_file	infected_div	normal	large_no_excl
+unreached	same_func	infected_div	tight	small
+infection_limited	same_func	stalled	tight	large_with_excl
+propagation_limited	same_file	killed_in_probe	normal	small
+pattern_limited	same_func	reached_only	tight	large_with_excl
+pattern_limited	empty	reached_only	tight	large_no_excl
+infection_limited	same_file	reached_only	tight	small
+propagation_limited	same_file	reached_only	normal	large_with_excl
+unreached	same_func	stalled	normal	large_no_excl
+infection_limited	same_file	stalled	normal	large_no_excl
+propagation_limited	same_func	stalled	normal	large_no_excl
+propagation_limited	same_func	killed_in_probe	normal	small
+unreached	same_file	stalled	tight	large_with_excl
+pattern_limited	same_file	infected_div	tight	large_with_excl
+unreached	same_func	killed_in_probe	normal	large_with_excl
+unreached	empty	reached_only	tight	large_with_excl
+pattern_limited	empty	reached_only	tight	small
+pattern_limited	same_file	stalled	tight	large_no_excl
+pattern_limited	same_file	reached_only	tight	large_with_excl
+infection_limited	same_func	infected_div	tight	large_no_excl
+propagation_limited	same_func	reached_only	tight	small
+unreached	empty	infected_div	normal	large_with_excl
+unreached	empty	infected_div	normal	large_no_excl
+infection_limited	empty	stalled	normal	small
+infection_limited	empty	reached_only	normal	large_with_excl
+propagation_limited	empty	stalled	normal	small
+infection_limited	empty	infected_div	normal	large_no_excl
+infection_limited	same_func	reached_only	tight	small
+unreached	same_file	stalled	normal	small
+unreached	same_file	reached_only	tight	large_no_excl
+unreached	same_file	infected_div	normal	large_no_excl
+propagation_limited	empty	killed_in_probe	normal	large_with_excl
+propagation_limited	empty	reached_only	normal	small

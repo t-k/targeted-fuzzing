@@ -25,6 +25,7 @@ PROG_RE = re.compile(
 )
 
 SUMMARY_MAX_BYTES = 65536
+DEFAULT_PROBE_SEED_LIMIT = 64
 
 
 @dataclass
@@ -78,16 +79,37 @@ def classify_mutant(
     return "pattern_limited" if infected > 0 else "infection_limited"
 
 
-def strategy_for_class(mutant_class: str) -> tuple[dict[str, str], int]:
-    """状態分類に応じた実行戦略 (env flags, 初期優先度) を返す。"""
+def strategy_for_class(mutant_class: str, stage: str = "exploit") -> tuple[dict[str, str], int]:
+    """状態分類に応じた実行戦略 (env flags, 初期優先度) を返す。
+
+    Stage 1 Probe では全クラスで常に TF_PROP=0（高速パス）とし、
+    スローパスによる初期探索スループット低下を防ぐ。
+    """
+    if stage not in ("probe", "exploit"):
+        raise ValueError(f"unknown stage: {stage}")
     if mutant_class == "infection_limited":
-        return {"TF_FEEDBACK": "1", "TF_I2S": "1", "TF_PROP": "0"}, 100
-    if mutant_class == "pattern_limited":
-        return {"TF_FEEDBACK": "1", "TF_I2S": "1", "TF_PROP": "1"}, 90
-    if mutant_class == "unreached":
-        return {"TF_FEEDBACK": "1", "TF_I2S": "0", "TF_PROP": "0"}, 70
-    # propagation_limited
-    return {"TF_FEEDBACK": "1", "TF_I2S": "1", "TF_PROP": "1"}, 40
+        env, prio = {"TF_FEEDBACK": "1", "TF_I2S": "1", "TF_PROP": "0"}, 100
+    elif mutant_class == "pattern_limited":
+        env, prio = {"TF_FEEDBACK": "1", "TF_I2S": "1", "TF_PROP": "1"}, 90
+    elif mutant_class == "unreached":
+        env, prio = {"TF_FEEDBACK": "1", "TF_I2S": "0", "TF_PROP": "0"}, 70
+    else:
+        # propagation_limited
+        env, prio = {"TF_FEEDBACK": "1", "TF_I2S": "1", "TF_PROP": "1"}, 40
+    if stage == "probe":
+        env["TF_PROP"] = "0"
+    return env, prio
+
+
+def exploit_env_for_target(t: MutantTarget) -> dict[str, str]:
+    """Stage 2 Exploit 用の実行環境フラグを返す。
+
+    感染はするが未撃破と確認された標的にだけ TF_PROP=1 を有効化する。
+    """
+    env, _ = strategy_for_class(t.mutant_class, stage="probe")
+    if t.infected > 0 and not t.killed:
+        env["TF_PROP"] = "1"
+    return env
 
 
 def exploit_priority(t: MutantTarget, has_shared_func: bool, has_shared_file: bool) -> int:
@@ -232,28 +254,181 @@ def _select_shared_dirs(func_pool: Path, file_pool: Path) -> list[Path]:
     return []
 
 
-def _prepare_seed_dir(seed_dir: Path | None, excluded: set[str], work: Path, max_len: int) -> Path | None:
+def _scan_seed_entries(
+    seed_dir: Path | None,
+    max_len: int,
+    deadline: float | None = None,
+) -> list[tuple[int, str]]:
+    """初期シードディレクトリ内の有効な通常ファイル (size, name) をサイズ・名前昇順で返す。
+
+    実エンジン（engine/tf_fuzzer.c）と同様にドットファイルは除外し、
+    os.scandir で逐次列挙しながら deadline 超過時は即打ち切る。
+    """
     if seed_dir is None or not seed_dir.is_dir():
-        return None
-    if not excluded:
-        return seed_dir
-    filtered = work / "filtered_seeds"
-    filtered.mkdir()
-    seed_fd = _open_dir_fd(seed_dir)
+        return []
+    if deadline is not None and time.monotonic() + 0.1 >= deadline:
+        return []
+    entries: list[tuple[int, str]] = []
     try:
-        for name in os.listdir(seed_fd):
-            if name in excluded:
+        seed_fd = _open_dir_fd(seed_dir)
+    except OSError:
+        return []
+    try:
+        with os.scandir(seed_fd) as it:
+            while True:
+                if deadline is not None and time.monotonic() + 0.1 >= deadline:
+                    break
+                entry = next(it, None)
+                if entry is None:
+                    break
+                name = entry.name
+                if name.startswith(".") or "/" in name or "\\" in name:
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode) and st.st_size <= max_len:
+                    entries.append((st.st_size, name))
+    except OSError:
+        pass
+    finally:
+        os.close(seed_fd)
+    entries.sort(key=lambda x: (x[0], x[1]))
+    return entries
+
+
+def select_probe_seed_names(
+    entries: list[tuple[int, str]],
+    excluded: set[str],
+    limit: int,
+) -> list[str]:
+    """除外シードを除いた上で、Probe 用の軽量シードサブセットを決定的に選ぶ。
+
+    前半はサイズ最小群（高速再生）、後半は残りサイズ帯からの等間隔サンプル（多様性確保）。
+    """
+    kept = [(sz, name) for sz, name in entries if name not in excluded]
+    if limit <= 0 or len(kept) <= limit:
+        return [name for _, name in kept]
+    small_n = limit // 2
+    selected = [name for _, name in kept[:small_n]]
+    rem = kept[small_n:]
+    rem_need = limit - small_n
+    for i in range(rem_need):
+        idx = (i * len(rem)) // rem_need
+        selected.append(rem[idx][1])
+    return selected
+
+
+def _load_seed_bytes(
+    seed_dir: Path,
+    names: list[str],
+    max_len: int,
+    deadline: float | None = None,
+) -> list[tuple[str, bytes]]:
+    if not names:
+        return []
+    if deadline is not None and time.monotonic() + 0.1 >= deadline:
+        return []
+    items: list[tuple[str, bytes]] = []
+    try:
+        seed_fd = _open_dir_fd(seed_dir)
+    except OSError:
+        return []
+    try:
+        for name in names:
+            if deadline is not None and time.monotonic() + 0.1 >= deadline:
+                break
+            data = _read_bounded_from_dirfd(seed_fd, name, max_len)
+            if data is None:
                 continue
+            items.append((name, data))
+    finally:
+        os.close(seed_fd)
+    return items
+
+
+def _write_seed_bytes(
+    items: list[tuple[str, bytes]],
+    dest_dir: Path,
+    deadline: float | None = None,
+) -> Path:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for name, data in items:
+        if deadline is not None and time.monotonic() + 0.1 >= deadline:
+            break
+        try:
+            (dest_dir / name).write_bytes(data)
+        except OSError:
+            pass
+    return dest_dir
+
+
+def _materialize_seed_names(
+    seed_dir: Path,
+    names: list[str],
+    dest_dir: Path,
+    max_len: int,
+    deadline: float | None = None,
+) -> Path:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if not names:
+        return dest_dir
+    if deadline is not None and time.monotonic() + 0.1 >= deadline:
+        return dest_dir
+    try:
+        seed_fd = _open_dir_fd(seed_dir)
+    except OSError:
+        return dest_dir
+    try:
+        for name in names:
+            if deadline is not None and time.monotonic() + 0.1 >= deadline:
+                break
             data = _read_bounded_from_dirfd(seed_fd, name, max_len)
             if data is None:
                 continue
             try:
-                (filtered / name).write_bytes(data)
+                (dest_dir / name).write_bytes(data)
             except OSError:
                 pass
     finally:
         os.close(seed_fd)
-    return filtered
+    return dest_dir
+
+
+def _prepare_seed_dir(
+    seed_dir: Path | None,
+    excluded: set[str],
+    work: Path,
+    max_len: int,
+    seed_entries: list[tuple[int, str]] | None = None,
+    seed_limit: int = 0,
+    prebuilt_subset_bytes: list[tuple[str, bytes]] | None = None,
+    deadline: float | None = None,
+) -> Path | None:
+    if seed_dir is None or not seed_dir.is_dir():
+        return None
+    if seed_limit > 0:
+        # 常に独立ディレクトリへ選んだシードだけを書き出し、
+        # サイズ超過ファイルによる上限すり抜けと子プロセス間の改変伝播を防ぐ
+        if not excluded and prebuilt_subset_bytes is not None:
+            return _write_seed_bytes(prebuilt_subset_bytes, work / "probe_seeds", deadline=deadline)
+        entries = (
+            seed_entries
+            if seed_entries is not None
+            else _scan_seed_entries(seed_dir, max_len, deadline=deadline)
+        )
+        names = select_probe_seed_names(entries, excluded, seed_limit)
+        return _materialize_seed_names(seed_dir, names, work / "probe_seeds", max_len, deadline=deadline)
+    if not excluded:
+        return seed_dir
+    entries = (
+        seed_entries
+        if seed_entries is not None
+        else _scan_seed_entries(seed_dir, max_len, deadline=deadline)
+    )
+    names = [name for _, name in entries if name not in excluded]
+    return _materialize_seed_names(seed_dir, names, work / "filtered_seeds", max_len, deadline=deadline)
 
 
 def _run_target_slice(
@@ -269,6 +444,9 @@ def _run_target_slice(
     share_dests: list[Path],
     seed_num: int,
     deadline: float,
+    seed_entries: list[tuple[int, str]] | None = None,
+    seed_limit: int = 0,
+    prebuilt_subset_bytes: list[tuple[str, bytes]] | None = None,
 ) -> bool:
     """単一標的へ時間スライスを割り当てて実行し、再現確認できた撃破なら True を返す。"""
     rem = deadline - time.monotonic()
@@ -299,7 +477,16 @@ def _run_target_slice(
         corp_fd = _open_dir_fd(out_corp)
         art_fd = _open_dir_fd(art_dir)
         try:
-            eff_seed_dir = _prepare_seed_dir(seed_dir, t.excluded_seeds, work, max_len)
+            eff_seed_dir = _prepare_seed_dir(
+                seed_dir,
+                t.excluded_seeds,
+                work,
+                max_len,
+                seed_entries=seed_entries,
+                seed_limit=seed_limit,
+                prebuilt_subset_bytes=prebuilt_subset_bytes,
+                deadline=deadline,
+            )
 
             cmd = [
                 binary,
@@ -553,12 +740,19 @@ def run_campaign(
     exploit_slice_secs: int = 4,
     runs_per_slice: int = 200000,
     max_len: int = 4096,
+    probe_seed_limit: int = DEFAULT_PROBE_SEED_LIMIT,
 ) -> dict:
     """総時間予算内で生存変異キャンペーンを実行し、サマリー辞書を返す。"""
     if not isinstance(total_budget_secs, (int, float)) or not math.isfinite(total_budget_secs) or total_budget_secs <= 0:
         raise ValueError("total_budget_secs must be a finite positive number")
     if mode not in ("adaptive", "baseline"):
         raise ValueError(f"unknown mode: {mode}")
+    if probe_secs < 1:
+        raise ValueError("probe_secs must be >= 1")
+    if exploit_slice_secs < 1:
+        raise ValueError("exploit_slice_secs must be >= 1")
+    if probe_seed_limit < 0:
+        raise ValueError("probe_seed_limit must be >= 0")
     binary = str(Path(binary).resolve())
     if not Path(binary).is_file():
         raise FileNotFoundError(f"binary not found: {binary}")
@@ -607,13 +801,31 @@ def run_campaign(
             )
     else:
         ordered = sorted(targets, key=lambda x: strategy_for_class(x.mutant_class)[1], reverse=True)
+        # 前処理（シード列挙＋キャッシュ読込）は最大でも総予算の10%かつ初回Probe用に最低1.0sを残す
+        prep_deadline = min(deadline - 1.0, campaign_start + max(0.5, total_budget_secs * 0.1))
+        need_seed_scan = seed_dir is not None and seed_dir.is_dir() and (
+            probe_seed_limit > 0 or any(t.excluded_seeds for t in targets)
+        )
+        seed_entries = _scan_seed_entries(seed_dir, max_len, deadline=prep_deadline) if need_seed_scan else None
+        prebuilt_probe_bytes: list[tuple[str, bytes]] | None = None
+        has_unexcluded = any(not t.excluded_seeds for t in targets)
+        if (
+            probe_seed_limit > 0
+            and seed_dir is not None
+            and seed_dir.is_dir()
+            and seed_entries
+            and has_unexcluded
+            and time.monotonic() + 0.1 < prep_deadline
+        ):
+            base_names = select_probe_seed_names(seed_entries, set(), probe_seed_limit)
+            prebuilt_probe_bytes = _load_seed_bytes(seed_dir, base_names, max_len, deadline=prep_deadline)
 
-        # Stage 1: Probe
+        # Stage 1: Probe (always fast path TF_PROP=0 + isolated lightweight seed subset)
         for idx, t in enumerate(ordered, 1):
             rem = deadline - time.monotonic()
             if rem < 1.0:
                 break
-            env_flags, _ = strategy_for_class(t.mutant_class)
+            env_flags, _ = strategy_for_class(t.mutant_class, stage="probe")
             func_pool = _pool_dir(shared_root, "func", f"{t.file_path}::{t.func_name}")
             file_pool = _pool_dir(shared_root, "file", t.file_path)
             sl = max(1, min(probe_secs, int(rem)))
@@ -630,6 +842,9 @@ def run_campaign(
                 share_dests=[func_pool, file_pool],
                 seed_num=idx,
                 deadline=deadline,
+                seed_entries=seed_entries,
+                seed_limit=probe_seed_limit,
+                prebuilt_subset_bytes=prebuilt_probe_bytes,
             )
 
         # Stage 2: Exploit remaining budget on promising survivors
@@ -654,9 +869,7 @@ def run_campaign(
             rem = deadline - time.monotonic()
             if rem < 1.0:
                 break
-            env_flags, _ = strategy_for_class(best_t.mutant_class)
-            if best_t.infected > 0:
-                env_flags["TF_PROP"] = "1"
+            env_flags = exploit_env_for_target(best_t)
             sl = max(1, min(exploit_slice_secs, int(rem)))
             _run_target_slice(
                 t=best_t,
@@ -671,6 +884,8 @@ def run_campaign(
                 share_dests=[func_pool, file_pool],
                 seed_num=1000 + round_idx,
                 deadline=deadline,
+                seed_entries=seed_entries,
+                seed_limit=0,
             )
             round_idx += 1
 
@@ -685,6 +900,7 @@ def run_campaign(
     summary = {
         "mode": mode,
         "total_budget_secs": total_budget_secs,
+        "probe_seed_limit": probe_seed_limit,
         "elapsed_secs": round(elapsed, 3),
         "total_targets": len(targets),
         "killed_count": len(killed),
@@ -729,6 +945,7 @@ def main(argv=None) -> int:
     parser.add_argument("--flips", type=Path, default=None)
     parser.add_argument("--probe-secs", type=int, default=2)
     parser.add_argument("--exploit-slice-secs", type=int, default=4)
+    parser.add_argument("--probe-seed-limit", type=int, default=DEFAULT_PROBE_SEED_LIMIT)
     parser.add_argument("--runs", type=int, default=200000)
     parser.add_argument("--max-len", type=int, default=4096)
     args = parser.parse_args(argv)
@@ -746,6 +963,7 @@ def main(argv=None) -> int:
         exploit_slice_secs=args.exploit_slice_secs,
         runs_per_slice=args.runs,
         max_len=args.max_len,
+        probe_seed_limit=args.probe_seed_limit,
     )
     print(
         f"campaign ({summary['mode']}): killed {summary['killed_count']}/{summary['total_targets']} "

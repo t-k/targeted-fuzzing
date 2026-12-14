@@ -5,6 +5,16 @@ All notable changes to `targeted-fuzzing` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-14
+
+### Performance
+- **Fast-path Stage 1 Probe & infection-gated `TF_PROP=1` in `eval/campaign_targeted.py`**: Stage 1 Probe now always runs on the fast path (`TF_PROP=0`) across all mutant classes, and Stage 2 Exploit enables downstream propagation divergence tracking (`TF_PROP=1`) only for targets confirmed as infected yet still unkilled (`infected > 0 && !killed`), eliminating Probe throughput drops when `--flips` TSV is omitted.
+- **Stratified lightweight Probe seed subset (`--probe-seed-limit`)** (`eval/campaign_targeted.py`): added `--probe-seed-limit N` (default `64`, `0` for unlimited) to select a deterministic stratified subset (smallest half + evenly spaced size strata) of valid seeds for Stage 1 Probe while running Stage 2 Exploit with the full seed corpus. Seeds are enumerated lazily via `os.scandir` with a bounded preprocessing deadline (reserving at least `1.0s` for initial Probe), filtering dotfiles, symlinks, FIFOs, path-separator names, and `> max_len` files, and materialized into an isolated per-slice directory so targets cannot tamper with subsequent slices.
+
+### Added
+- **Expanded PulseEquiv v0.4.0 LLVM-IR suite & PGS v0.3.0 `-x c` regression** (`verify/pequiv.json`, `test/test_pgs_integration.sh`, `README.md`): extended `make verify-pequiv` to `16/16` checks covering AArch64 NEON, x86_64 AVX2, and scalar `has_nonzero_64` / `nonzero_mask_256` / `clear_block64` (all 64B written) plus the 256-entry `bucket_bit` LUT (`11` F\*-verified LRAT proofs + `5` non-vacuity mutant checks), and added a `tf-cc` + `pgs-cc` `-x c` regression test.
+- **Expanded campaign PICT suite & unit tests** (`test/prop_campaign.pict`, `test/test_campaign_targeted.py`): added `SeedScale` axis (`56` 3-way rows, `7` required cases) and deterministic tests for Probe `TF_PROP=0`, Exploit infection-gated `TF_PROP=1`, stratified seed subsetting, excluded-seed backfill, slice isolation, unreadable/missing seed directories, and bounded preprocessing deadlines.
+
 ## [0.1.5] - 2026-12-13
 
 ### Added
