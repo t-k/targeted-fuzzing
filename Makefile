@@ -115,6 +115,8 @@ verify-pict:
 	pict-check test/prop_campaign.pict test/prop_campaign.seed.tsv test/prop_campaign.tsv
 	pict test/cov_regions.pict /o:3 /e:test/cov_regions.seed.tsv | cmp -s - test/cov_regions.tsv || { echo "test/cov_regions.tsv is stale" >&2; exit 1; }
 	pict-check test/cov_regions.pict test/cov_regions.seed.tsv test/cov_regions.tsv
+	pict test/campaign_status.pict /o:3 /e:test/campaign_status.seed.tsv | cmp -s - test/campaign_status.tsv || { echo "test/campaign_status.tsv is stale" >&2; exit 1; }
+	pict-check test/campaign_status.pict test/campaign_status.seed.tsv test/campaign_status.tsv
 
 # The campaign controller model (docs/design.md 4.8), and broken variants that it must reject.
 verify-tla:
@@ -124,4 +126,5 @@ verify-tla:
 	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-fuzzer-states TfFuzzer.tla -config TfFuzzer.cfg | grep -q 'No error has been found'
 	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-minimize-states TfMinimize.tla -config TfMinimize.cfg | grep -q 'No error has been found'
 	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-fork-states TfFork.tla -config TfFork.cfg | grep -q 'No error has been found'
+	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-campaign-status-states TfCampaignStatus.tla -config TfCampaignStatus.cfg | grep -q 'No error has been found'
 	sh tla/check-mutants.sh

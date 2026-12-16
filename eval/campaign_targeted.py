@@ -13,6 +13,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -26,6 +27,113 @@ PROG_RE = re.compile(
 
 SUMMARY_MAX_BYTES = 65536
 DEFAULT_PROBE_SEED_LIMIT = 64
+MAX_ENGINE_LEN = 1048576
+MAX_ENGINE_RUNS = (1 << 63) - 1
+
+STATUS_KILLED_VERIFIED = "KILLED_VERIFIED"
+STATUS_NOT_KILLED_WITHIN_BUDGET = "NOT_KILLED_WITHIN_BUDGET"
+STATUS_NOT_RUN = "NOT_RUN"
+STATUS_INCONCLUSIVE = "INCONCLUSIVE"
+STATUS_ENGINE_ERROR = "ENGINE_ERROR"
+ALL_STATUSES = (
+    STATUS_KILLED_VERIFIED,
+    STATUS_NOT_KILLED_WITHIN_BUDGET,
+    STATUS_NOT_RUN,
+    STATUS_INCONCLUSIVE,
+    STATUS_ENGINE_ERROR,
+)
+
+EXIT_OK = 0
+EXIT_ENGINE_ERROR = 1
+EXIT_INPUT_ERROR = 2
+EXIT_INCOMPLETE = 3
+
+
+def _merge_target_status(current: str, slice_outcome: str) -> str:
+    """単調ラティスで複数スライスの標的ステータスを集約する。
+
+    NOT_RUN < NOT_KILLED_WITHIN_BUDGET < INCONCLUSIVE < ENGINE_ERROR < KILLED_VERIFIED
+    """
+    if current == STATUS_KILLED_VERIFIED or slice_outcome == STATUS_KILLED_VERIFIED:
+        return STATUS_KILLED_VERIFIED
+    if current == STATUS_ENGINE_ERROR or slice_outcome == STATUS_ENGINE_ERROR:
+        return STATUS_ENGINE_ERROR
+    if current == STATUS_INCONCLUSIVE or slice_outcome == STATUS_INCONCLUSIVE:
+        return STATUS_INCONCLUSIVE
+    if slice_outcome == STATUS_NOT_KILLED_WITHIN_BUDGET:
+        return STATUS_NOT_KILLED_WITHIN_BUDGET
+    return current
+
+
+def _regression_filename(mutant_id: str) -> str:
+    """変異IDから安全かつ決定的な回帰入力ファイル名を生成する。"""
+    stripped = mutant_id.strip()
+    if not stripped or stripped in (".", ".."):
+        raise ValueError(f"invalid mutant id: {mutant_id!r}")
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", stripped)
+    if not safe_id or safe_id in (".", "..") or safe_id.startswith("."):
+        raise ValueError(f"invalid mutant id for regression filename: {mutant_id!r}")
+    return f"{safe_id}.input"
+
+
+_DEC_UINT_RE = re.compile(r"^[0-9]+$")
+_HEX_UINT_RE = re.compile(r"^(?:0[xX])?[0-9a-fA-F]+$")
+
+
+def _validate_uint_field(raw: str, *, base: int, max_val: int, field_name: str) -> None:
+    """harness/tf_kill.c が受理する符号なし整数文字列と範囲を厳密に検証する。"""
+    pat = _DEC_UINT_RE if base == 10 else _HEX_UINT_RE
+    if not pat.match(raw):
+        raise ValueError(f"invalid {field_name} value {raw!r} (expected base-{base} unsigned integer)")
+    val = int(raw, base)
+    if val < 0 or val > max_val:
+        raise ValueError(f"{field_name} out of range: {raw!r} (max {max_val})")
+
+
+def _summary_exit_code_matches(sd: dict, expected: int) -> bool:
+    """サマリー JSON の exit_code が bool ではない整数で期待値と一致するか検証する。"""
+    rc_val = sd.get("exit_code")
+    return type(rc_val) is int and rc_val == expected
+
+
+def _summary_execs_positive(sd: dict) -> bool:
+    """サマリー JSON の execs が bool ではない正の整数であることを検証する。"""
+    execs = sd.get("execs")
+    return type(execs) is int and execs > 0
+
+
+def _write_witness_exclusive(regressions_dir: Path, filename: str, data: bytes) -> Path:
+    """同一ディレクトリ内の一時ファイルへ完全書き込み後、既存上書き不可の原子リンクで公開する。"""
+    regressions_dir.mkdir(parents=True, exist_ok=True)
+    dest = regressions_dir / filename
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(regressions_dir),
+            prefix=".tmp-witness-",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(data)
+            tf.flush()
+        os.link(str(tmp_path), str(dest))
+        return dest
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def campaign_exit_code(summary: dict) -> int:
+    """キャンペーンサマリーからCLI終了コードを決定する。"""
+    if summary.get("engine_errors", 0) > 0:
+        return EXIT_ENGINE_ERROR
+    if summary.get("inconclusive_count", 0) > 0 or summary.get("not_run_count", 0) > 0:
+        return EXIT_INCOMPLETE
+    return EXIT_OK
 
 
 @dataclass
@@ -40,6 +148,8 @@ class MutantTarget:
     func_name: str
     excluded_seeds: set[str] = field(default_factory=set)
     mutant_class: str = "infection_limited"
+    status: str = STATUS_NOT_RUN
+    had_engine_error: bool = False
     killed: bool = False
     witness_path: str = ""
     reached: int = 0
@@ -114,7 +224,7 @@ def exploit_env_for_target(t: MutantTarget) -> dict[str, str]:
 
 def exploit_priority(t: MutantTarget, has_shared_func: bool, has_shared_file: bool) -> int:
     """Probe 後の観測結果に基づき、Exploit フェーズでの優先度スコアを算出する。"""
-    if t.killed:
+    if t.killed or t.status == STATUS_ENGINE_ERROR:
         return -1
     score = 0
     if t.infected > 0:
@@ -181,7 +291,7 @@ def _read_bounded_json_dict(work_fd: int, rel_name: str) -> dict | None:
         return None
     try:
         obj = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     return obj if isinstance(obj, dict) else None
 
@@ -461,6 +571,7 @@ def _run_target_slice(
     env["TF_RULE"] = t.rule
     env["TF_OP"] = t.op
     env["TF_PARAM"] = t.param
+    env["TF_ORIG_ONLY"] = "0"
     env.update(env_flags)
 
     with tempfile.TemporaryDirectory(prefix="tf-camp-") as td:
@@ -511,6 +622,7 @@ def _run_target_slice(
             if rem_now < 0.25:
                 return False
             run_timeout = min(float(sl) + 2.0, rem_now)
+            parent_timed_out = False
             try:
                 proc = subprocess.run(
                     cmd,
@@ -523,18 +635,23 @@ def _run_target_slice(
                 rc = proc.returncode
                 stderr_text = proc.stderr.decode("utf-8", errors="replace")
             except subprocess.TimeoutExpired as exc:
+                parent_timed_out = True
                 rc = -1
                 stderr_text = (
                     (exc.stderr or b"").decode("utf-8", errors="replace")
                     if isinstance(exc.stderr, bytes)
                     else (exc.stderr or "")
                 )
+            except OSError as exc:
+                t.elapsed_secs += time.monotonic() - t0
+                t.attempts += 1
+                t.notes.append(f"engine_oserror:{exc.errno}")
+                t.had_engine_error = True
+                t.status = _merge_target_status(t.status, STATUS_ENGINE_ERROR)
+                return False
             dt = time.monotonic() - t0
             t.elapsed_secs += dt
             t.attempts += 1
-
-            if rc not in (0, 77, -1):
-                t.notes.append(f"engine_rc={rc}")
 
             m = list(PROG_RE.finditer(stderr_text))
             if m:
@@ -552,15 +669,49 @@ def _run_target_slice(
             if share_dests:
                 _harvest_corpus_fd(corp_fd, share_dests, max_len=max_len, deadline=deadline)
 
+            if parent_timed_out:
+                t.notes.append("parent_timeout")
+                t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
+                return False
+
+            if rc not in (0, 77):
+                t.notes.append(f"engine_rc={rc}")
+                t.had_engine_error = True
+                t.status = _merge_target_status(t.status, STATUS_ENGINE_ERROR)
+                return False
+
+            if rc == 0:
+                sd = _read_bounded_json_dict(work_fd, summary_name)
+                if sd is None:
+                    t.notes.append("missing_or_invalid_explore_summary")
+                    t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
+                    return False
+                exp_status = sd.get("status")
+                exp_rc = sd.get("exit_code")
+                if exp_status != "ok" or not _summary_exit_code_matches(sd, 0) or not _summary_execs_positive(sd):
+                    t.notes.append(f"unexpected_explore_summary_status:{exp_status}:{exp_rc}")
+                    t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
+                    return False
+                t.status = _merge_target_status(t.status, STATUS_NOT_KILLED_WITHIN_BUDGET)
+                return False
+
             if rc == 77:
                 sd = _read_bounded_json_dict(work_fd, summary_name)
                 if sd is None:
                     t.notes.append("invalid_explore_summary")
+                    t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
                     return False
                 exp_status = sd.get("status")
                 art_str = sd.get("artifact_path")
-                if exp_status not in ("crash", "timeout") or not isinstance(art_str, str) or not art_str:
+                if (
+                    exp_status not in ("crash", "timeout")
+                    or not _summary_exit_code_matches(sd, 77)
+                    or not _summary_execs_positive(sd)
+                    or not isinstance(art_str, str)
+                    or not art_str
+                ):
                     t.notes.append("invalid_explore_status")
+                    t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
                     return False
 
                 art_p = Path(art_str)
@@ -570,13 +721,16 @@ def _run_target_slice(
                     rel_art = art_p.relative_to(art_dir)
                 except ValueError:
                     t.notes.append("artifact_rejected")
+                    t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
                     return False
                 if len(rel_art.parts) != 1:
                     t.notes.append("artifact_rejected")
+                    t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
                     return False
                 art_bytes = _read_bounded_from_dirfd(art_fd, rel_art.parts[0], max_len)
                 if art_bytes is None:
                     t.notes.append("artifact_rejected")
+                    t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
                     return False
 
                 repro_input = work / "repro_input"
@@ -587,6 +741,7 @@ def _run_target_slice(
                 rem_orig = deadline - time.monotonic()
                 if rem_orig < 0.25:
                     t.notes.append("repro_orig_budget_exhausted")
+                    t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
                     return False
 
                 env_orig = dict(env, TF_ORIG_ONLY="1")
@@ -610,16 +765,36 @@ def _run_target_slice(
                     )
                 except subprocess.TimeoutExpired:
                     t.notes.append("repro_orig_timeout")
+                    t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
+                    return False
+                except OSError as exc:
+                    t.notes.append(f"repro_orig_oserror:{exc.errno}")
+                    t.had_engine_error = True
+                    t.status = _merge_target_status(t.status, STATUS_ENGINE_ERROR)
+                    return False
+
+                if p_orig.returncode not in (0, 77):
+                    t.notes.append(f"repro_orig_engine_rc={p_orig.returncode}")
+                    t.had_engine_error = True
+                    t.status = _merge_target_status(t.status, STATUS_ENGINE_ERROR)
                     return False
 
                 orig_sd = _read_bounded_json_dict(work_fd, orig_summary_name)
-                if p_orig.returncode != 0 or orig_sd is None or orig_sd.get("status") != "ok":
+                if (
+                    p_orig.returncode != 0
+                    or orig_sd is None
+                    or orig_sd.get("status") != "ok"
+                    or not _summary_exit_code_matches(orig_sd, 0)
+                    or not _summary_execs_positive(orig_sd)
+                ):
                     t.notes.append("repro_orig_failed")
+                    t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
                     return False
 
                 rem_mut = deadline - time.monotonic()
                 if rem_mut < 0.25:
                     t.notes.append("repro_mut_budget_exhausted")
+                    t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
                     return False
 
                 mut_summary_name = "repro_mut.json"
@@ -642,23 +817,49 @@ def _run_target_slice(
                     )
                 except subprocess.TimeoutExpired:
                     t.notes.append("repro_mut_timeout")
+                    t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
+                    return False
+                except OSError as exc:
+                    t.notes.append(f"repro_mut_oserror:{exc.errno}")
+                    t.had_engine_error = True
+                    t.status = _merge_target_status(t.status, STATUS_ENGINE_ERROR)
+                    return False
+
+                if p_mut.returncode not in (0, 77):
+                    t.notes.append(f"repro_mut_engine_rc={p_mut.returncode}")
+                    t.had_engine_error = True
+                    t.status = _merge_target_status(t.status, STATUS_ENGINE_ERROR)
                     return False
 
                 mut_sd = _read_bounded_json_dict(work_fd, mut_summary_name)
-                if p_mut.returncode != 77 or mut_sd is None:
+                if (
+                    p_mut.returncode != 77
+                    or mut_sd is None
+                    or not _summary_exit_code_matches(mut_sd, 77)
+                    or not _summary_execs_positive(mut_sd)
+                ):
                     t.notes.append("repro_mut_invalid")
+                    t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
                     return False
                 mut_status = mut_sd.get("status")
                 if mut_status != exp_status:
                     t.notes.append(f"repro_status_mismatch:{exp_status}!={mut_status}")
+                    t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
                     return False
 
-                regressions_dir.mkdir(parents=True, exist_ok=True)
-                safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", t.id)
-                dest = regressions_dir / f"{safe_id}.input"
-                dest.write_bytes(art_bytes)
+                try:
+                    dest = _write_witness_exclusive(regressions_dir, _regression_filename(t.id), art_bytes)
+                except FileExistsError:
+                    t.notes.append("witness_exists")
+                    t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
+                    return False
+                except OSError as exc:
+                    t.notes.append(f"witness_write_error:{exc.errno}")
+                    t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
+                    return False
                 t.killed = True
                 t.witness_path = str(dest)
+                t.status = _merge_target_status(t.status, STATUS_KILLED_VERIFIED)
                 if share_dests and time.monotonic() + 0.1 < deadline:
                     _write_pool_bytes(art_bytes, share_dests, max_pool_files=32)
                 return True
@@ -698,26 +899,75 @@ def load_targets(targets_tsv: Path, survey_tsv: Path | None, flips_tsv: Path | N
                         pass
 
     targets: list[MutantTarget] = []
+    seen_ids: dict[str, int] = {}
+    seen_files: dict[str, tuple[str, int]] = {}
     with targets_tsv.open("r", encoding="utf-8") as f:
-        for row in csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE):
-            if not row or row[0].startswith("#") or len(row) < 7:
+        reader = csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE)
+        lineno = 0
+        while True:
+            try:
+                row = next(reader)
+            except StopIteration:
+                break
+            except csv.Error as exc:
+                raise ValueError(f"{targets_tsv}:{lineno + 1}: CSV parse error: {exc}") from exc
+            lineno += 1
+            if not row or all(not cell.strip() for cell in row):
                 continue
-            fp, fn = parse_label_location(row[6])
+            if row[0].lstrip().startswith("#"):
+                continue
+            if len(row) < 7:
+                raise ValueError(
+                    f"{targets_tsv}:{lineno}: expected at least 7 tab-separated columns, got {len(row)}"
+                )
+            mid = row[0].strip()
+            site = row[1].strip()
+            rule = row[2].strip()
+            op = row[3].strip()
+            param = row[4].strip()
             excl_raw = row[5].strip()
+            label = row[6].strip()
+            if not all((mid, site, rule, op, param, label)):
+                raise ValueError(f"{targets_tsv}:{lineno}: empty required field in target row")
+            try:
+                _validate_uint_field(site, base=10, max_val=0xFFFFFFFF, field_name="site")
+                _validate_uint_field(rule, base=10, max_val=0xFFFFFFFF, field_name="rule")
+                _validate_uint_field(op, base=10, max_val=0xFFFFFFFF, field_name="op")
+                _validate_uint_field(param, base=16, max_val=0xFFFFFFFFFFFFFFFF, field_name="param")
+            except ValueError as exc:
+                raise ValueError(f"{targets_tsv}:{lineno}: {exc}") from exc
+            if mid in seen_ids:
+                raise ValueError(
+                    f"{targets_tsv}:{lineno}: duplicate mutant id {mid!r} (first seen at line {seen_ids[mid]})"
+                )
+            try:
+                reg_name = _regression_filename(mid)
+            except ValueError as exc:
+                raise ValueError(f"{targets_tsv}:{lineno}: {exc}") from exc
+            reg_key = reg_name.lower()
+            if reg_key in seen_files:
+                prev_id, prev_line = seen_files[reg_key]
+                raise ValueError(
+                    f"{targets_tsv}:{lineno}: regression filename collision {reg_name!r} "
+                    f"between {mid!r} and {prev_id!r} (line {prev_line})"
+                )
+            seen_ids[mid] = lineno
+            seen_files[reg_key] = (mid, lineno)
+            fp, fn = parse_label_location(label)
             excluded = (
                 {Path(s.strip()).name for s in excl_raw.split(",") if s.strip()}
                 if excl_raw and excl_raw != "-"
                 else set()
             )
-            mc = classify_mutant(row[0], row[1], survey_reach, flip_infected_sites, flip_killed)
+            mc = classify_mutant(mid, site, survey_reach, flip_infected_sites, flip_killed)
             targets.append(
                 MutantTarget(
-                    id=row[0],
-                    site=row[1],
-                    rule=row[2],
-                    op=row[3],
-                    param=row[4],
-                    label=row[6],
+                    id=mid,
+                    site=site,
+                    rule=rule,
+                    op=op,
+                    param=param,
+                    label=label,
                     file_path=fp,
                     func_name=fn,
                     excluded_seeds=excluded,
@@ -753,9 +1003,15 @@ def run_campaign(
         raise ValueError("exploit_slice_secs must be >= 1")
     if probe_seed_limit < 0:
         raise ValueError("probe_seed_limit must be >= 0")
+    if runs_per_slice < 1 or runs_per_slice > MAX_ENGINE_RUNS:
+        raise ValueError(f"runs_per_slice must be in 1..{MAX_ENGINE_RUNS}")
+    if max_len < 1 or max_len > MAX_ENGINE_LEN:
+        raise ValueError(f"max_len must be in 1..{MAX_ENGINE_LEN}")
     binary = str(Path(binary).resolve())
     if not Path(binary).is_file():
         raise FileNotFoundError(f"binary not found: {binary}")
+    if not os.access(binary, os.X_OK):
+        raise ValueError(f"binary is not executable: {binary}")
     out_dir = out_dir.resolve()
     targets_tsv = targets_tsv.resolve()
     if seed_dir is not None:
@@ -769,14 +1025,14 @@ def run_campaign(
     campaign_start = time.monotonic()
     deadline = campaign_start + total_budget_secs
 
+    targets = load_targets(targets_tsv, survey_tsv, flips_tsv)
+    if not targets:
+        raise ValueError("no targets loaded")
+
     out_dir.mkdir(parents=False, exist_ok=False)
     regressions_dir = out_dir / "regressions"
     shared_root = out_dir / "shared"
     shared_root.mkdir()
-
-    targets = load_targets(targets_tsv, survey_tsv, flips_tsv)
-    if not targets:
-        raise ValueError("no targets loaded")
 
     if mode == "baseline":
         per_budget = max(1, int(total_budget_secs / len(targets)))
@@ -852,7 +1108,7 @@ def run_campaign(
         while time.monotonic() + 1.0 < deadline:
             candidates = []
             for t in targets:
-                if t.killed:
+                if t.killed or t.status == STATUS_ENGINE_ERROR:
                     continue
                 func_pool = _pool_dir(shared_root, "func", f"{t.file_path}::{t.func_name}")
                 file_pool = _pool_dir(shared_root, "file", t.file_path)
@@ -891,22 +1147,42 @@ def run_campaign(
 
     elapsed = time.monotonic() - campaign_start
     killed = [t for t in targets if t.killed]
+    status_counts = {s: sum(1 for t in targets if t.status == s) for s in ALL_STATUSES}
     equiv_or_oracle = [
         t.id
         for t in targets
-        if (not t.killed and t.prop_checked > 0 and t.prop_div == 0 and t.prop_trunc == 0)
+        if (
+            t.status == STATUS_NOT_KILLED_WITHIN_BUDGET
+            and t.prop_checked > 0
+            and t.prop_div == 0
+            and t.prop_trunc == 0
+        )
     ]
-    engine_errors = sum(1 for t in targets if any(n.startswith("engine_rc=") for n in t.notes))
+    engine_errors = sum(1 for t in targets if t.had_engine_error or t.status == STATUS_ENGINE_ERROR)
+    inconclusive_count = status_counts[STATUS_INCONCLUSIVE]
+    not_run_count = status_counts[STATUS_NOT_RUN]
+    not_killed_count = status_counts[STATUS_NOT_KILLED_WITHIN_BUDGET]
+    if engine_errors > 0:
+        campaign_status = "ENGINE_ERROR"
+    elif inconclusive_count > 0 or not_run_count > 0:
+        campaign_status = "INCOMPLETE"
+    else:
+        campaign_status = "COMPLETE"
     summary = {
         "mode": mode,
+        "campaign_status": campaign_status,
         "total_budget_secs": total_budget_secs,
         "probe_seed_limit": probe_seed_limit,
         "elapsed_secs": round(elapsed, 3),
         "total_targets": len(targets),
         "killed_count": len(killed),
+        "not_killed_count": not_killed_count,
+        "not_run_count": not_run_count,
+        "inconclusive_count": inconclusive_count,
+        "engine_errors": engine_errors,
+        "status_counts": status_counts,
         "killed_ids": [t.id for t in killed],
         "oracle_or_equiv_candidates": equiv_or_oracle,
-        "engine_errors": engine_errors,
         "per_target": [
             {
                 "id": t.id,
@@ -914,6 +1190,7 @@ def run_campaign(
                 "class": t.mutant_class,
                 "file": t.file_path,
                 "func": t.func_name,
+                "status": t.status,
                 "killed": t.killed,
                 "witness": t.witness_path,
                 "reached": t.reached,
@@ -950,26 +1227,36 @@ def main(argv=None) -> int:
     parser.add_argument("--max-len", type=int, default=4096)
     args = parser.parse_args(argv)
 
-    summary = run_campaign(
-        targets_tsv=args.targets,
-        binary=args.binary,
-        out_dir=args.out,
-        total_budget_secs=args.total_budget_secs,
-        mode=args.mode,
-        seed_dir=args.seeds,
-        survey_tsv=args.survey,
-        flips_tsv=args.flips,
-        probe_secs=args.probe_secs,
-        exploit_slice_secs=args.exploit_slice_secs,
-        runs_per_slice=args.runs,
-        max_len=args.max_len,
-        probe_seed_limit=args.probe_seed_limit,
-    )
+    try:
+        summary = run_campaign(
+            targets_tsv=args.targets,
+            binary=args.binary,
+            out_dir=args.out,
+            total_budget_secs=args.total_budget_secs,
+            mode=args.mode,
+            seed_dir=args.seeds,
+            survey_tsv=args.survey,
+            flips_tsv=args.flips,
+            probe_secs=args.probe_secs,
+            exploit_slice_secs=args.exploit_slice_secs,
+            runs_per_slice=args.runs,
+            max_len=args.max_len,
+            probe_seed_limit=args.probe_seed_limit,
+        )
+    except (ValueError, FileNotFoundError, FileExistsError) as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return EXIT_INPUT_ERROR
+
     print(
-        f"campaign ({summary['mode']}): killed {summary['killed_count']}/{summary['total_targets']} "
+        f"campaign ({summary['mode']}, {summary['campaign_status']}): "
+        f"killed {summary['killed_count']}/{summary['total_targets']}, "
+        f"not_killed {summary['not_killed_count']}, "
+        f"not_run {summary['not_run_count']}, "
+        f"inconclusive {summary['inconclusive_count']}, "
+        f"engine_errors {summary['engine_errors']} "
         f"in {summary['elapsed_secs']}s (budget {summary['total_budget_secs']}s)"
     )
-    return 0
+    return campaign_exit_code(summary)
 
 
 if __name__ == "__main__":

@@ -363,6 +363,10 @@ class TestCampaignTargeted(unittest.TestCase):
                 )
                 self.assertEqual(res["killed_count"], 0)
                 self.assertIn("artifact_rejected", res["per_target"][0]["notes"])
+                self.assertEqual(res["per_target"][0]["status"], ct.STATUS_INCONCLUSIVE)
+                self.assertEqual(res["inconclusive_count"], 1)
+                self.assertEqual(res["campaign_status"], "INCOMPLETE")
+                self.assertEqual(ct.campaign_exit_code(res), ct.EXIT_INCOMPLETE)
 
                 os.environ["MOCK_BEHAVIOR"] = "poison_corpus"
                 res2 = ct.run_campaign(
@@ -375,6 +379,9 @@ class TestCampaignTargeted(unittest.TestCase):
                     max_len=1024,
                 )
                 self.assertEqual(res2["killed_count"], 0)
+                self.assertEqual(res2["per_target"][0]["status"], ct.STATUS_NOT_KILLED_WITHIN_BUDGET)
+                self.assertEqual(res2["campaign_status"], "COMPLETE")
+                self.assertEqual(ct.campaign_exit_code(res2), ct.EXIT_OK)
                 # Shared pool must contain ONLY GOOD_SMALL, neither SECRET nor 5000-byte file
                 shared_files = [p for p in (base / "out_poison" / "shared").rglob("*") if p.is_file()]
                 self.assertGreaterEqual(len(shared_files), 1)
@@ -411,6 +418,11 @@ class TestCampaignTargeted(unittest.TestCase):
                     self.assertLess(dt, 3.0, f"{beh} exceeded strict deadline: {dt:.2f}s")
                     self.assertTrue((out_d / "summary.json").is_file())
                     self.assertEqual(res["killed_count"], 0)
+                    self.assertEqual(res["per_target"][0]["status"], ct.STATUS_INCONCLUSIVE)
+                    self.assertEqual(res["inconclusive_count"], 1)
+                    self.assertEqual(ct.campaign_exit_code(res), ct.EXIT_INCOMPLETE)
+                    if beh == "hang_explore":
+                        self.assertIn("parent_timeout", res["per_target"][0]["notes"])
             finally:
                 if old_env is None:
                     os.environ.pop("MOCK_BEHAVIOR", None)
@@ -928,6 +940,7 @@ raise SystemExit(0)
             def _fake_slice(**kwargs):
                 launched.append(kwargs["t"].id)
                 kwargs["t"].killed = True
+                kwargs["t"].status = ct.STATUS_KILLED_VERIFIED
                 return True
 
             with mock.patch.object(ct.time, "monotonic", side_effect=lambda: clock[0]), mock.patch.object(
@@ -948,6 +961,708 @@ raise SystemExit(0)
                     probe_seed_limit=64,
                 )
             self.assertEqual(launched, ["m10"])
+
+    def test_pict_campaign_status_and_input_validation(self):
+        pict_path = ROOT / "test" / "campaign_status.tsv"
+        with pict_path.open("r", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f, delimiter="\t"))
+        self.assertGreaterEqual(len(rows), 16)
+
+        outcome_map = {
+            "not_run": ct.STATUS_NOT_RUN,
+            "ok_valid": ct.STATUS_NOT_KILLED_WITHIN_BUDGET,
+            "ok_missing_summary": ct.STATUS_INCONCLUSIVE,
+            "ok_bad_status": ct.STATUS_INCONCLUSIVE,
+            "parent_timeout": ct.STATUS_INCONCLUSIVE,
+            "crash_verified": ct.STATUS_KILLED_VERIFIED,
+            "crash_repro_fail": ct.STATUS_INCONCLUSIVE,
+            "engine_err": ct.STATUS_ENGINE_ERROR,
+        }
+        # Independent oracle (does NOT call ct._merge_target_status)
+        rank = {
+            ct.STATUS_NOT_RUN: 0,
+            ct.STATUS_NOT_KILLED_WITHIN_BUDGET: 1,
+            ct.STATUS_INCONCLUSIVE: 2,
+            ct.STATUS_ENGINE_ERROR: 3,
+            ct.STATUS_KILLED_VERIFIED: 4,
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            dummy_bin = base / "dummy_bin"
+            dummy_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            dummy_bin.chmod(0o755)
+
+            for idx, row in enumerate(rows):
+                iv = row["InputValidity"]
+                s1 = row["Slice1"]
+                s2 = row["Slice2"]
+
+                if iv != "valid":
+                    bad_tsv = base / f"bad_{idx}.tsv"
+                    if iv == "dup_id":
+                        bad_tsv.write_text(
+                            "a01\t1\t1\t2\t0\t-\tsrc/a.c:1:1 f: x < y\n"
+                            "a01\t2\t1\t2\t0\t-\tsrc/a.c:2:1 f: x > y\n",
+                            encoding="utf-8",
+                        )
+                    elif iv == "filename_collision":
+                        bad_tsv.write_text(
+                            "a/1\t1\t1\t2\t0\t-\tsrc/a.c:1:1 f: x < y\n"
+                            "a:1\t2\t1\t2\t0\t-\tsrc/a.c:2:1 f: x > y\n",
+                            encoding="utf-8",
+                        )
+                    elif iv == "malformed_row":
+                        bad_tsv.write_text(
+                            "a01\t1\t1\t2\n",
+                            encoding="utf-8",
+                        )
+                    elif iv == "bad_id":
+                        bad_tsv.write_text(
+                            "..\t1\t1\t2\t0\t-\tsrc/a.c:1:1 f: x < y\n",
+                            encoding="utf-8",
+                        )
+                    with self.assertRaises(ValueError):
+                        ct.load_targets(bad_tsv, None, None)
+                    out_err = base / f"out_err_{idx}"
+                    rc = ct.main(
+                        [
+                            "--targets", str(bad_tsv),
+                            "--binary", str(dummy_bin),
+                            "--out", str(out_err),
+                            "--total-budget-secs", "2",
+                        ]
+                    )
+                    self.assertEqual(rc, ct.EXIT_INPUT_ERROR)
+                    self.assertFalse(out_err.exists())
+                    continue
+
+                t = ct.MutantTarget(
+                    id=f"m_{idx}",
+                    site="1",
+                    rule="1",
+                    op="2",
+                    param="0",
+                    label="a.c:1:1 f: x < y",
+                    file_path="a.c",
+                    func_name="f",
+                )
+                expected = ct.STATUS_NOT_RUN
+                for sl in (s1, s2):
+                    if sl in ("none", "not_run"):
+                        continue
+                    nxt = outcome_map[sl]
+                    if rank[nxt] > rank[expected]:
+                        expected = nxt
+
+                # Simulate slice transitions via _run_target_slice with mocked subprocess.run
+                reg_dir = base / f"reg_{idx}"
+                for sl_idx, sl in enumerate((s1, s2)):
+                    if sl == "none":
+                        continue
+                    if sl == "not_run":
+                        with mock.patch.object(ct.subprocess, "run", side_effect=AssertionError("must not run")):
+                            ct._run_target_slice(
+                                t=t,
+                                binary=str(dummy_bin),
+                                seed_dir=None,
+                                shared_dirs=[],
+                                env_flags={},
+                                secs=1,
+                                runs=10,
+                                max_len=64,
+                                regressions_dir=reg_dir,
+                                share_dests=[],
+                                seed_num=sl_idx + 1,
+                                deadline=time.monotonic() + 0.5,
+                            )
+                        continue
+
+                    def _make_fake_run(kind: str):
+                        def _fake_run(cmd, cwd, env, stdout, stderr, timeout):
+                            summary_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("-tf_summary="))
+                            art_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("-artifact_prefix="))
+                            is_repro = Path(cmd[-1]).is_file()
+                            if kind == "parent_timeout":
+                                raise ct.subprocess.TimeoutExpired(cmd=cmd, timeout=timeout, stderr=b"")
+                            if kind == "engine_err":
+                                return ct.subprocess.CompletedProcess(cmd, 2, b"", b"bad flag\n")
+                            if kind == "ok_valid":
+                                Path(summary_arg).write_text(
+                                    json.dumps({"status": "ok", "exit_code": 0, "execs": 10}),
+                                    encoding="utf-8",
+                                )
+                                return ct.subprocess.CompletedProcess(cmd, 0, b"", b"")
+                            if kind == "ok_missing_summary":
+                                return ct.subprocess.CompletedProcess(cmd, 0, b"", b"")
+                            if kind == "ok_bad_status":
+                                Path(summary_arg).write_text(
+                                    json.dumps({"status": "interrupted", "exit_code": 130, "execs": 10}),
+                                    encoding="utf-8",
+                                )
+                                return ct.subprocess.CompletedProcess(cmd, 0, b"", b"")
+                            if kind == "crash_verified":
+                                if is_repro:
+                                    if env.get("TF_ORIG_ONLY") == "1":
+                                        Path(summary_arg).write_text(
+                                            json.dumps({"status": "ok", "exit_code": 0, "execs": 1}),
+                                            encoding="utf-8",
+                                        )
+                                        return ct.subprocess.CompletedProcess(cmd, 0, b"", b"")
+                                    Path(summary_arg).write_text(
+                                        json.dumps({"status": "crash", "exit_code": 77, "execs": 1}),
+                                        encoding="utf-8",
+                                    )
+                                    return ct.subprocess.CompletedProcess(cmd, 77, b"", b"")
+                                art_file = Path(f"{art_arg}crash-1")
+                                art_file.write_bytes(b"BOOM")
+                                Path(summary_arg).write_text(
+                                    json.dumps({"status": "crash", "exit_code": 77, "execs": 5, "artifact_path": str(art_file)}),
+                                    encoding="utf-8",
+                                )
+                                return ct.subprocess.CompletedProcess(cmd, 77, b"", b"")
+                            if kind == "crash_repro_fail":
+                                if is_repro:
+                                    # Original fails -> repro_orig_failed
+                                    Path(summary_arg).write_text(
+                                        json.dumps({"status": "crash", "exit_code": 77, "execs": 1}),
+                                        encoding="utf-8",
+                                    )
+                                    return ct.subprocess.CompletedProcess(cmd, 77, b"", b"")
+                                art_file = Path(f"{art_arg}crash-1")
+                                art_file.write_bytes(b"BOOM")
+                                Path(summary_arg).write_text(
+                                    json.dumps({"status": "crash", "exit_code": 77, "execs": 5, "artifact_path": str(art_file)}),
+                                    encoding="utf-8",
+                                )
+                                return ct.subprocess.CompletedProcess(cmd, 77, b"", b"")
+                            raise AssertionError(f"unexpected kind: {kind}")
+                        return _fake_run
+
+                    with mock.patch.object(ct.subprocess, "run", side_effect=_make_fake_run(sl)):
+                        ct._run_target_slice(
+                            t=t,
+                            binary=str(dummy_bin),
+                            seed_dir=None,
+                            shared_dirs=[],
+                            env_flags={},
+                            secs=1,
+                            runs=10,
+                            max_len=64,
+                            regressions_dir=reg_dir,
+                            share_dests=[],
+                            seed_num=sl_idx + 1,
+                            deadline=time.monotonic() + 5.0,
+                        )
+
+                self.assertEqual(t.status, expected, f"row {idx}: {row} -> {t.status} != {expected}")
+                self.assertEqual(t.killed, expected == ct.STATUS_KILLED_VERIFIED)
+
+    def test_cli_exit_codes_and_witness_no_overwrite(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            dummy_bin = base / "dummy_bin"
+            dummy_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            dummy_bin.chmod(0o755)
+            targets_tsv = base / "targets.tsv"
+            targets_tsv.write_text(
+                "# comment line\n\n"
+                "a01\t1\t1\t2\t0\t-\tsrc/a.c:1:1 f: x < y\n",
+                encoding="utf-8",
+            )
+
+            # 1. Budget 0.5s -> NOT_RUN, attempts=0, CLI exit 3
+            out_not_run = base / "out_not_run"
+            rc = ct.main(
+                [
+                    "--targets", str(targets_tsv),
+                    "--binary", str(dummy_bin),
+                    "--out", str(out_not_run),
+                    "--total-budget-secs", "0.5",
+                    "--mode", "baseline",
+                ]
+            )
+            self.assertEqual(rc, ct.EXIT_INCOMPLETE)
+            s_nr = json.loads((out_not_run / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(s_nr["campaign_status"], "INCOMPLETE")
+            self.assertEqual(s_nr["not_run_count"], 1)
+            self.assertEqual(s_nr["per_target"][0]["status"], ct.STATUS_NOT_RUN)
+            self.assertEqual(s_nr["per_target"][0]["attempts"], 0)
+
+            # 2. rc=0 with missing summary -> INCONCLUSIVE, CLI exit 3
+            out_missing = base / "out_missing"
+            rc = ct.main(
+                [
+                    "--targets", str(targets_tsv),
+                    "--binary", str(dummy_bin),
+                    "--out", str(out_missing),
+                    "--total-budget-secs", "2",
+                    "--mode", "baseline",
+                ]
+            )
+            self.assertEqual(rc, ct.EXIT_INCOMPLETE)
+            s_ms = json.loads((out_missing / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(s_ms["inconclusive_count"], 1)
+            self.assertEqual(s_ms["not_killed_count"], 0)
+            self.assertEqual(s_ms["per_target"][0]["status"], ct.STATUS_INCONCLUSIVE)
+            self.assertIn("missing_or_invalid_explore_summary", s_ms["per_target"][0]["notes"])
+
+            # 3. Engine error (rc=2) -> ENGINE_ERROR, CLI exit 1
+            err_bin = base / "err_bin"
+            err_bin.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+            err_bin.chmod(0o755)
+            out_eng = base / "out_eng"
+            rc = ct.main(
+                [
+                    "--targets", str(targets_tsv),
+                    "--binary", str(err_bin),
+                    "--out", str(out_eng),
+                    "--total-budget-secs", "2",
+                    "--mode", "baseline",
+                ]
+            )
+            self.assertEqual(rc, ct.EXIT_ENGINE_ERROR)
+            s_ee = json.loads((out_eng / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(s_ee["campaign_status"], "ENGINE_ERROR")
+            self.assertEqual(s_ee["engine_errors"], 1)
+            self.assertEqual(s_ee["per_target"][0]["status"], ct.STATUS_ENGINE_ERROR)
+
+            # 4. Mixed ENGINE_ERROR + NOT_RUN -> CLI exit 1 takes precedence
+            targets_two = base / "targets_two.tsv"
+            targets_two.write_text(
+                "a01\t1\t1\t2\t0\t-\tsrc/a.c:1:1 f: x < y\n"
+                "a02\t2\t1\t2\t0\t-\tsrc/a.c:2:1 f: x > y\n",
+                encoding="utf-8",
+            )
+            calls_mixed = [0]
+
+            def _mixed_run(cmd, cwd, env, stdout, stderr, timeout):
+                calls_mixed[0] += 1
+                return ct.subprocess.CompletedProcess(cmd, 2, b"", b"")
+
+            out_mixed = base / "out_mixed"
+            with mock.patch.object(ct.subprocess, "run", side_effect=_mixed_run):
+                # Use baseline with budget=2s and force second target to see <1s remaining
+                real_mono = time.monotonic
+                base_t = real_mono()
+                ticks = iter([base_t, base_t, base_t, base_t, base_t, base_t + 1.5, base_t + 1.5])
+                with mock.patch.object(ct.time, "monotonic", side_effect=lambda: next(ticks, base_t + 1.5)):
+                    rc = ct.main(
+                        [
+                            "--targets", str(targets_two),
+                            "--binary", str(err_bin),
+                            "--out", str(out_mixed),
+                            "--total-budget-secs", "2",
+                            "--mode", "baseline",
+                        ]
+                    )
+            self.assertEqual(rc, ct.EXIT_ENGINE_ERROR)
+            s_mx = json.loads((out_mixed / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(s_mx["status_counts"][ct.STATUS_ENGINE_ERROR], 1)
+            self.assertEqual(s_mx["status_counts"][ct.STATUS_NOT_RUN], 1)
+
+            # 5. Witness exclusive creation (xb): pre-existing file must NOT be overwritten
+            reg_dir = base / "preexisting_reg"
+            reg_dir.mkdir()
+            existing = reg_dir / "a01.input"
+            existing.write_bytes(b"ORIGINAL_WITNESS")
+            t_dup = ct.MutantTarget(
+                id="a01", site="1", rule="1", op="2", param="0",
+                label="src/a.c:1:1 f: x < y", file_path="src/a.c", func_name="f",
+            )
+            mock_bin = _write_mock(base)
+            ran = ct._run_target_slice(
+                t=t_dup,
+                binary=str(mock_bin),
+                seed_dir=None,
+                shared_dirs=[],
+                env_flags={},
+                secs=1,
+                runs=10,
+                max_len=64,
+                regressions_dir=reg_dir,
+                share_dests=[],
+                seed_num=1,
+                deadline=time.monotonic() + 5.0,
+            )
+            self.assertFalse(ran)
+            self.assertFalse(t_dup.killed)
+            self.assertEqual(t_dup.status, ct.STATUS_INCONCLUSIVE)
+            self.assertIn("witness_exists", t_dup.notes)
+            self.assertEqual(existing.read_bytes(), b"ORIGINAL_WITNESS")
+
+            # 6. Empty required field, leading-dot ID, invalid/out-of-range numeric fields, and case-insensitive collision
+            for name, content in (
+                ("empty_field.tsv", "a01\t\t1\t2\t0\t-\tsrc/a.c:1:1 f: x < y\n"),
+                ("dot_id.tsv", ".hidden\t1\t1\t2\t0\t-\tsrc/a.c:1:1 f: x < y\n"),
+                ("trailing_site.tsv", "a01\t1oops\t1\t2\t0\t-\tsrc/a.c:1:1 f: x < y\n"),
+                ("neg_rule.tsv", "a01\t1\t-1\t2\t0\t-\tsrc/a.c:1:1 f: x < y\n"),
+                ("overflow_op.tsv", "a01\t1\t1\t4294967296\t0\t-\tsrc/a.c:1:1 f: x < y\n"),
+                ("bad_hex_param.tsv", "a01\t1\t1\t2\t0xZZ\t-\tsrc/a.c:1:1 f: x < y\n"),
+                ("overflow_param.tsv", "a01\t1\t1\t2\t10000000000000000\t-\tsrc/a.c:1:1 f: x < y\n"),
+                (
+                    "case_collision.tsv",
+                    "A01\t1\t1\t2\t0\t-\tsrc/a.c:1:1 f: x < y\n"
+                    "a01\t2\t1\t2\t0\t-\tsrc/a.c:2:1 f: x > y\n",
+                ),
+            ):
+                p = base / name
+                p.write_text(content, encoding="utf-8")
+                with self.assertRaises(ValueError) as cm:
+                    ct.load_targets(p, None, None)
+                self.assertRegex(str(cm.exception), r":[12]:")
+
+            # Valid hex param (e.g., deadbeef) must be accepted
+            hex_ok = base / "hex_ok.tsv"
+            hex_ok.write_text("h01\t1\t1\t2\tdeadbeef\t-\tsrc/a.c:1:1 f: x < y\n", encoding="utf-8")
+            self.assertEqual(len(ct.load_targets(hex_ok, None, None)), 1)
+
+            # 7. Non-executable binary rejected with CLI exit 2 before creating --out
+            non_exec = base / "non_exec_bin"
+            non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            non_exec.chmod(0o644)
+            out_non_exec = base / "out_non_exec"
+            rc = ct.main(
+                [
+                    "--targets", str(targets_tsv),
+                    "--binary", str(non_exec),
+                    "--out", str(out_non_exec),
+                    "--total-budget-secs", "2",
+                ]
+            )
+            self.assertEqual(rc, ct.EXIT_INPUT_ERROR)
+            self.assertFalse(out_non_exec.exists())
+
+            # 8. Subprocess OSError during explore, repro_orig, and repro_mut -> ENGINE_ERROR with summary preserved
+            for stage in ("explore", "repro_orig", "repro_mut"):
+                out_os = base / f"out_oserr_{stage}"
+
+                def _make_oserr_run(fail_stage: str):
+                    def _run(cmd, cwd, env, stdout, stderr, timeout):
+                        summary_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("-tf_summary="))
+                        art_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("-artifact_prefix="))
+                        is_repro = Path(cmd[-1]).is_file()
+                        if not is_repro:
+                            if fail_stage == "explore":
+                                raise PermissionError(13, "Permission denied")
+                            art_file = Path(f"{art_arg}crash-1")
+                            art_file.write_bytes(b"BOOM")
+                            Path(summary_arg).write_text(
+                                json.dumps({"status": "crash", "exit_code": 77, "execs": 5, "artifact_path": str(art_file)}),
+                                encoding="utf-8",
+                            )
+                            return ct.subprocess.CompletedProcess(cmd, 77, b"", b"")
+                        if env.get("TF_ORIG_ONLY") == "1":
+                            if fail_stage == "repro_orig":
+                                raise FileNotFoundError(2, "No such file")
+                            Path(summary_arg).write_text(
+                                json.dumps({"status": "ok", "exit_code": 0, "execs": 1}),
+                                encoding="utf-8",
+                            )
+                            return ct.subprocess.CompletedProcess(cmd, 0, b"", b"")
+                        if fail_stage == "repro_mut":
+                            raise FileNotFoundError(2, "No such file")
+                        raise AssertionError("unreachable")
+                    return _run
+
+                with mock.patch.object(ct.subprocess, "run", side_effect=_make_oserr_run(stage)):
+                    rc = ct.main(
+                        [
+                            "--targets", str(targets_tsv),
+                            "--binary", str(dummy_bin),
+                            "--out", str(out_os),
+                            "--total-budget-secs", "2",
+                            "--mode", "baseline",
+                        ]
+                    )
+                self.assertEqual(rc, ct.EXIT_ENGINE_ERROR, f"stage={stage}")
+                s_os = json.loads((out_os / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(s_os["engine_errors"], 1)
+                self.assertEqual(s_os["per_target"][0]["status"], ct.STATUS_ENGINE_ERROR)
+
+            # 9. Boolean exit_code (false == 0 in Python) must be rejected as INCONCLUSIVE even with valid execs
+            def _bool_exit_run(cmd, cwd, env, stdout, stderr, timeout):
+                summary_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("-tf_summary="))
+                Path(summary_arg).write_text(
+                    json.dumps({"status": "ok", "exit_code": False, "execs": 1}),
+                    encoding="utf-8",
+                )
+                return ct.subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            out_bool = base / "out_bool_exit"
+            with mock.patch.object(ct.subprocess, "run", side_effect=_bool_exit_run):
+                rc = ct.main(
+                    [
+                        "--targets", str(targets_tsv),
+                        "--binary", str(dummy_bin),
+                        "--out", str(out_bool),
+                        "--total-budget-secs", "2",
+                        "--mode", "baseline",
+                    ]
+                )
+            self.assertEqual(rc, ct.EXIT_INCOMPLETE)
+            s_bl = json.loads((out_bool / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(s_bl["per_target"][0]["status"], ct.STATUS_INCONCLUSIVE)
+
+            # 10. Witness write failure leaves no partial final file or temp file
+            fail_reg = base / "fail_reg"
+            fail_reg.mkdir()
+            t_wfail = ct.MutantTarget(
+                id="w01", site="1", rule="1", op="2", param="0",
+                label="src/a.c:1:1 f: x < y", file_path="src/a.c", func_name="f",
+            )
+            with mock.patch.object(ct.os, "link", side_effect=OSError(28, "No space left")):
+                ran = ct._run_target_slice(
+                    t=t_wfail,
+                    binary=str(mock_bin),
+                    seed_dir=None,
+                    shared_dirs=[],
+                    env_flags={},
+                    secs=1,
+                    runs=10,
+                    max_len=64,
+                    regressions_dir=fail_reg,
+                    share_dests=[],
+                    seed_num=1,
+                    deadline=time.monotonic() + 5.0,
+                )
+            self.assertFalse(ran)
+            self.assertEqual(t_wfail.status, ct.STATUS_INCONCLUSIVE)
+            self.assertEqual(list(fail_reg.iterdir()), [])
+
+            # 11. Deeply nested JSON summary must NOT raise RecursionError; classified as INCONCLUSIVE (exit 3)
+            deep_json = "[" * 2000 + "]" * 2000
+            for stage in ("explore", "repro_orig", "repro_mut"):
+                out_deep = base / f"out_deep_{stage}"
+
+                def _make_deep_run(bad_stage: str):
+                    def _run(cmd, cwd, env, stdout, stderr, timeout):
+                        summary_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("-tf_summary="))
+                        art_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("-artifact_prefix="))
+                        is_repro = Path(cmd[-1]).is_file()
+                        if not is_repro:
+                            if bad_stage == "explore":
+                                Path(summary_arg).write_text(deep_json, encoding="utf-8")
+                                return ct.subprocess.CompletedProcess(cmd, 0, b"", b"")
+                            art_file = Path(f"{art_arg}crash-1")
+                            art_file.write_bytes(b"BOOM")
+                            Path(summary_arg).write_text(
+                                json.dumps({"status": "crash", "exit_code": 77, "execs": 5, "artifact_path": str(art_file)}),
+                                encoding="utf-8",
+                            )
+                            return ct.subprocess.CompletedProcess(cmd, 77, b"", b"")
+                        if env.get("TF_ORIG_ONLY") == "1":
+                            if bad_stage == "repro_orig":
+                                Path(summary_arg).write_text(deep_json, encoding="utf-8")
+                                return ct.subprocess.CompletedProcess(cmd, 0, b"", b"")
+                            Path(summary_arg).write_text(
+                                json.dumps({"status": "ok", "exit_code": 0, "execs": 1}),
+                                encoding="utf-8",
+                            )
+                            return ct.subprocess.CompletedProcess(cmd, 0, b"", b"")
+                        Path(summary_arg).write_text(deep_json, encoding="utf-8")
+                        return ct.subprocess.CompletedProcess(cmd, 77, b"", b"")
+                    return _run
+
+                with mock.patch.object(ct.subprocess, "run", side_effect=_make_deep_run(stage)):
+                    rc = ct.main(
+                        [
+                            "--targets", str(targets_tsv),
+                            "--binary", str(dummy_bin),
+                            "--out", str(out_deep),
+                            "--total-budget-secs", "2",
+                            "--mode", "baseline",
+                        ]
+                    )
+                self.assertEqual(rc, ct.EXIT_INCOMPLETE, f"deep json stage={stage}")
+                s_dp = json.loads((out_deep / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(s_dp["engine_errors"], 0)
+                self.assertEqual(s_dp["per_target"][0]["status"], ct.STATUS_INCONCLUSIVE)
+
+            # 12. Untrusted child status string containing '_oserror:' must NOT misclassify as ENGINE_ERROR
+            def _spoof_status_run(cmd, cwd, env, stdout, stderr, timeout):
+                summary_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("-tf_summary="))
+                Path(summary_arg).write_text(
+                    json.dumps({"status": "foo_oserror:1", "exit_code": 0, "execs": 1}),
+                    encoding="utf-8",
+                )
+                return ct.subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            out_spoof = base / "out_spoof"
+            with mock.patch.object(ct.subprocess, "run", side_effect=_spoof_status_run):
+                rc = ct.main(
+                    [
+                        "--targets", str(targets_tsv),
+                        "--binary", str(dummy_bin),
+                        "--out", str(out_spoof),
+                        "--total-budget-secs", "2",
+                        "--mode", "baseline",
+                    ]
+                )
+            self.assertEqual(rc, ct.EXIT_INCOMPLETE)
+            s_sp = json.loads((out_spoof / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(s_sp["engine_errors"], 0)
+            self.assertEqual(s_sp["per_target"][0]["status"], ct.STATUS_INCONCLUSIVE)
+
+            # 13. Invalid --runs / --max-len (below lower bound and above engine upper bound) rejected with CLI exit 2
+            for flag, val in (
+                ("--runs", "0"),
+                ("--runs", "-2"),
+                ("--runs", str(ct.MAX_ENGINE_RUNS + 1)),
+                ("--max-len", "0"),
+                ("--max-len", str(ct.MAX_ENGINE_LEN + 1)),
+            ):
+                out_inv = base / f"out_inv_{flag.lstrip('-')}_{val}"
+                rc = ct.main(
+                    [
+                        "--targets", str(targets_tsv),
+                        "--binary", str(dummy_bin),
+                        "--out", str(out_inv),
+                        "--total-budget-secs", "2",
+                        flag, val,
+                    ]
+                )
+                self.assertEqual(rc, ct.EXIT_INPUT_ERROR)
+                self.assertFalse(out_inv.exists())
+
+            # 13b. CSV field size overflow rejected as input error (CLI exit 2) without traceback
+            oversize_tsv = base / "oversize_field.tsv"
+            oversize_tsv.write_text(
+                "a01\t1\t1\t2\t0\t-\t" + ("x" * (csv.field_size_limit() + 16)) + "\n",
+                encoding="utf-8",
+            )
+            out_csv_err = base / "out_csv_err"
+            rc = ct.main(
+                [
+                    "--targets", str(oversize_tsv),
+                    "--binary", str(dummy_bin),
+                    "--out", str(out_csv_err),
+                    "--total-budget-secs", "2",
+                ]
+            )
+            self.assertEqual(rc, ct.EXIT_INPUT_ERROR)
+            self.assertFalse(out_csv_err.exists())
+
+            # 13c. Repro engine config error (rc=2) in repro_orig and repro_mut -> ENGINE_ERROR (CLI exit 1)
+            for stage in ("repro_orig", "repro_mut"):
+                out_repro_rc = base / f"out_repro_rc2_{stage}"
+
+                def _make_repro_rc2_run(bad_stage: str):
+                    def _run(cmd, cwd, env, stdout, stderr, timeout):
+                        summary_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("-tf_summary="))
+                        art_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("-artifact_prefix="))
+                        is_repro = Path(cmd[-1]).is_file()
+                        if not is_repro:
+                            art_file = Path(f"{art_arg}crash-1")
+                            art_file.write_bytes(b"BOOM")
+                            Path(summary_arg).write_text(
+                                json.dumps({"status": "crash", "exit_code": 77, "execs": 5, "artifact_path": str(art_file)}),
+                                encoding="utf-8",
+                            )
+                            return ct.subprocess.CompletedProcess(cmd, 77, b"", b"")
+                        if env.get("TF_ORIG_ONLY") == "1":
+                            if bad_stage == "repro_orig":
+                                return ct.subprocess.CompletedProcess(cmd, 2, b"", b"bad flag\n")
+                            Path(summary_arg).write_text(
+                                json.dumps({"status": "ok", "exit_code": 0, "execs": 1}),
+                                encoding="utf-8",
+                            )
+                            return ct.subprocess.CompletedProcess(cmd, 0, b"", b"")
+                        return ct.subprocess.CompletedProcess(cmd, 2, b"", b"bad flag\n")
+                    return _run
+
+                with mock.patch.object(ct.subprocess, "run", side_effect=_make_repro_rc2_run(stage)):
+                    rc = ct.main(
+                        [
+                            "--targets", str(targets_tsv),
+                            "--binary", str(dummy_bin),
+                            "--out", str(out_repro_rc),
+                            "--total-budget-secs", "2",
+                            "--mode", "baseline",
+                        ]
+                    )
+                self.assertEqual(rc, ct.EXIT_ENGINE_ERROR, f"repro rc=2 stage={stage}")
+                s_rr = json.loads((out_repro_rc / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(s_rr["engine_errors"], 1)
+                self.assertEqual(s_rr["per_target"][0]["status"], ct.STATUS_ENGINE_ERROR)
+
+            # 14. Parent TF_ORIG_ONLY=1 must be overridden to 0 for explore and repro_mut, and 1 only for repro_orig
+            seen_orig_only = []
+
+            def _orig_env_run(cmd, cwd, env, stdout, stderr, timeout):
+                summary_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("-tf_summary="))
+                art_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("-artifact_prefix="))
+                is_repro = Path(cmd[-1]).is_file()
+                seen_orig_only.append((is_repro, env.get("TF_ORIG_ONLY")))
+                if not is_repro:
+                    art_file = Path(f"{art_arg}crash-1")
+                    art_file.write_bytes(b"BOOM")
+                    Path(summary_arg).write_text(
+                        json.dumps({"status": "crash", "exit_code": 77, "execs": 5, "artifact_path": str(art_file)}),
+                        encoding="utf-8",
+                    )
+                    return ct.subprocess.CompletedProcess(cmd, 77, b"", b"")
+                if env.get("TF_ORIG_ONLY") == "1":
+                    Path(summary_arg).write_text(
+                        json.dumps({"status": "ok", "exit_code": 0, "execs": 1}),
+                        encoding="utf-8",
+                    )
+                    return ct.subprocess.CompletedProcess(cmd, 0, b"", b"")
+                Path(summary_arg).write_text(
+                    json.dumps({"status": "crash", "exit_code": 77, "execs": 1}),
+                    encoding="utf-8",
+                )
+                return ct.subprocess.CompletedProcess(cmd, 77, b"", b"")
+
+            old_orig = os.environ.get("TF_ORIG_ONLY")
+            try:
+                os.environ["TF_ORIG_ONLY"] = "1"
+                out_env = base / "out_env_override"
+                with mock.patch.object(ct.subprocess, "run", side_effect=_orig_env_run):
+                    rc = ct.main(
+                        [
+                            "--targets", str(targets_tsv),
+                            "--binary", str(dummy_bin),
+                            "--out", str(out_env),
+                            "--total-budget-secs", "2",
+                            "--mode", "baseline",
+                        ]
+                    )
+                self.assertEqual(rc, ct.EXIT_OK)
+                self.assertEqual(seen_orig_only, [(False, "0"), (True, "1"), (True, "0")])
+            finally:
+                if old_orig is None:
+                    os.environ.pop("TF_ORIG_ONLY", None)
+                else:
+                    os.environ["TF_ORIG_ONLY"] = old_orig
+
+            # 15. Zero/missing/bool execs in explore or repro must be INCONCLUSIVE (and never save witness)
+            for tag, bad_execs in (("zero", 0), ("bool", True), ("missing", None)):
+                out_ex = base / f"out_execs_{tag}"
+
+                def _make_execs_run(val):
+                    def _run(cmd, cwd, env, stdout, stderr, timeout):
+                        summary_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("-tf_summary="))
+                        payload = {"status": "ok", "exit_code": 0}
+                        if val is not None:
+                            payload["execs"] = val
+                        Path(summary_arg).write_text(json.dumps(payload), encoding="utf-8")
+                        return ct.subprocess.CompletedProcess(cmd, 0, b"", b"")
+                    return _run
+
+                with mock.patch.object(ct.subprocess, "run", side_effect=_make_execs_run(bad_execs)):
+                    rc = ct.main(
+                        [
+                            "--targets", str(targets_tsv),
+                            "--binary", str(dummy_bin),
+                            "--out", str(out_ex),
+                            "--total-budget-secs", "2",
+                            "--mode", "baseline",
+                        ]
+                    )
+                self.assertEqual(rc, ct.EXIT_INCOMPLETE, f"execs={tag}")
+                s_ex = json.loads((out_ex / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(s_ex["per_target"][0]["status"], ct.STATUS_INCONCLUSIVE)
 
 
 if __name__ == "__main__":

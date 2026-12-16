@@ -16,7 +16,7 @@ Prebuilt archives (`linux-x86_64`, `darwin-arm64`) with SHA-256 checksums are pu
 curl -fsSL https://raw.githubusercontent.com/t-k/targeted-fuzzing/main/scripts/install.sh | sh
 ```
 
-By default this verifies `SHA256SUMS.txt` and installs `tf-cc`, `tf-cxx`, `libtf_fuzzer.a`, and `tf_fuzzer.h` into `~/.local` (override with `PREFIX=/usr/local` or pin a release with `VERSION=v0.1.1`). Make sure `~/.local/bin` is in your `PATH`.
+By default this verifies `SHA256SUMS.txt` and installs `tf-cc`, `tf-cxx`, `libtf_fuzzer.a`, and `tf_fuzzer.h` into `~/.local` (override with `PREFIX=/usr/local` or pin a release with `VERSION=v0.2.0`). Make sure `~/.local/bin` is in your `PATH`.
 
 Or download and extract a release tarball manually from [GitHub Releases](https://github.com/t-k/targeted-fuzzing/releases).
 
@@ -97,9 +97,10 @@ python3 eval/campaign_targeted.py \
   --out out_campaign/
 ```
 
-Outputs:
-- `out_campaign/regressions/<mutant_id>.input`: verified regression inputs (original exits `0`, mutant reproduces the exact failure).
-- `out_campaign/summary.json`: per-target metrics (`reached`, `infected`, `prop_div`, `prop_checked`, `attempts`, `elapsed_secs`) and `oracle_or_equiv_candidates`.
+Outputs & Exit Codes:
+- `out_campaign/regressions/<sanitized_id>.input`: verified regression inputs (named from the sanitized mutant ID; original exits `0` with summary status `ok`, mutant reproduces the same failure class — `crash` or `timeout` — published atomically without overwriting existing files; duplicate mutant IDs, case-insensitive filename collisions, and malformed/out-of-range target rows are rejected up front).
+- `out_campaign/summary.json`: `campaign_status` (`COMPLETE` / `INCOMPLETE` / `ENGINE_ERROR`), `status_counts`, per-target `status` (`KILLED_VERIFIED`, `NOT_KILLED_WITHIN_BUDGET`, `NOT_RUN`, `INCONCLUSIVE`, `ENGINE_ERROR`), per-target metrics (`reached`, `infected`, `prop_div`, `prop_checked`, `attempts`, `elapsed_secs`, `notes`), and `oracle_or_equiv_candidates`.
+- CLI exit codes: `0` when all targets finish as `KILLED_VERIFIED` or `NOT_KILLED_WITHIN_BUDGET` with `0` engine errors; `1` when any target hits `ENGINE_ERROR` (takes precedence over `3`); `2` on invalid arguments, non-executable binary, or malformed/duplicate input TSV; `3` when `engine_errors == 0` and any target is `INCONCLUSIVE` (e.g., parent timeout, missing/invalid summary, failed replay) or `NOT_RUN` (insufficient budget).
 
 ## Benchmarks & Evidence
 
@@ -109,16 +110,18 @@ All comparisons below were measured under identical hardware and compiler flags 
 
 - **Throughput & Stability (60s soak)**: **7.71M exec/s** (462.8M executions, peak RSS 708 MiB, 0 errors) — [docs/evidence/2026-12-13-linux-arm64.json](docs/evidence/2026-12-13-linux-arm64.json).
 - **Synthetic Benchmark (`eval/bench_compare.py`)**: **1,368,755 vs 639,860 exec/s (2.14×)**, **20/25 vs 13/25** finds.
-- **B1 Real-Project Archive (`pulsec` compiler, 10 targets × 10 trials × 15s)**:
-  - `lf_plain` (libFuzzer): `25/100`
-  - `tf_plain` (`libtf_fuzzer`): **`36/100`** (worse: `0`)
-  - `tf_dist_i2s` (adaptive bandit): **`39/100`** (better: `4`, worse: `0`)
+- **B1 Real-Project Archive (`pulsec` compiler, 10 targets × 10 trials × 15s / 500k runs cap)**:
+  - `lf_plain` (libFuzzer): `25/100` (`5/10` targets)
+  - `tf_plain` (`libtf_fuzzer`): **`36/100`** (`5/10` targets: `+1` newly detected, `-1` missed; `worse: 0` indicates zero statistically significant regressions at `p < 0.05`)
+  - `tf_dist_i2s` (adaptive bandit): **`39/100`** (`better: 4`, `worse: 0` at `p < 0.05`)
   - Archive: [docs/evidence/archives/2026-12-13-b1-pulsec](docs/evidence/archives/2026-12-13-b1-pulsec)
-- **B2 Synthetic Bug-Finding Archive (5 synthetic targets in `eval/bench_targets.c`: magic, memcmp, TLV, checksum, state machine; 10 trials × 3s each)**:
-  - `lf_plain` (libFuzzer): `30/50` (4/5 targets)
-  - `tf_plain` (`libtf_fuzzer`): **`41/50`** (5/5 targets, mean Vargha-Delaney A12 = `0.894`, worse: `0`)
+- **B2 Synthetic Bug-Finding Archive (5 synthetic targets in `eval/bench_targets.c`: magic, memcmp, TLV, checksum, state machine; 10 trials × up to 3s / 500k runs cap each)**:
+  - `lf_plain` (libFuzzer): `30/50` (`4/5` targets)
+  - `tf_plain` (`libtf_fuzzer`): **`41/50`** (`5/5` targets, mean Vargha-Delaney A12 = `0.894`, `worse: 0`; note: all 29 undetected trials reached the 500k-run cap before 3s)
   - Archive: [docs/evidence/archives/2026-12-13-b2-suite](docs/evidence/archives/2026-12-13-b2-suite)
-- **Real-Project `pulsetok` (`vocab`, 10 targets × 10 trials × 20s)**: `lf_plain` `2/100` vs `tf_plain` **`9/100`** (A12 = `0.89`, `p = 0.002`, worse: `0`).
+- **Supplementary `pulsetok` Run (`vocab`, 10 targets × 10 trials × 20s / 500k runs cap, unarchived)**: `lf_plain` `2/100` (`1/10` targets) vs `tf_plain` **`9/100`** (`1/10` targets; on the single detected target `ptok_hf_json.c:336`: `lf_plain` `2/10` vs `tf_plain` `9/10`, `tf_plain` 10-trial median `10.03s`, per-target Mann-Whitney `A12 = 0.89`, `p = 0.002`; 10-target mean `A12 = 0.539` with the other 9 targets tied at `0/10`, `worse: 0`).
+
+> Note: The B1 and B2 archives above were captured at commit `1d02ba2` (an ancestor of `v0.1.0`, before `v0.1.2` unified `eval/trial.sh` to parent-process monotonic timing for all variants; even subtracting `0.999s` from every `lf_plain` detection time in the B1 archive still passes `eval/replacement.py`).
 
 Reproduce the official replacement verdict locally:
 
@@ -153,8 +156,8 @@ On previously unkilled surviving mutants (including all classification, sharing,
 - **F\* proofs**:
   - `fstar/TfInfect.fst`: formally verified infection-set distance geometry, extracted directly via KaRaMeL to `runtime/generated/TfInfect.{h,c}`.
   - `fstar/TfBandit.fst`: formally verified mathematical bounds for the integer adaptive bandit (`harness/tf_bandit.c` is tested against PICT cases in `test/test_bandit.c`).
-- **TLA+ models** (`tla/*.tla`): model-checks `TfFuzzer`, `TfMinimize`, `TfFork`, `TfCampaign`, `TfBoundary`, and `Archive`.
-- **PICT combinatorial suites & CI**: 11 pairwise/3-way PICT models (`test/*.pict`) and GitHub Actions CI across `ubuntu-latest` (x86_64) and `macos-15` (arm64).
+- **TLA+ models** (`tla/*.tla`): model-checks `TfFuzzer`, `TfMinimize`, `TfFork`, `TfCampaign`, `TfCampaignStatus`, `TfBoundary`, and `Archive`.
+- **PICT combinatorial suites & CI**: 12 pairwise/3-way PICT models (`test/*.pict`) and GitHub Actions CI across `ubuntu-latest` (x86_64) and `macos-15` (arm64).
 
 ## Build from Source
 

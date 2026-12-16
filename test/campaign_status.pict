@@ -1,0 +1,8 @@
+Slice1: not_run, ok_valid, ok_missing_summary, ok_bad_status, parent_timeout, crash_verified, crash_repro_fail, engine_err
+Slice2: none, ok_valid, parent_timeout, crash_verified, engine_err
+InputValidity: valid, dup_id, filename_collision, malformed_row, bad_id
+
+IF [InputValidity] <> "valid" THEN [Slice1] = "not_run" AND [Slice2] = "none";
+IF [Slice1] = "crash_verified" THEN [Slice2] = "none";
+IF [Slice1] = "engine_err" THEN [Slice2] = "none";
+IF [Slice1] = "not_run" THEN [Slice2] = "none";

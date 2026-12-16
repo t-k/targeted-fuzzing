@@ -5,6 +5,19 @@ All notable changes to `targeted-fuzzing` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-17
+
+### Changed
+- **Explicit 5-state target classification and non-zero CI exit codes in `eval/campaign_targeted.py`**: each target now records an explicit `status` (`KILLED_VERIFIED`, `NOT_KILLED_WITHIN_BUDGET`, `NOT_RUN`, `INCONCLUSIVE`, or `ENGINE_ERROR`) aggregated monotonically across slices, and `summary.json` adds `campaign_status` (`COMPLETE` / `INCOMPLETE` / `ENGINE_ERROR`), `status_counts`, `not_killed_count`, `not_run_count`, and `inconclusive_count`. Parent timeouts (`parent_timeout`), `rc == 0` runs with missing/invalid/non-`ok` summaries, failed/incomplete replays, and unrun targets (`attempts == 0`) are no longer masked as normal undetected runs, and the CLI now exits `1` on `ENGINE_ERROR`, `2` on input/argument errors, and `3` on `INCOMPLETE` (`INCONCLUSIVE` or `NOT_RUN`) instead of `0`. *Migration*: CI scripts invoking `eval/campaign_targeted.py` should treat exit code `0` as complete evaluation and handle `1`/`2`/`3` as failures.
+- **Strict target TSV validation, launch error handling, and atomic exclusive witness writes in `eval/campaign_targeted.py`**: `load_targets()` now rejects malformed rows (`< 7` columns or empty required fields), non-integer or out-of-range `site`/`rule`/`op` (uint32 decimal) and `param` (uint64 hex), duplicate mutant IDs, invalid regression IDs (`.`, `..`, leading dot), and case-insensitive sanitized regression filename collisions (e.g., `a/1` vs `a:1`, `A01` vs `a01`) with line-numbered `ValueError` (CLI exit `2`) before creating `--out`. Non-executable `--binary` paths and invalid `--runs`/`--max-len` (`< 1`) are rejected up front (CLI exit `2`), exploration and mutant replay explicitly force `TF_ORIG_ONLY=0`, runtime subprocess `OSError` failures are recorded via a structured flag as `ENGINE_ERROR` with `summary.json` preserved, deeply nested summary JSON (`RecursionError`) is safely rejected as `INCONCLUSIVE`, summary validation requires exact non-boolean integer `exit_code` and positive integer `execs` across explore and replay, and regression witnesses are written to a same-directory temporary file and published atomically via `os.link` so existing files are never overwritten and partial files are never left at the final path.
+- **Clarified `README.md` benchmark & replay wording**:
+  - Corrected the `pulsetok` supplementary run summary to distinguish per-target Mann-Whitney `A12 = 0.89, p = 0.002` on the single detected target (`ptok_hf_json.c:336`, `lf_plain` `2/10` vs `tf_plain` `9/10`, `tf_plain` 10-trial median `10.03s`) from the 10-target mean `A12 = 0.539` and noted that raw `pulsetok` trial logs are unarchived.
+  - Narrowed witness replay wording from `exact failure` to `same failure class (crash or timeout)` and noted the sanitized witness filename.
+  - Documented B1 per-target counts (`5/10` targets: `+1` newly detected, `-1` missed; `worse: 0` at `p < 0.05`), B2 `500k` runs cap (all 29 undetected trials reached 500k runs before 3s), and the archive capture commit (`1d02ba2`, ancestor of `v0.1.0`).
+
+### Added
+- **Formal state-transition verification and combinatorial tests for campaign statuses** (`tla/TfCampaignStatus.tla`, `tla/TfCampaignStatus.cfg`, `test/campaign_status.pict`, `test/campaign_status.seed.tsv`, `test/campaign_status.tsv`, `test/test_campaign_targeted.py`): added TLC model checking for the 5-state status lattice and CLI exit-code invariants, plus 32-row 3-way PICT tests and CLI exit-code/input-validation regression tests.
+
 ## [0.1.6] - 2026-12-14
 
 ### Performance
