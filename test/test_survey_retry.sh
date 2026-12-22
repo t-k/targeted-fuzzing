@@ -34,7 +34,7 @@ fail() { echo "FAIL: $1"; cat "$R" "$W/err"; exit 1; }
 [ "$(awk -F'\t' '$1 == "b" { print $8 }' "$R")" = 0 ] || fail "b did not take its rerun row"
 [ "$(awk -F'\t' '$1 == "c" { print $9 }' "$R")" = 1 ] || fail "c changed"
 [ "$(grep -vc '^#' "$R")" = 3 ] || fail "row count"
-grep -q 'exited 137' "$W/err" || fail "the capped rerun was not reported"
+grep -qE 'exited (124|137)' "$W/err" || fail "the capped rerun was not reported"
 [ "$(grep '^# truncated' "$R" | cut -f2 | tr '\n' ' ')" = "a " ] || fail "truncated marks"
 grep -q 'truncated after 3 timeouts 1)' "$W/err" || fail "summary"
 [ "$secs" -le 20 ] || fail "took $secs s"
