@@ -53,12 +53,18 @@ jobs:
           sh test/test_fuzzer.sh
           sh test/test_fuzzer_ops.sh
           sh test/test_fuzzer_advanced.sh
+          sh test/test_fuzzer_reliability.sh
+          sh test/test_history.sh
+          if command -v timeout >/dev/null 2>&1; then
+            sh test/test_survey_retry.sh
+          fi
 
-      - name: Run bandit, cov_regions & Python unit tests
+      - name: Run policy, bandit, cov_regions & Python unit tests
         env:
           CC: ${{ matrix.cc }}
         run: |
-          make CC="$CC" "build/$(uname -s)-$(uname -m)/test_bandit" "build/$(uname -s)-$(uname -m)/test_cov_regions"
+          make CC="$CC" "build/$(uname -s)-$(uname -m)/test_policy" "build/$(uname -s)-$(uname -m)/test_bandit" "build/$(uname -s)-$(uname -m)/test_cov_regions"
+          "./build/$(uname -s)-$(uname -m)/test_policy"
           "./build/$(uname -s)-$(uname -m)/test_bandit" test/bandit.tsv
           "./build/$(uname -s)-$(uname -m)/test_cov_regions" test/cov_regions.tsv
           if [ "$(uname -m)" = "x86_64" ] && grep -qw avx2 /proc/cpuinfo; then

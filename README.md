@@ -16,7 +16,7 @@ Prebuilt archives (`linux-x86_64`, `darwin-arm64`) with SHA-256 checksums are pu
 curl -fsSL https://raw.githubusercontent.com/t-k/targeted-fuzzing/main/scripts/install.sh | sh
 ```
 
-By default this verifies `SHA256SUMS.txt` and installs `tf-cc`, `tf-cxx`, `libtf_fuzzer.a`, and `tf_fuzzer.h` into `~/.local` (override with `PREFIX=/usr/local` or pin a release with `VERSION=v0.2.0`). Make sure `~/.local/bin` is in your `PATH`.
+By default this verifies `SHA256SUMS.txt` and installs `tf-cc`, `tf-cxx`, `libtf_fuzzer.a`, and `tf_fuzzer.h` into `~/.local` (override with `PREFIX=/usr/local` or pin a release with `VERSION=v0.2.1`). Make sure `~/.local/bin` is in your `PATH`.
 
 Or download and extract a release tarball manually from [GitHub Releases](https://github.com/t-k/targeted-fuzzing/releases).
 

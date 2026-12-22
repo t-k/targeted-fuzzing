@@ -38,14 +38,14 @@ set -e
 [ "$rc" -eq 77 ] || { echo "FAIL -fork=2 crash: expected rc=77, got $rc"; cat "$W/fork_crash.log"; exit 1; }
 [ -n "$(/bin/ls -A "$W/fork_art")" ] || { echo "FAIL -fork=2: no artifact saved"; exit 1; }
 
-# 5. Shared-memory -fork=2 -ignore_crashes=1 continues until time limit and exits 0
+# 5. Shared-memory -fork=2 -ignore_crashes=1 continues until time limit and exits 0 (when below respawn cap)
 mkdir -p "$W/ign_art"
-TF_TEST_MODE=crash_now "$W/c_dropin" -fork=2 -ignore_crashes=1 -seed=1 -max_total_time=1 \
+TF_MAX_RESPAWNS=50000 TF_TEST_MODE=crash_now "$W/c_dropin" -fork=2 -ignore_crashes=1 -seed=1 -max_total_time=1 \
   -artifact_prefix="$W/ign_art/" -tf_summary="$W/ign_summary.json" >/dev/null 2>"$W/ign.log"
 python3 - "$W/ign_summary.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
-assert d["status"] == "ok" and d["exit_code"] == 0, d
+assert d["status"] == "ok" and d["exit_code"] == 0 and d["execs"] > 0 and d["crashes"] > 0, d
 PY
 
 # 6. Auto-token & balanced-span structure mutator test

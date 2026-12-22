@@ -1,5 +1,7 @@
 # Host-side checks. Campaigns run in the sandbox: see eval/README.md.
-CC ?= /usr/bin/clang
+ifeq ($(origin CC),default)
+CC := $(shell if [ -x /usr/bin/clang ]; then echo /usr/bin/clang; else command -v clang || echo cc; fi)
+endif
 RT := build/eval/tmt-c/src/src/runtime
 # The sandbox's clone carries the host's build/, so binaries are kept per platform.
 PLAT := $(shell uname -sm | tr ' ' -)
@@ -8,6 +10,7 @@ FLIP := build/$(PLAT)/test_flip
 BANDIT := build/$(PLAT)/test_bandit
 PROP := build/$(PLAT)/test_prop
 COV_REGIONS := build/$(PLAT)/test_cov_regions
+POLICY := build/$(PLAT)/test_policy
 LIBFUZZER := build/$(PLAT)/libtf_fuzzer.a
 SAN := -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 
@@ -15,9 +18,9 @@ PREFIX ?= /usr/local
 PULSE_EQUIV_DIR ?= $(HOME)/work/pulse-equiv
 PGS_DIR ?= $(HOME)/work/proof-guided-sanitizer
 
-.PHONY: test verify-fstar verify-pict verify-tla verify-z3 verify-pequiv test-pgs stage-tmtc engine install all
+.PHONY: test verify-fstar verify-pal verify-pict verify-tla verify-z3 verify-pequiv test-pgs stage-tmtc engine install all
 
-all: verify-fstar verify-z3 verify-pict verify-tla engine test
+all: verify-fstar verify-pal verify-z3 verify-pict verify-tla engine test
 
 engine: $(LIBFUZZER)
 
@@ -27,7 +30,7 @@ install: $(LIBFUZZER)
 	install -m 644 $(LIBFUZZER) "$(DESTDIR)$(PREFIX)/lib/libtf_fuzzer.a"
 	install -m 644 engine/tf_fuzzer.h "$(DESTDIR)$(PREFIX)/include/tf_fuzzer.h"
 
-$(LIBFUZZER): engine/tf_fuzzer.c engine/tf_fuzzer.h engine/tf_simd_cov.h
+$(LIBFUZZER): engine/tf_fuzzer.c engine/tf_fuzzer.h engine/tf_policy.h engine/tf_simd_cov.h
 	@mkdir -p build/$(PLAT)
 	$(CC) -std=c11 -O3 -g -pthread -Wall -Wextra -Werror -Iengine -c engine/tf_fuzzer.c -o build/$(PLAT)/tf_fuzzer.o
 	ar rcs $@ build/$(PLAT)/tf_fuzzer.o
@@ -54,11 +57,15 @@ $(PROP): test/test_prop.c runtime/tf_rt.c runtime/tf_rt.h runtime/generated/TfIn
 	$(CC) $(SAN) -Iruntime -Iruntime/generated -I$(RT) test/test_prop.c runtime/generated/TfInfect.c runtime/tf_rt.c \
 	  $(RT)/tmt_c_rt_core.c -o $@
 
-$(COV_REGIONS): test/test_cov_regions.c engine/tf_fuzzer.c engine/tf_fuzzer.h engine/tf_simd_cov.h
+$(COV_REGIONS): test/test_cov_regions.c engine/tf_fuzzer.c engine/tf_fuzzer.h engine/tf_policy.h engine/tf_simd_cov.h
 	@mkdir -p build/$(PLAT)
 	$(CC) $(SAN) -Wno-unused-function -pthread -Iengine test/test_cov_regions.c -o $@
 
-test: $(INFECT) $(FLIP) $(BANDIT) $(PROP) $(COV_REGIONS) | stage-tmtc
+$(POLICY): test/test_policy.c engine/tf_policy.h
+	@mkdir -p build/$(PLAT)
+	$(CC) $(SAN) -Iengine test/test_policy.c -o $@
+
+test: $(LIBFUZZER) $(INFECT) $(FLIP) $(BANDIT) $(PROP) $(COV_REGIONS) $(POLICY) | stage-tmtc
 	python3 -B -m unittest discover -s test -p test_report.py
 	python3 -B -m unittest discover -s test -p test_replacement.py
 	python3 -B -m unittest discover -s test -p test_b2.py
@@ -68,6 +75,7 @@ test: $(INFECT) $(FLIP) $(BANDIT) $(PROP) $(COV_REGIONS) | stage-tmtc
 	./$(BANDIT) test/bandit.tsv
 	./$(PROP)
 	./$(COV_REGIONS) test/cov_regions.tsv
+	./$(POLICY)
 	sh test/test_survey_watchdog.sh
 	sh test/test_survey_retry.sh
 	sh test/test_survey_timeout_cap.sh
@@ -76,6 +84,10 @@ test: $(INFECT) $(FLIP) $(BANDIT) $(PROP) $(COV_REGIONS) | stage-tmtc
 	sh test/test_fuzzer.sh
 	sh test/test_fuzzer_ops.sh
 	sh test/test_fuzzer_advanced.sh
+	sh test/test_fuzzer_reliability.sh
+
+verify-pal:
+	sh verify/verify-pal.sh
 
 verify-fstar: stage-tmtc
 	sh fstar/verify.sh
@@ -117,6 +129,8 @@ verify-pict:
 	pict-check test/cov_regions.pict test/cov_regions.seed.tsv test/cov_regions.tsv
 	pict test/campaign_status.pict /o:3 /e:test/campaign_status.seed.tsv | cmp -s - test/campaign_status.tsv || { echo "test/campaign_status.tsv is stale" >&2; exit 1; }
 	pict-check test/campaign_status.pict test/campaign_status.seed.tsv test/campaign_status.tsv
+	pict test/fuzzer_reliability.pict /o:3 /e:test/fuzzer_reliability.seed.tsv | cmp -s - test/fuzzer_reliability.tsv || { echo "test/fuzzer_reliability.tsv is stale" >&2; exit 1; }
+	pict-check test/fuzzer_reliability.pict test/fuzzer_reliability.seed.tsv test/fuzzer_reliability.tsv
 
 # The campaign controller model (docs/design.md 4.8), and broken variants that it must reject.
 verify-tla:

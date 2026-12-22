@@ -1664,6 +1664,74 @@ raise SystemExit(0)
                 s_ex = json.loads((out_ex / "summary.json").read_text(encoding="utf-8"))
                 self.assertEqual(s_ex["per_target"][0]["status"], ct.STATUS_INCONCLUSIVE)
 
+    def test_stack_overflow_mutant_killed_verified_with_real_engine(self) -> None:
+        """M1: Infinite recursion mutant compiled with libtf_fuzzer must be KILLED_VERIFIED, not ENGINE_ERROR."""
+        tf_cc = ROOT / "bin" / "tf-cc"
+        if not tf_cc.is_file():
+            self.skipTest("bin/tf-cc not found")
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            src = base / "so_mutant.c"
+            bin_path = base / "so_mutant"
+            src.write_text(
+                """
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+static volatile uint8_t g_sink;
+
+__attribute__((noinline))
+static uint8_t recurse_forever(const uint8_t *data, size_t size, unsigned depth) {
+  volatile uint8_t buf[1024];
+  buf[depth & 1023u] = size ? data[0] : (uint8_t)depth;
+  g_sink ^= buf[depth & 1023u];
+  uint8_t sub = recurse_forever(data, size, depth + 1u);
+  g_sink ^= buf[0];
+  return (uint8_t)(sub ^ buf[depth & 1023u]);
+}
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  const char *orig = getenv("TF_ORIG_ONLY");
+  if (orig && strcmp(orig, "1") == 0) {
+    return 0;
+  }
+  g_sink ^= recurse_forever(data, size, 0);
+  return 0;
+}
+""",
+                encoding="utf-8",
+            )
+            cp = ct.subprocess.run(
+                [str(tf_cc), "-std=c11", "-O1", "-g", "-fsanitize=fuzzer", str(src), "-o", str(bin_path)],
+                stdout=ct.subprocess.PIPE,
+                stderr=ct.subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+
+            targets_tsv = base / "targets.tsv"
+            targets_tsv.write_text("m_so\t1\t0\t0\t0\tso_fn\t0\n", encoding="utf-8")
+            out_dir = base / "out_so"
+            rc = ct.main(
+                [
+                    "--targets", str(targets_tsv),
+                    "--binary", str(bin_path),
+                    "--out", str(out_dir),
+                    "--total-budget-secs", "10",
+                    "--mode", "baseline",
+                ]
+            )
+            self.assertEqual(rc, ct.EXIT_OK)
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["campaign_status"], "COMPLETE")
+            self.assertEqual(summary["engine_errors"], 0)
+            self.assertEqual(summary["killed_count"], 1)
+            self.assertEqual(summary["per_target"][0]["status"], ct.STATUS_KILLED_VERIFIED)
+            self.assertTrue((out_dir / "regressions" / "m_so.input").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,8 +12,10 @@ Intended targets: `~/work/pulsec` (native compiler), `~/work/pulsetok` (tokenize
 
 ### Non-goals
 
-- Replacing libFuzzer or AFL++ as general coverage fuzzers. The driver loop stays in libFuzzer (section 4.10).
-- Languages other than C. Mutants come from TMT-C only.
+> **Note (2026-12-22)**: This design document was drafted on 2026-12-09 for the initial TMT-C campaign prototype. Since v0.1.0, the project also ships a standalone drop-in libFuzzer-compatible engine (`libtf_fuzzer` in `engine/tf_fuzzer.c`); see `README.md` and `docs/compatibility.md` for its current scope and guarantees.
+
+- (Initial 2026-12-09 scope) Replacing libFuzzer or AFL++ as general coverage fuzzers. The original prototype kept the driver loop in libFuzzer (section 4.10); the standalone `libtf_fuzzer` engine was added later for drop-in macOS/Linux operation.
+- Languages other than C/C++. Mutants come from TMT-C only.
 - Applying `tmt:ignore` or editing the target's tests automatically. The tool proposes, and a person or agent applies.
 
 ## 2. Evidence so far

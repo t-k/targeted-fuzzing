@@ -1,0 +1,13 @@
+# PICT model for v0.2.1 engine reliability & compatibility matrix (M1-M4, S1-S5)
+Mode: replay, merge, fuzz, fork_ignore
+Sanitizer: none, asan, ubsan
+InputKind: normal, over_max_len, crash_null, crash_stack_overflow, hang, oom_spike
+MaxLenFlag: default, explicit_small
+CorpusArg: with_dir, no_dir
+
+# Constraints: invalid or irrelevant mode/flag combinations
+IF [Mode] = "replay" THEN [CorpusArg] = "no_dir";
+IF [Mode] = "merge" THEN [CorpusArg] = "with_dir";
+IF [InputKind] = "oom_spike" THEN [Mode] = "fuzz";
+IF [InputKind] = "hang" THEN [Mode] IN {"fuzz", "replay"};
+IF [Mode] = "fork_ignore" THEN [InputKind] IN {"normal", "crash_null", "crash_stack_overflow"};

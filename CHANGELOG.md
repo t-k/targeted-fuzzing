@@ -5,6 +5,28 @@ All notable changes to `targeted-fuzzing` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-22
+
+### Fixed
+- **Alternate signal stack (`sigaltstack` + `SA_ONSTACK`) for stack overflow capture** (`engine/tf_fuzzer.c`): infinite recursion stack overflows no longer kill the signal handler with exit code `139` and empty output; `libtf_fuzzer` now reliably saves a crash artifact, writes the JSON summary, and exits with `77` (so `eval/campaign_targeted.py` classifies stack-overflow mutants as `KILLED_VERIFIED` rather than `ENGINE_ERROR`).
+- **Preserve sanitizer signal handlers (ASan SEGV / stack-overflow diagnostics)** (`engine/tf_fuzzer.c`): when `__sanitizer_set_death_callback` is available, existing non-default signal handlers for `SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE`/`SIGTRAP`/`SIGABRT` are preserved instead of overwritten, restoring full `AddressSanitizer: SEGV` / `stack-overflow` stack traces alongside artifact and summary output.
+- **No silent truncation on replay or `-merge=1`** (`engine/tf_fuzzer.c`, `engine/tf_policy.h`): replay mode executes full input files without silently truncating at default `-max_len=4096` (rejecting only inputs above the 64 MiB hard limit with exit code `2`), and `-merge=1` never writes truncated files (preserving full length by default and skipping inputs exceeding an explicit `-max_len`).
+- **Non-`ok` exit on `-ignore_crashes=1` respawn exhaustion & signal-crash stats** (`engine/tf_fuzzer.c`, `engine/tf_policy.h`, `tla/TfFork.tla`): exhausting the 1,000-respawn budget now terminates with `status: "crash_limit"` and exit code `77` instead of `status: "ok"` / `0`, `handle_crash_signal` now accumulates `total_execs` and `total_features` into shared stats, and JSON summaries now include `"crashes"`.
+- **Crash-isolated `-merge=1`, responsive `SIGINT` on hangs, 16-byte aligned non-ASan inputs, auto temporary shared corpus for `-fork`, responsive RSS/OOM monitoring, and `Makefile` `CC` default** (`engine/tf_fuzzer.c`, `engine/tf_policy.h`, `Makefile`):
+  - `-merge=1` isolates target execution in child processes so crashing inputs are skipped and valid inputs still merge with exit code `0`.
+  - `SIGINT`/`SIGTERM` while inside a hung target immediately writes the summary and exits `130`.
+  - Non-ASan guard-page inputs are 16-byte aligned (`tf_aligned_guard_offset`) so `uint32_t*` / `uint64_t*` harnesses pass under UBSan (note: non-16-byte-multiple inputs have up to 15 zero-padded trailing bytes before the guard page; use ASan for exact 1-byte OOB detection).
+  - `-fork` / `-ignore_crashes` without a corpus directory automatically creates and cleans up a temporary shared corpus directory so progress persists across restarts.
+  - Watchdog thread monitors RSS every 20 ms and post-execution checks save an `oom-*` artifact with `status: "oom"` and exit code `77`.
+  - `Makefile` uses `ifeq ($(origin CC),default)` so `make engine` / `make test` defaults to `clang` instead of GNU Make's built-in `cc`.
+
+### Added
+- **C-with-PAL formal proofs for engine policy kernels** (`engine/tf_policy.h`, `verify/pal_policy_entry.c`, `verify/verify-pal.sh`, `verification/unproved-c.tsv`): proved M2 input-length policy, M3 fork respawn/final-status invariants, and S3 16-byte guard alignment in F*/Pulse (`pal --portable --report_assumes error`), plus `test/test_policy.c`, `test/test_fuzzer_reliability.sh`, `test/fuzzer_reliability.pict`, and `TfFork` negative mutants in `tla/check-mutants.sh`.
+- **Release workflow test gate & expanded CI** (`.github/workflows/release.yml`, `.github/workflows/ci.yml`): release builds now run `test_policy`, `test_bandit`, `test_cov_regions`, and all standalone fuzzer test suites (including `test_fuzzer_reliability.sh`) before publishing release assets.
+
+### Changed
+- Reconciled `docs/compatibility.md`, `docs/release-criteria.md`, and `docs/design.md` with current engine capabilities and B1/B2 evidence, and ignored untracked local experiment dumps under `results/` while keeping tracked bug witnesses under `results/pulsec/bugs/`.
+
 ## [0.2.0] - 2026-12-17
 
 ### Changed

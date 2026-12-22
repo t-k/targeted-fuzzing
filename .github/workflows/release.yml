@@ -38,13 +38,22 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang
 
-      - name: Build and package release archive
+      - name: Build, verify, and package release archive
         env:
           CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cc }}++
           TARGET: ${{ matrix.target }}
           TAG: ${{ github.ref_name }}
         run: |
           make CC="$CC" engine
+          make CC="$CC" "build/$(uname -s)-$(uname -m)/test_policy" "build/$(uname -s)-$(uname -m)/test_bandit" "build/$(uname -s)-$(uname -m)/test_cov_regions"
+          "./build/$(uname -s)-$(uname -m)/test_policy"
+          "./build/$(uname -s)-$(uname -m)/test_bandit" test/bandit.tsv
+          "./build/$(uname -s)-$(uname -m)/test_cov_regions" test/cov_regions.tsv
+          sh test/test_fuzzer.sh
+          sh test/test_fuzzer_ops.sh
+          sh test/test_fuzzer_advanced.sh
+          sh test/test_fuzzer_reliability.sh
           STAGE="targeted-fuzzing-${TAG}-${TARGET}"
           make CC="$CC" install PREFIX="$PWD/$STAGE"
           cp LICENSE README.md "$STAGE/"

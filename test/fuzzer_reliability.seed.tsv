@@ -1,0 +1,13 @@
+Mode	Sanitizer	InputKind	MaxLenFlag	CorpusArg
+replay	none	over_max_len	default	no_dir
+replay	asan	crash_null	default	no_dir
+replay	asan	crash_stack_overflow	default	no_dir
+replay	none	crash_stack_overflow	default	no_dir
+replay	ubsan	normal	default	no_dir
+merge	none	over_max_len	default	with_dir
+merge	none	over_max_len	explicit_small	with_dir
+merge	none	crash_null	default	with_dir
+fork_ignore	none	crash_null	default	no_dir
+fork_ignore	none	crash_null	default	with_dir
+fuzz	none	hang	default	no_dir
+fuzz	none	oom_spike	default	no_dir

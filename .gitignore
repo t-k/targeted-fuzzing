@@ -1,3 +1,8 @@
 build/
 docs.local/
 .DS_Store
+# Untracked local experiment outputs (tracked bug witnesses under results/pulsec/bugs/ remain tracked)
+results/*
+!results/pulsec/
+results/pulsec/*
+!results/pulsec/bugs/
