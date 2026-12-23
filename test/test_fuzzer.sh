@@ -114,7 +114,7 @@ check_summary "$W/to_summary.json" "timeout" 77
 printf 'keepme' >"$W/existing_art"
 set +e
 TF_TEST_MODE=crash_now "$W/fuzz_target" -seed=1 -runs=1 \
-  -exact_artifact_path="$W/existing_art" -tf_summary="$W/ex_summary.json" >/dev/null 2>&1
+  -artifact_prefix="$W/" -exact_artifact_path="$W/existing_art" -tf_summary="$W/ex_summary.json" >/dev/null 2>&1
 rc=$?
 set -e
 [ "$rc" -eq 77 ] || { echo "FAIL exact_artifact_path: expected rc=77, got $rc"; exit 1; }

@@ -69,6 +69,18 @@ int main(void) {
     assert(off - sz < 16ULL);
   }
 
+  /* v0.3.0: Auto corpus max_len expansion and minimize/cleanse read limit */
+  const uint64_t one_mb = 1024ULL * 1024ULL;
+  assert(tf_corpus_auto_max_len(def_max, 0, one_mb) == def_max);
+  assert(tf_corpus_auto_max_len(def_max, 4096, one_mb) == def_max);
+  assert(tf_corpus_auto_max_len(def_max, 6000, one_mb) == 6000);
+  assert(tf_corpus_auto_max_len(def_max, one_mb, one_mb) == one_mb);
+  assert(tf_corpus_auto_max_len(def_max, one_mb + 1, one_mb) == one_mb);
+
+  assert(tf_minimize_read_limit(def_max, 0, hard) == hard);
+  assert(tf_minimize_read_limit(8, 1, hard) == 8);
+  assert(tf_minimize_read_limit(def_max, 1, hard) == def_max);
+
   printf("test_policy: OK\n");
   return 0;
 }

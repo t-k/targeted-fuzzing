@@ -22,6 +22,8 @@ compile_only=0
 is_shared=0
 has_fuzzer=0
 has_pgs=0
+skip_postcheck=0
+out_path="a.out"
 n=$#
 i=0
 while [ "$i" -lt "$n" ]; do
@@ -29,6 +31,38 @@ while [ "$i" -lt "$n" ]; do
   shift
   i=$((i + 1))
   case "$arg" in
+    -o|--output)
+      set -- "$@" "$arg"
+      if [ "$i" -lt "$n" ]; then
+        arg2=$1
+        shift
+        i=$((i + 1))
+        out_path=$arg2
+        set -- "$@" "$arg2"
+      fi
+      ;;
+    --output=*)
+      out_path=${arg#--output=}
+      set -- "$@" "$arg"
+      ;;
+    -o*)
+      out_path=${arg#-o}
+      set -- "$@" "$arg"
+      ;;
+    -Xlinker)
+      skip_postcheck=1
+      set -- "$@" "$arg"
+      if [ "$i" -lt "$n" ]; then
+        arg2=$1
+        shift
+        i=$((i + 1))
+        set -- "$@" "$arg2"
+      fi
+      ;;
+    -###|-fsyntax-only|-v|--version|--help|-dumpmachine|-dumpversion|-print-*|-r|-bundle|-Wl,-o,*|@*)
+      skip_postcheck=1
+      set -- "$@" "$arg"
+      ;;
     --pgs-cert|--pgs-key-file|--pgs-stats)
       has_pgs=1
       set -- "$@" "$arg"
@@ -118,7 +152,35 @@ if [ ! -f "$LIB" ] && [ -f "$ROOT/Makefile" ]; then
 fi
 
 if [ "$has_fuzzer" -eq 1 ] && [ "$compile_only" -eq 0 ] && [ "$is_shared" -eq 0 ]; then
-  exec "$REAL_CC" "$@" -x none "$LIB" -pthread
+  existed_before=0
+  if [ "$skip_postcheck" -eq 0 ] && [ "$out_path" != "/dev/null" ] && [ "$out_path" != "-" ] && [ -e "$out_path" ]; then
+    existed_before=1
+  fi
+  "$REAL_CC" "$@" -x none "$LIB" -pthread
+  if [ "$skip_postcheck" -eq 0 ] && [ "${TF_ALLOW_USER_MAIN:-0}" != "1" ] && \
+     [ "$out_path" != "/dev/null" ] && [ "$out_path" != "-" ] && [ -f "$out_path" ] && \
+     command -v nm >/dev/null 2>&1; then
+    safe_lib="$LIB"
+    case "$safe_lib" in -*) safe_lib="./$safe_lib" ;; esac
+    safe_out="$out_path"
+    case "$safe_out" in -*) safe_out="./$safe_out" ;; esac
+    lib_has_sentinel=0
+    if nm -P "$safe_lib" 2>/dev/null | grep -Eq '^_?__tf_fuzzer_engine_present[[:space:]]+[Tt]([[:space:]]|$)'; then
+      lib_has_sentinel=1
+    fi
+    if [ "$lib_has_sentinel" -eq 1 ]; then
+      nm_out=$(nm -P "$safe_out" 2>/dev/null || true)
+      if printf '%s\n' "$nm_out" | grep -Eq '^_?LLVMFuzzerTestOneInput[[:space:]]+[Tt]([[:space:]]|$)' && \
+         ! printf '%s\n' "$nm_out" | grep -Eq '^_?__tf_fuzzer_engine_present[[:space:]]+[Tt]([[:space:]]|$)'; then
+        echo "$(basename "$0"): error: linked '$out_path' defines LLVMFuzzerTestOneInput with a user-supplied main(), so libtf_fuzzer was NOT linked." >&2
+        echo "  Remove the standalone main() (e.g. pass LIB_FUZZING_ENGINE=-fsanitize=fuzzer or -DFMT_FUZZ_LINKMAIN=Off), or set TF_ALLOW_USER_MAIN=1 to allow it." >&2
+        if [ "$existed_before" -eq 0 ]; then
+          rm -f "$safe_out"
+        fi
+        exit 1
+      fi
+    fi
+  fi
 else
   exec "$REAL_CC" "$@"
 fi

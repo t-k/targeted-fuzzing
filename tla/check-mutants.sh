@@ -51,10 +51,12 @@ check_model TfCampaign stall-forever 's/IF lvl\[t\] > 0/IF lvl[t] >= 0/; s/\[lvl
 # M3 original bug: exhausting respawns finishes as done_ok (exit 0) instead of done_crash_limit (exit 77).
 check_model TfFork exhausted-returns-ok 's/ELSE IF respawnExhausted THEN\n         \/\\ phase\x27 = "done_crash_limit"\n         \/\\ exitCode\x27 = 77\n       //'
 # M3 exact bug: exhausting respawns forgets to set respawnExhausted or stopRequested, letting Finish reach done_ok.
-check_model TfFork exhausted-forgets-flag 's/\/\\ respawnExhausted\x27 = TRUE\n         \/\\ stopRequested\x27 = TRUE\n         \/\\ UNCHANGED <<sharedCov, respawns, ignoreCrashes, phase, exitCode>>/\/\\ UNCHANGED <<sharedCov, respawns, respawnExhausted, stopRequested, ignoreCrashes, phase, exitCode>>/'
+check_model TfFork exhausted-forgets-flag 's/\/\\ respawnExhausted\x27 = TRUE\n         \/\\ stopRequested\x27 = TRUE\n         \/\\ UNCHANGED <<sharedCov, stalledRespawns, totalRespawns, ignoreCrashes, badSeedPending, phase, exitCode>>/\/\\ UNCHANGED <<sharedCov, stalledRespawns, totalRespawns, respawnExhausted, stopRequested, ignoreCrashes, badSeedPending, phase, exitCode>>/g'
 # Respawn budget ignored: keeps respawning past MaxRespawns.
-check_model TfFork respawn-past-limit 's/ELSE IF ~stopRequested \/\\ respawns < MaxRespawns THEN/ELSE IF ~stopRequested THEN/'
+check_model TfFork respawn-past-limit 's/ELSE IF ~stopRequested \/\\ stalledRespawns < MaxRespawns \/\\ totalRespawns < MaxTotalRespawns THEN/ELSE IF ~stopRequested THEN/g'
 # Crash in non-ignore_crashes mode finishes as done_ok.
 check_model TfFork crash-returns-ok 's/IF crashes > 0 \/\\ ~ignoreCrashes THEN\n         \/\\ phase\x27 = "done_crash"\n         \/\\ exitCode\x27 = 77\n       ELSE //'
+# Bad seed never cleared (single mutation): badSeedPending stays TRUE even after respawn, violating BadSeedResolved / Safety.
+check_model TfFork bad-seed-not-skipped 's/\/\\ badSeedPending\x27 = FALSE\n         \/\\ UNCHANGED <<active, sharedCov, stalledRespawns, respawnExhausted, stopRequested, ignoreCrashes, phase, exitCode>>/\/\\ UNCHANGED <<active, sharedCov, stalledRespawns, respawnExhausted, stopRequested, ignoreCrashes, badSeedPending, phase, exitCode>>/'
 
 exit $fail

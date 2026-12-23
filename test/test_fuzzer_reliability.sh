@@ -358,4 +358,252 @@ d = json.load(open(sys.argv[1]))
 assert d["status"] == "oom" and d["exit_code"] == 77 and d["artifact_path"], d
 PY
 
+# ---------- V3-1: Preflight checks for -tf_summary & -artifact_prefix, and same-content crash reuse ----------
+printf 'orig-summary' >"$W/v3_exist.json"
+set +e
+"$W/simple_ok" -runs=100 -tf_summary="$W/v3_exist.json" >/dev/null 2>"$W/v3_pre1.log"
+rc=$?
+set -e
+[ "$rc" -eq 2 ] || { echo "FAIL V3-1 existing summary preflight: expected rc=2, got $rc"; exit 1; }
+[ "$(cat "$W/v3_exist.json")" = "orig-summary" ] || { echo "FAIL V3-1 existing summary modified"; exit 1; }
+grep -q 'already exists' "$W/v3_pre1.log" || { echo "FAIL V3-1 missing reason"; cat "$W/v3_pre1.log"; exit 1; }
+! grep -q '^DONE' "$W/v3_pre1.log" || { echo "FAIL V3-1 ran fuzzing before failing preflight"; cat "$W/v3_pre1.log"; exit 1; }
+
+set +e
+"$W/simple_ok" -runs=100 -artifact_prefix="$W/no_such_dir/" >/dev/null 2>"$W/v3_pre2.log"
+rc=$?
+set -e
+[ "$rc" -eq 2 ] || { echo "FAIL V3-1 missing artifact_prefix dir: expected rc=2, got $rc"; exit 1; }
+grep -q 'does not exist' "$W/v3_pre2.log" || { echo "FAIL V3-1 missing dir reason"; cat "$W/v3_pre2.log"; exit 1; }
+
+# Same-path collision between -tf_summary and -exact_artifact_path must fail preflight with rc=2
+set +e
+"$W/simple_ok" -runs=1 -tf_summary="$W/same_out" -exact_artifact_path="$W/./same_out" >/dev/null 2>"$W/v3_same.log"
+rc=$?
+set -e
+[ "$rc" -eq 2 ] || { echo "FAIL V3-1 same summary/exact path: expected rc=2, got $rc"; exit 1; }
+
+# Read-only cwd must still allow replay/merge when -artifact_prefix is not explicitly set
+mkdir -p "$W/ro_cwd"
+printf 'ok' >"$W/ro_input"
+chmod 555 "$W/ro_cwd"
+(cd "$W/ro_cwd" && "$W/simple_ok" "$W/ro_input" >/dev/null 2>&1)
+ro_rc=$?
+chmod 755 "$W/ro_cwd"
+[ "$ro_rc" -eq 0 ] || { echo "FAIL V3-1 read-only cwd replay failed: rc=$ro_rc"; exit 1; }
+
+# ---------- V3-2: Corpus auto max_len > 4096B, truncate warning, minimize/cleanse 6000B & umask perms ----------
+cat >"$W/tail6000.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (size >= 6000 && data[5999] == '!') abort();
+  if (size >= 4 && data[0] == 'B' && data[1] == 'U' && data[2] == 'G' && data[3] == '!') abort();
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -std=c11 -O1 -g -fsanitize=fuzzer "$W/tail6000.c" -o "$W/tail6000"
+mkdir -p "$W/v3_tail_dir" "$W/v3_tail_art"
+python3 -c 'open("'"$W"'/v3_tail_dir/seed6000", "wb").write(b"A"*5999 + b"!")'
+set +e
+"$W/tail6000" -runs=0 -artifact_prefix="$W/v3_tail_art/" "$W/v3_tail_dir" >/dev/null 2>"$W/v3_tail.log"
+rc=$?
+set -e
+[ "$rc" -eq 77 ] || { echo "FAIL V3-2 corpus auto max_len >4096B: expected rc=77, got $rc"; cat "$W/v3_tail.log"; exit 1; }
+
+# Explicit -max_len=100 must clamp and emit warning
+"$W/tail6000" -runs=0 -max_len=100 "$W/v3_tail_dir" >/dev/null 2>"$W/v3_clamp.log"
+grep -q 'clamped=1' "$W/v3_clamp.log" || { echo "FAIL V3-2 missing clamp warning"; cat "$W/v3_clamp.log"; exit 1; }
+
+# Minimize 6000B crash with default -max_len & verify umask is respected (022 -> 0644, 077 -> 0600)
+python3 -c 'open("'"$W"'/big6000_bug", "wb").write(b"BUG!" + b"X"*5996)'
+(umask 022 && "$W/tail6000" -minimize_crash=1 -runs=500 -exact_artifact_path="$W/min6000.bin" "$W/big6000_bug" >/dev/null 2>"$W/v3_min.log")
+(umask 077 && "$W/tail6000" -minimize_crash=1 -runs=500 -exact_artifact_path="$W/min6000_priv.bin" "$W/big6000_bug" >/dev/null 2>&1)
+[ -f "$W/min6000.bin" ] || { echo "FAIL V3-2 minimize 6000B missing output"; cat "$W/v3_min.log"; exit 1; }
+python3 - "$W/min6000.bin" "$W/min6000_priv.bin" <<'PY'
+import os, stat, sys
+st = os.stat(sys.argv[1])
+assert st.st_size == 4, f"expected 4 bytes, got {st.st_size}"
+assert stat.S_IMODE(st.st_mode) == 0o644, f"expected 0644 under umask 022, got {oct(stat.S_IMODE(st.st_mode))}"
+st2 = os.stat(sys.argv[2])
+assert stat.S_IMODE(st2.st_mode) == 0o600, f"expected 0600 under umask 077, got {oct(stat.S_IMODE(st2.st_mode))}"
+PY
+
+# Cleanse early stop warning
+"$W/tail6000" -cleanse_crash=1 -runs=3 -exact_artifact_path="$W/clean6000.bin" "$W/big6000_bug" >/dev/null 2>"$W/v3_clean.log"
+grep -q 'WARNING: cleanse stopped early' "$W/v3_clean.log" || { echo "FAIL V3-2 missing cleanse early warning"; cat "$W/v3_clean.log"; exit 1; }
+
+# ---------- V3-3: -fork -ignore_crashes=1 skips crashing seed & aggregates parent stats ----------
+cat >"$W/badseed_target.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+static volatile int g_sink = 0;
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (size >= 3 && data[0] == 'B' && data[1] == 'A' && data[2] == 'D') abort();
+  if (size > 0 && data[0] == 'x') g_sink += 1;
+  if (size > 1 && data[1] == 'y') g_sink += 2;
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -std=c11 -O1 -g -fsanitize=fuzzer "$W/badseed_target.c" -o "$W/badseed_fuzz"
+mkdir -p "$W/v3_fork_corp" "$W/v3_fork_art"
+printf 'BAD!' >"$W/v3_fork_corp/00_bad"
+printf 'good' >"$W/v3_fork_corp/01_good"
+"$W/badseed_fuzz" -fork=2 -ignore_crashes=1 -max_total_time=2 -print_final_stats=1 \
+  -artifact_prefix="$W/v3_fork_art/" -tf_summary="$W/v3_fork.json" "$W/v3_fork_corp" >/dev/null 2>"$W/v3_fork.log"
+grep -q 'stat::number_of_executed_units:' "$W/v3_fork.log" || { echo "FAIL V3-3 missing aggregated stat::"; cat "$W/v3_fork.log"; exit 1; }
+python3 - "$W/v3_fork.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["status"] == "ok" and d["exit_code"] == 0, d
+assert d["execs"] > 50, f"expected fuzzing progress past bad seed, got {d}"
+assert d["corpus_size"] >= 2, f"expected corpus_size >= 2, got {d}"
+assert d["max_rss_kb"] > 0, d
+PY
+
+# ---------- V3-4: -use_value_profile=0 still breaks 4-byte magic via CMP I2S, exact -runs=100, CLI UX ----------
+cat >"$W/magic_target.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (size >= 4) {
+    uint32_t v = 0;
+    memcpy(&v, data, 4);
+    if (v == 0xDEADBEEFu) abort();
+  }
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -std=c11 -O1 -g -fsanitize=fuzzer "$W/magic_target.c" -o "$W/magic_fuzz"
+mkdir -p "$W/v3_magic_art"
+set +e
+"$W/magic_fuzz" -use_value_profile=0 -seed=1 -runs=50000 -max_len=16 \
+  -artifact_prefix="$W/v3_magic_art/" >/dev/null 2>"$W/v3_magic.log"
+rc=$?
+set -e
+[ "$rc" -eq 77 ] || { echo "FAIL V3-4 -use_value_profile=0 failed to break 4-byte magic via CMP I2S (rc=$rc)"; cat "$W/v3_magic.log"; exit 1; }
+
+# Exact -runs=100 count on empty corpus & version/help/hints
+"$W/simple_ok" -seed=7 -runs=100 -tf_summary="$W/v3_r100a.json" >/dev/null 2>"$W/v3_r100a.log"
+"$W/simple_ok" -seed=7 -runs=100 -tf_summary="$W/v3_r100b.json" >/dev/null 2>"$W/v3_r100b.log"
+python3 - "$W/v3_r100a.json" "$W/v3_r100b.json" <<'PY'
+import json, sys
+a = json.load(open(sys.argv[1]))
+b = json.load(open(sys.argv[2]))
+assert a["execs"] == 100 and b["execs"] == 100, (a, b)
+assert a["features"] == b["features"], f"ASLR non-determinism: {a} vs {b}"
+PY
+"$W/simple_ok" -version=1 2>&1 | grep -q 'libtf_fuzzer 0.3.0' || { echo "FAIL V3-4 -version=1"; exit 1; }
+"$W/simple_ok" -h 2>&1 | grep -q 'TF_MAX_RESPAWNS' || { echo "FAIL V3-4 -h"; exit 1; }
+set +e
+"$W/simple_ok" -jobs=2 >/dev/null 2>"$W/v3_jobs.log"
+rc=$?
+set -e
+[ "$rc" -eq 2 ] && grep -q -- '-fork=N' "$W/v3_jobs.log" || { echo "FAIL V3-4 -jobs hint"; cat "$W/v3_jobs.log"; exit 1; }
+
+# ---------- V3-5: Strict dictionary validation & >1024 entries ----------
+printf 'noquotes\n' >"$W/bad_dict1"
+printf '"unterminated\n' >"$W/bad_dict2"
+printf '"bad\\xZZ"\n' >"$W/bad_dict3"
+: >"$W/bad_dict4"
+python3 -c 'open("'"$W"'/bad_dict5", "wb").write(b"\"ok\"\x00trailing\n")'
+for bd in "$W/bad_dict1" "$W/bad_dict2" "$W/bad_dict3" "$W/bad_dict4" "$W/bad_dict5"; do
+  set +e
+  "$W/simple_ok" -runs=1 -dict="$bd" >/dev/null 2>&1
+  rc=$?
+  set -e
+  [ "$rc" -eq 2 ] || { echo "FAIL V3-5 malformed dict $bd accepted (rc=$rc)"; exit 1; }
+done
+python3 - "$W/big_dict" <<'PY'
+import sys
+with open(sys.argv[1], "w") as f:
+    for i in range(1500):
+        f.write(f'"TOK{i:04d}"\n')
+    f.write('"Z9Q8W7E6"\n')
+PY
+cat >"$W/dict_target.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (size >= 8 && memcmp(data, "Z9Q8W7E6", 8) == 0) abort();
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -std=c11 -O1 -g -fsanitize=fuzzer "$W/dict_target.c" -o "$W/dict_fuzz"
+mkdir -p "$W/v3_dict_art"
+set +e
+"$W/dict_fuzz" -dict="$W/big_dict" -seed=1 -runs=500000 -artifact_prefix="$W/v3_dict_art/" >/dev/null 2>"$W/v3_dict.log"
+rc=$?
+set -e
+[ "$rc" -eq 77 ] || { echo "FAIL V3-5 >1024 dict entry not found (rc=$rc)"; cat "$W/v3_dict.log"; exit 1; }
+grep -q 'loaded 1501 dictionary entries' "$W/v3_dict.log" || { echo "FAIL V3-5 missing dict count"; cat "$W/v3_dict.log"; exit 1; }
+
+# ---------- V3-6: abort() stack trace & LeakSanitizer per-input detection (Linux ASan+LSan) ----------
+cat >"$W/abort_trace.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+static __attribute__((noinline)) void trigger_bug_abort(void) { abort(); }
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  (void)data; (void)size;
+  trigger_bug_abort();
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -std=c11 -O1 -g -fsanitize=fuzzer,address "$W/abort_trace.c" -o "$W/abort_trace"
+mkdir -p "$W/v3_abort_art"
+set +e
+"$W/abort_trace" -runs=1 -artifact_prefix="$W/v3_abort_art/" >/dev/null 2>"$W/v3_abort.log"
+rc=$?
+set -e
+[ "$rc" -eq 77 ] || { echo "FAIL V3-6 abort trace rc=$rc"; exit 1; }
+grep -qE '#0|LLVMFuzzerTestOneInput|trigger_bug_abort' "$W/v3_abort.log" || { echo "FAIL V3-6 missing abort stack trace"; cat "$W/v3_abort.log"; exit 1; }
+
+if [ "$(uname -s)" = "Linux" ]; then
+  cat >"$W/leak_target.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+static void *(*volatile g_alloc)(size_t) = malloc;
+static volatile uint8_t g_leak_val = 0;
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (size >= 1 && data[0] == 'L') {
+    uint8_t *p = (uint8_t *)g_alloc(64);
+    if (p) {
+      p[0] = data[0];
+      g_leak_val ^= p[0];
+    }
+  }
+  return 0;
+}
+EOF
+  "$ROOT/bin/tf-cc" -std=c11 -O1 -g -fsanitize=fuzzer,address "$W/leak_target.c" -o "$W/leak_fuzz"
+  mkdir -p "$W/v3_leak_art"
+  set +e
+  "$W/leak_fuzz" -seed=1 -runs=10000 -artifact_prefix="$W/v3_leak_art/" \
+    -tf_summary="$W/v3_leak.json" >/dev/null 2>"$W/v3_leak.log"
+  rc=$?
+  set -e
+  [ "$rc" -eq 77 ] || { echo "FAIL V3-6 Linux LSan leak detection: expected rc=77, got $rc"; cat "$W/v3_leak.log"; exit 1; }
+  python3 - "$W/v3_leak.json" <<'PY'
+import json, os, sys
+d = json.load(open(sys.argv[1]))
+assert d["status"] == "leak" and d["exit_code"] == 77, d
+assert d["artifact_path"] and os.path.isfile(d["artifact_path"]), d
+PY
+  "$W/leak_fuzz" -detect_leaks=0 -seed=1 -runs=500 -tf_summary="$W/v3_noleak.json" >/dev/null 2>"$W/v3_noleak.log"
+  python3 - "$W/v3_noleak.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["status"] == "ok" and d["exit_code"] == 0, d
+PY
+fi
+
 echo "test_fuzzer_reliability.sh: ALL OK"

@@ -140,4 +140,34 @@ static inline uint64_t tf_aligned_guard_offset(uint64_t size, uint64_t guard_cap
   return size + (16ULL - rem);
 }
 
+/*
+ * Auto-expand effective corpus max_len when -max_len is not explicitly set:
+ * keep at least default_max, expand up to max_seed_size, and clamp at hard_cap.
+ */
+static inline uint64_t tf_corpus_auto_max_len(uint64_t default_max, uint64_t max_seed_size,
+                                              uint64_t hard_cap)
+  _requires(default_max <= hard_cap)
+  _ensures(return >= default_max)
+  _ensures(return <= hard_cap)
+  _ensures(return == ((max_seed_size <= default_max) ? default_max :
+                      (max_seed_size <= hard_cap)    ? max_seed_size : hard_cap))
+{
+  if (max_seed_size <= default_max) return default_max;
+  if (max_seed_size <= hard_cap) return max_seed_size;
+  return hard_cap;
+}
+
+/*
+ * Effective read limit for -minimize_crash / -cleanse_crash:
+ * honor explicit -max_len when set; otherwise allow up to hard_cap (matching replay).
+ */
+static inline uint64_t tf_minimize_read_limit(uint64_t max_len, int max_len_set,
+                                              uint64_t hard_cap)
+  _requires(max_len <= hard_cap)
+  _ensures(return == ((max_len_set != 0) ? max_len : hard_cap))
+{
+  if (max_len_set != 0) return max_len;
+  return hard_cap;
+}
+
 #endif /* TF_POLICY_H */

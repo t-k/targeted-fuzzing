@@ -48,12 +48,16 @@ for fn in \
   tf_fork_is_respawn_exhausted \
   tf_fork_final_status \
   tf_aligned_guard_offset \
+  tf_corpus_auto_max_len \
+  tf_minimize_read_limit \
   verify_tf_input_len_action \
   verify_tf_input_effective_len \
   verify_tf_fork_should_respawn \
   verify_tf_fork_is_respawn_exhausted \
   verify_tf_fork_final_status \
-  verify_tf_aligned_guard_offset; do
+  verify_tf_aligned_guard_offset \
+  verify_tf_corpus_auto_max_len \
+  verify_tf_minimize_read_limit; do
   found=0
   for fst in "$out/Func_${fn}.fst" "$out/FuncImpl_${fn}.fst"; do
     if [ -f "$fst" ]; then

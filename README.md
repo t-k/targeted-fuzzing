@@ -16,7 +16,7 @@ Prebuilt archives (`linux-x86_64`, `darwin-arm64`) with SHA-256 checksums are pu
 curl -fsSL https://raw.githubusercontent.com/t-k/targeted-fuzzing/main/scripts/install.sh | sh
 ```
 
-By default this verifies `SHA256SUMS.txt` and installs `tf-cc`, `tf-cxx`, `libtf_fuzzer.a`, and `tf_fuzzer.h` into `~/.local` (override with `PREFIX=/usr/local` or pin a release with `VERSION=v0.2.1`). Make sure `~/.local/bin` is in your `PATH`.
+By default this verifies `SHA256SUMS.txt` and installs `tf-cc`, `tf-cxx`, `libtf_fuzzer.a`, and `tf_fuzzer.h` into `~/.local` (override with `PREFIX=/usr/local` or pin a release with `VERSION=v0.3.0`). Make sure `~/.local/bin` is in your `PATH`.
 
 Or download and extract a release tarball manually from [GitHub Releases](https://github.com/t-k/targeted-fuzzing/releases).
 
@@ -32,6 +32,12 @@ tf-cc -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
 # C++ harness
 tf-cxx -std=c++17 -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
   my_fuzz_target.cpp -o my_fuzz_target
+
+# OSS-Fuzz / GNU Make projects (avoid linking a standalone main() alongside libtf_fuzzer)
+make CC=tf-cc CXX=tf-cxx LIB_FUZZING_ENGINE=-fsanitize=fuzzer
+
+# CMake projects with standalone main option (e.g., fmt)
+CXX=tf-cxx cmake -DFMT_FUZZ=ON -DFMT_FUZZ_LINKMAIN=Off -DFMT_FUZZ_LDFLAGS=-fsanitize=fuzzer ..
 
 # With Proof-Guided Sanitizer (pgs-cc): elide ASan/UBSan in PAL-verified kernels while retaining standard ASan+UBSan in unverified code
 tf-cc --pgs-cert=build/pgs.cert.json --pgs-strict -O3 -std=c11 \
@@ -62,24 +68,27 @@ tf-cc --pgs-cert=build/pgs.cert.json --pgs-strict -O3 -std=c11 \
 |---|---|
 | `-runs=N` | Max executions (`-1` unlimited, `0` seeds only) |
 | `-max_total_time=N` | Max wall-clock seconds (`0` unlimited) |
-| `-max_len=N` | Max input length in bytes (default `4096`) |
-| `-seed=N` | Deterministic PRNG seed |
+| `-max_len=N` | Max input length in bytes (`1..1048576`, default auto `>= 4096` matching largest seed up to `1 MiB`) |
+| `-seed=N` | Deterministic PRNG seed (ASLR-independent relative PC hashing) |
 | `-timeout=N` | Per-input timeout in seconds (default `1200`) |
 | `-rss_limit_mb=N` | RSS memory limit in MiB (default `2048`) |
-| `-artifact_prefix=PATH` | Output prefix for crash/timeout artifacts (default `./`) |
-| `-exact_artifact_path=PATH` | Exact output path for crash/timeout artifact |
+| `-artifact_prefix=PATH` | Output prefix for crash/timeout/leak/oom artifacts (default `./`; explicit path preflight-checked) |
+| `-exact_artifact_path=PATH` | Exact output path for crash/timeout/leak/oom artifact (never overwrites existing files; falls back to `<prefix><kind>-<hash>`) |
 | `-only_ascii=0\|1` | Restrict generated inputs to printable ASCII |
-| `-use_value_profile=0\|1` | Enable CMP/Mem-TORC value profile & I2S feedback |
-| `-dict=PATH` | Load a libFuzzer-format dictionary file |
+| `-use_value_profile=0\|1` | Enable Value Profile feedback (default `1`; CMP/Mem-TORC AutoDict I2S stays active even with `0`) |
+| `-detect_leaks=0\|1` | Enable per-input LeakSanitizer checks when LSan is linked (default `1`) |
+| `-dict=PATH` | Load a libFuzzer-format dictionary file (strict line-numbered validation, dynamic capacity) |
 | `-merge=0\|1` | Merge source corpora into the first directory |
-| `-minimize_crash=0\|1` | Minimize a crashing input using isolated child runs |
+| `-minimize_crash=0\|1` | Minimize a crashing input using isolated child runs (reads up to `64 MiB` by default, or explicit `-max_len`) |
 | `-cleanse_crash=0\|1` | Neutralize irrelevant bytes in a crashing input |
-| `-fork=N` | Run `N` parallel workers sharing coverage via `mmap` |
-| `-ignore_crashes=0\|1` | Continue fuzzing after crashes (multi-bug discovery) |
-| `-print_final_stats=0\|1` | Print final statistics on exit |
-| `-tf_summary=PATH` | Write structured JSON run summary (`O_EXCL`, or `TF_SUMMARY_PATH`) |
+| `-fork=N` | Run `N` parallel workers sharing edge and Value Profile coverage via `mmap` |
+| `-ignore_crashes=0\|1` | Continue fuzzing after crashes (skips crashing seeds across restarts; env `TF_MAX_RESPAWNS`, default `1000`) |
+| `-print_final_stats=0\|1` | Print aggregated final `stat::` lines on exit (including `-fork` mode) |
+| `-tf_summary=PATH` | Write structured JSON run summary (`O_EXCL`, preflight-checked at startup, or env `TF_SUMMARY_PATH`) |
+| `-version=1` / `--version` | Print `libtf_fuzzer` version and exit |
+| `-help=1` / `-h` | Show supported options and exit |
 
-Unknown options are rejected strictly with exit code `2` rather than silently ignored.
+Exit codes: `0` normal completion, `2` configuration/preflight/dictionary error, `77` crash/timeout/OOM/leak/respawn-limit (unified across ASan/UBSan/LSan/signals), `130` `SIGINT`/`SIGTERM` interrupt. Unknown options are rejected strictly with exit code `2` (with hints for common aliases such as `-jobs` / `-workers` → `-fork=N`).
 
 ## Surviving-Mutant Campaign Orchestrator
 

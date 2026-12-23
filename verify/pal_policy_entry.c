@@ -72,3 +72,21 @@ uint64_t verify_tf_aligned_guard_offset(uint64_t size, uint64_t guard_cap)
 {
   return tf_aligned_guard_offset(size, guard_cap);
 }
+
+uint64_t verify_tf_corpus_auto_max_len(uint64_t default_max, uint64_t max_seed_size,
+                                       uint64_t hard_cap)
+  _requires(default_max <= hard_cap)
+  _ensures(return >= default_max)
+  _ensures(return <= hard_cap)
+  _ensures(return == ((max_seed_size <= default_max) ? default_max :
+                      (max_seed_size <= hard_cap)    ? max_seed_size : hard_cap))
+{
+  return tf_corpus_auto_max_len(default_max, max_seed_size, hard_cap);
+}
+
+uint64_t verify_tf_minimize_read_limit(uint64_t max_len, int max_len_set, uint64_t hard_cap)
+  _requires(max_len <= hard_cap)
+  _ensures(return == ((max_len_set != 0) ? max_len : hard_cap))
+{
+  return tf_minimize_read_limit(max_len, max_len_set, hard_cap);
+}

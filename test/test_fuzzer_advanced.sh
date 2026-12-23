@@ -180,4 +180,41 @@ printf '%s\n' 'extern "C" int LLVMFuzzerTestOneInput(const unsigned char *d, uns
   | "$ROOT/bin/tf-cxx" -x c++ -fsanitize=fuzzer - -o "$W/probe_cxx"
 "$W/probe_cxx" -runs=1 >/dev/null 2>&1
 
+# 12. tf-cc must reject silent user main() override when LLVMFuzzerTestOneInput is defined,
+#     while still allowing CMake try_compile probes (main() without LLVMFuzzerTestOneInput) and TF_ALLOW_USER_MAIN=1.
+# Compile object without fuzzer coverage hooks so static archive libtf_fuzzer.a would otherwise be skipped by the linker.
+cat >"$W/user_main_harness.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { (void)d; (void)n; return 0; }
+int main(void) { return 0; }
+EOF
+"$ROOT/bin/tf-cc" -std=c11 -O1 -c "$W/user_main_harness.c" -o "$W/user_main_harness.o"
+set +e
+"$ROOT/bin/tf-cc" -fsanitize=fuzzer "$W/user_main_harness.o" -o "$W/bad_override" 2>"$W/override.log"
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || { echo "FAIL user main override: expected non-zero link error"; exit 1; }
+[ ! -e "$W/bad_override" ] || { echo "FAIL user main override: misleading binary was not removed"; exit 1; }
+grep -qE 'libtf_fuzzer was NOT linked|duplicate symbol|multiple definition' "$W/override.log" || { echo "FAIL user main override: missing diagnostic"; cat "$W/override.log"; exit 1; }
+
+TF_ALLOW_USER_MAIN=1 "$ROOT/bin/tf-cc" -fsanitize=fuzzer "$W/user_main_harness.o" -o "$W/allowed_override"
+"$W/allowed_override"
+
+# Dry-run (-###) must never delete a pre-existing a.out containing user main()
+(
+  cd "$W"
+  cp "$W/allowed_override" "$W/a.out"
+  "$ROOT/bin/tf-cc" -### -fsanitize=fuzzer "$W/user_main_harness.o" >/dev/null 2>&1
+  [ -f "$W/a.out" ] || { echo "FAIL dry-run deleted pre-existing a.out"; exit 1; }
+)
+
+if [ "$(uname -s)" = "Linux" ]; then
+  cat >"$W/cmake_probe.c" <<'EOF'
+int main(void) { return 0; }
+EOF
+  "$ROOT/bin/tf-cc" -std=c11 -O1 -fsanitize=fuzzer,address "$W/cmake_probe.c" -o "$W/cmake_probe"
+  "$W/cmake_probe"
+fi
+
 echo "test_fuzzer_advanced: ok"

@@ -7,3 +7,7 @@ engine/tf_fuzzer.c	mutator_and_fuzz_loop	Randomized PRNG/entropic scheduling, in
 engine/tf_simd_cov.h	simd_coverage_scan_and_clear	Architecture-specific NEON/SSE2/AVX2 intrinsics outside PAL C11 subset	verify/z3_simd_cov.py (Z3 QF_BV), verify/pequiv.json (PulseEquiv 16/16 LLVM-IR equivalence), test/test_cov_regions.c
 runtime/tf_rt.c	tmt_runtime_bridge	Global atomic counters and libFuzzer/TMT-C callback glue; core interval/infection arithmetic extracted from fstar/TfInfect.fst	fstar/TfInfect.fst (F* + KaRaMeL), test/test_infect.c, test/test_flip.c, test/test_prop.c
 harness/tf_bandit.c	bandit_scheduler_io	File/state glue around Thompson/UCB selection; core bandit math proved in fstar/TfBandit.fst	fstar/TfBandit.fst (F*), test/test_bandit.c
+engine/tf_fuzzer.c	load_dict	FILE*/fgetc I/O + dynamic realloc parser	Strict line-numbered parser + test_fuzzer_reliability.sh V3-5 malformed/boundary tests (ASan+UBSan)
+engine/tf_fuzzer.c	preflight_output_paths	POSIX lstat/stat/access/realpath syscalls	test_fuzzer_reliability.sh V3-1 preflight & collision tests
+engine/tf_fuzzer.c	vp_normalize_pc	dladdr dynamic loader query + cache	test_fuzzer_reliability.sh V3-4 ASLR determinism test
+engine/tf_fuzzer.c	is_bad_seed_hash/record_bad_seed_hash	mmap shared-memory atomic table across fork()	tla/TfFork.tla (TLC) + test_fuzzer_reliability.sh V3-3 bad-seed skip test

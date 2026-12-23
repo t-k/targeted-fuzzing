@@ -56,7 +56,6 @@ enum {
   TF_MEM_MAX = 64,
   TF_AUTODICT_MAX = 256,
   TF_VP_BYTES = 8192, /* 65536 bits in L1 cache for Value Profile */
-  TF_DICT_MAX = 1024,
   TF_DICT_ENTRY_MAX = 128,
   TF_EXIT_OK = 0,
   TF_EXIT_CONFIG = 2,
@@ -197,6 +196,8 @@ static void hex16_of_sha256(const uint8_t *data, size_t size, char out[17]) {
 
 /* ---------- Monotonic clock ---------- */
 
+#define TF_FUZZER_VERSION "0.3.0"
+
 static uint64_t monotonic_ns(void) {
   struct timespec ts;
   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
@@ -216,17 +217,29 @@ static size_t g_total_counters = 0;
 static uint8_t *g_global_cov = NULL;
 static uint8_t *g_shared_cov = NULL;
 static size_t g_shared_cov_len = 0;
+static uint8_t *g_shared_vp = NULL;
+enum { TF_BAD_SEED_MAX = 4096 };
 typedef struct {
   _Atomic uint64_t total_execs;
   _Atomic uint64_t total_features;
   _Atomic uint64_t total_crashes;
+  _Atomic uint64_t peak_worker_rss_kb;
   _Atomic uint32_t worker_clean_exit[256];
+  _Atomic uint32_t active_seed_valid[256];
+  uint8_t active_seed_hash[256][16];
+  _Atomic uint32_t bad_seed_count;
+  uint8_t bad_seed_hashes[TF_BAD_SEED_MAX][16];
+  _Atomic uint32_t saw_leak;
+  _Atomic uint32_t artifact_published;
+  char last_artifact[4096];
+  uint8_t shared_vp[TF_VP_BYTES];
 } shared_stats;
 static shared_stats *g_shared_stats = NULL;
 static int g_worker_slot = -1;
 static uint16_t *g_edge_freq = NULL;
 static size_t g_global_cov_cap = 0;
 static uint64_t g_total_features = 0;
+static uint64_t g_total_edges = 0;
 static uint64_t g_last_rarity_score = 1;
 enum { TF_SEED_RARE_MAX = 16 };
 static uint32_t g_last_rare_edges[TF_SEED_RARE_MAX];
@@ -267,14 +280,44 @@ static uint32_t g_vp_pending[256];
 static size_t g_vp_pending_len = 0;
 static bool g_vp_enabled = false;
 
-static void vp_mark(uintptr_t pc, uint32_t bucket) {
+/* Direct-mapped 4KB code-page cache to normalize PCs relative to module base (ASLR-independent). */
+enum { TF_PC_CACHE_SIZE = 256 };
+typedef struct {
+  uintptr_t page;
+  uintptr_t base;
+} pc_base_cache_entry;
+static pc_base_cache_entry g_pc_base_cache[TF_PC_CACHE_SIZE];
+
+static uintptr_t vp_normalize_pc(uintptr_t pc) {
+  uintptr_t page = pc >> 12;
+  if (page == 0) return pc;
+  size_t slot = (size_t)(page & (TF_PC_CACHE_SIZE - 1u));
+  if (g_pc_base_cache[slot].page == page) {
+    return pc - g_pc_base_cache[slot].base;
+  }
+  uintptr_t base = (uintptr_t)&vp_normalize_pc;
+  Dl_info info;
+  if (dladdr((void *)pc, &info) != 0 && info.dli_fbase != NULL) {
+    base = (uintptr_t)info.dli_fbase;
+  }
+  g_pc_base_cache[slot].page = page;
+  g_pc_base_cache[slot].base = base;
+  return pc - base;
+}
+
+static void vp_mark_norm(uintptr_t rel_pc, uint32_t bucket) {
   if (!g_vp_enabled || g_vp_pending_len >= 256u) return;
-  uint64_t h = ((uint64_t)pc * UINT64_C(0x9e3779b97f4a7c15)) ^ ((uint64_t)bucket * UINT64_C(0xbf58476d1ce4e5b9));
+  uint64_t h = ((uint64_t)rel_pc * UINT64_C(0x9e3779b97f4a7c15)) ^ ((uint64_t)bucket * UINT64_C(0xbf58476d1ce4e5b9));
   uint32_t idx = (uint32_t)((h >> 16) & ((TF_VP_BYTES * 8u) - 1u));
   uint8_t mask = (uint8_t)(1u << (idx & 7u));
   if (!(g_vp_bits[idx >> 3] & mask)) {
     g_vp_pending[g_vp_pending_len++] = idx;
   }
+}
+
+static void vp_mark(uintptr_t pc, uint32_t bucket) {
+  if (!g_vp_enabled || g_vp_pending_len >= 256u) return;
+  vp_mark_norm(vp_normalize_pc(pc), bucket);
 }
 
 static uint64_t vp_commit_pending(void) {
@@ -285,7 +328,12 @@ static uint64_t vp_commit_pending(void) {
     uint8_t *slot = &g_vp_bits[idx >> 3];
     if (!(*slot & mask)) {
       *slot |= mask;
-      ++gained;
+      if (g_shared_vp) {
+        uint8_t prev = __atomic_fetch_or(&g_shared_vp[idx >> 3], mask, __ATOMIC_RELAXED);
+        if (!(prev & mask)) ++gained;
+      } else {
+        ++gained;
+      }
     }
   }
   g_vp_pending_len = 0;
@@ -354,9 +402,11 @@ static void record_mem_cmp(uintptr_t pc, const void *p1, const void *p2, size_t 
 static void record_cmp(uintptr_t pc, uint64_t a, uint64_t b, uint8_t width) {
   if (!g_trace_cmps || a == b) return;
   if (g_vp_enabled) {
+    g_trace_cmps = false;
     uint64_t diff = a ^ b;
     uint32_t match_bits = (uint32_t)(64 - __builtin_popcountll(diff));
     vp_mark(pc, match_bits);
+    g_trace_cmps = true;
   }
   g_cmp_ring[g_cmp_head].a = a;
   g_cmp_ring[g_cmp_head].b = b;
@@ -491,12 +541,27 @@ void __sanitizer_cov_trace_const_cmp8(uint64_t Arg1, uint64_t Arg2) {
 
 void __sanitizer_cov_trace_switch(uint64_t Val, uint64_t *Cases) {
   if (!g_trace_cmps || !Cases) return;
+  g_trace_cmps = false;
   uintptr_t pc = (uintptr_t)__builtin_return_address(0);
+  uintptr_t rel_pc = g_vp_enabled ? vp_normalize_pc(pc) : 0;
   uint64_t n = Cases[0];
   uint64_t bits = Cases[1];
   uint8_t w = (bits <= 8) ? 1 : (bits <= 16) ? 2 : (bits <= 32) ? 4 : 8;
   uint64_t limit = n < 16 ? n : 16;
-  for (uint64_t i = 0; i < limit; ++i) record_cmp(pc + (uintptr_t)i, Val, Cases[2 + i], w);
+  for (uint64_t i = 0; i < limit; ++i) {
+    if (Val == Cases[2 + i]) continue;
+    if (g_vp_enabled) {
+      uint64_t diff = Val ^ Cases[2 + i];
+      uint32_t match_bits = (uint32_t)(64 - __builtin_popcountll(diff));
+      vp_mark_norm(rel_pc + (uintptr_t)i, match_bits);
+    }
+    g_cmp_ring[g_cmp_head].a = Val;
+    g_cmp_ring[g_cmp_head].b = Cases[2 + i];
+    g_cmp_ring[g_cmp_head].width = w;
+    g_cmp_head = (g_cmp_head + 1u) % TF_CMP_RING;
+    if (g_cmp_count < TF_CMP_RING) ++g_cmp_count;
+  }
+  g_trace_cmps = true;
 }
 
 void __sanitizer_cov_trace_div4(uint32_t Val) {
@@ -567,11 +632,13 @@ void __sanitizer_weak_hook_strcmp(void *caller_pc, const char *s1, const char *s
 void __sanitizer_weak_hook_strstr(void *caller_pc, const char *s1, const char *s2, char *result) {
   (void)s1;
   if (!g_trace_cmps || result || !s2) return;
+  g_trace_cmps = false;
   size_t l2 = bounded_strlen(s2, TF_MEM_MAX);
   if (l2 >= 2) {
     autodict_add((const uint8_t *)s2, l2);
     vp_mark((uintptr_t)caller_pc, 0);
   }
+  g_trace_cmps = true;
 }
 
 void __sanitizer_weak_hook_memmem(void *caller_pc, const void *s1, size_t len1, const void *s2, size_t len2,
@@ -579,8 +646,10 @@ void __sanitizer_weak_hook_memmem(void *caller_pc, const void *s1, size_t len1, 
   (void)s1;
   (void)len1;
   if (!g_trace_cmps || result || !s2 || len2 < 2) return;
+  g_trace_cmps = false;
   autodict_add((const uint8_t *)s2, len2 > TF_MEM_MAX ? TF_MEM_MAX : len2);
   vp_mark((uintptr_t)caller_pc, 0);
+  g_trace_cmps = true;
 }
 
 static inline uint8_t bucket_bit(uint8_t count) { return tf_cov_bucket_bit(count); }
@@ -793,12 +862,15 @@ typedef struct {
   bool print_final_stats;
   bool only_ascii;
   bool use_value_profile;
+  bool detect_leaks;
   bool merge;
   bool minimize_crash;
   bool cleanse_crash;
   bool ignore_crashes;
   unsigned fork_workers;
   bool show_help;
+  bool show_version;
+  bool artifact_prefix_set;
   const char *artifact_prefix;
   const char *exact_artifact_path;
   const char *dict_path;
@@ -828,8 +900,65 @@ typedef struct {
   size_t len;
 } dict_entry;
 
-static dict_entry g_dict[TF_DICT_MAX];
+static dict_entry *g_dict = NULL;
 static size_t g_dict_len = 0;
+static size_t g_dict_cap = 0;
+
+/* Dynamically resolved sanitizer runtime hooks (dlsym works on both Linux and macOS non-ASan builds). */
+typedef int (*lsan_check_fn)(void);
+typedef void (*lsan_void_fn)(void);
+typedef void (*sanitizer_stack_fn)(void);
+typedef int (*sanitizer_install_hooks_fn)(void (*)(const volatile void *, size_t),
+                                          void (*)(const volatile void *));
+
+static lsan_check_fn g_lsan_check = NULL;
+static lsan_void_fn g_lsan_disable = NULL;
+static sanitizer_stack_fn g_sanitizer_print_stack_trace = NULL;
+static bool g_lsan_hooks_installed = false;
+static _Atomic bool g_in_target_alloc_track = false;
+static _Atomic uint64_t g_target_allocs = 0;
+static _Atomic uint64_t g_target_frees = 0;
+
+static void tf_malloc_hook(const volatile void *ptr, size_t size) {
+  (void)ptr;
+  (void)size;
+  if (atomic_load_explicit(&g_in_target_alloc_track, memory_order_relaxed)) {
+    atomic_fetch_add_explicit(&g_target_allocs, 1u, memory_order_relaxed);
+  }
+}
+
+static void tf_free_hook(const volatile void *ptr) {
+  if (ptr && atomic_load_explicit(&g_in_target_alloc_track, memory_order_relaxed)) {
+    atomic_fetch_add_explicit(&g_target_frees, 1u, memory_order_relaxed);
+  }
+}
+
+static bool g_summary_created_by_self = false;
+static bool g_suppress_stack_trace = false;
+static dev_t g_summary_dev = 0;
+static ino_t g_summary_ino = 0;
+static bool g_summary_last_was_ok = false;
+static bool g_shared_stats_flushed = false;
+static uint32_t g_lsan_checks_done = 0;
+enum { TF_LSAN_MAX_PER_INPUT_CHECKS = 32 };
+
+static mode_t g_file_mode = 0644;
+
+static mode_t umask_file_mode(void) {
+  return g_file_mode;
+}
+
+static void publish_shared_artifact_safe(const char *path) {
+  if (!g_shared_stats || !path || !path[0]) return;
+  uint32_t expected = 0u;
+  if (atomic_compare_exchange_strong_explicit(&g_shared_stats->artifact_published, &expected, 1u,
+                                              memory_order_acq_rel, memory_order_relaxed)) {
+    size_t len = bounded_strlen(path, sizeof g_shared_stats->last_artifact - 1u);
+    for (size_t i = 0; i < len; ++i) g_shared_stats->last_artifact[i] = path[i];
+    g_shared_stats->last_artifact[len] = '\0';
+    atomic_store_explicit(&g_shared_stats->artifact_published, 2u, memory_order_release);
+  }
+}
 
 /* Signal-safe execution state: points directly to the caller's untouched input buffer during target run. */
 static const uint8_t * volatile g_cur_input = NULL;
@@ -863,6 +992,15 @@ static void init_guard_buffer(size_t max_len) {
   g_guard_map_len = total;
   g_guard_data_bytes = data_bytes;
   g_guard_end = g_guard_map + data_bytes;
+}
+
+static void free_guard_buffer(void);
+
+static void ensure_guard_buffer(size_t needed) {
+  if (!g_asan_present && needed > g_guard_data_bytes) {
+    free_guard_buffer();
+    init_guard_buffer(needed);
+  }
 }
 
 static void free_guard_buffer(void) {
@@ -904,6 +1042,7 @@ static _Atomic uint64_t g_watchdog_timed_out_id = 0;
 static _Atomic uint64_t g_watchdog_oom_id = 0;
 static _Atomic bool g_in_target_atomic = false;
 static _Atomic bool g_crash_in_progress = false;
+static _Atomic bool g_progress_due = false;
 static uint64_t g_watchdog_deadline_ns = 0;
 
 static uint64_t update_rss_kb(void);
@@ -918,9 +1057,14 @@ static void *watchdog_loop(void *arg) {
   uint64_t last_id = 0;
   uint64_t stuck_since_ns = 0;
   uint64_t intr_since_ns = 0;
+  uint64_t next_progress_ns = monotonic_ns() + UINT64_C(2000000000);
   struct timespec nap = {0, 20000000L}; /* 20 ms */
   while (!atomic_load_explicit(&g_watchdog_stop, memory_order_relaxed)) {
     uint64_t now = monotonic_ns();
+    if (now >= next_progress_ns) {
+      atomic_store_explicit(&g_progress_due, true, memory_order_relaxed);
+      next_progress_ns = now + UINT64_C(2000000000);
+    }
     if (g_watchdog_deadline_ns && now >= g_watchdog_deadline_ns) {
       atomic_store_explicit(&g_time_expired, true, memory_order_relaxed);
     }
@@ -1063,11 +1207,51 @@ static uint64_t update_rss_kb(void) {
   uint64_t kb = (uint64_t)ru.ru_maxrss;
 #endif
   atomic_store_explicit(&g_cached_rss_kb, kb, memory_order_relaxed);
+  if (g_shared_stats) {
+    uint64_t cur = atomic_load_explicit(&g_shared_stats->peak_worker_rss_kb, memory_order_relaxed);
+    while (kb > cur &&
+           !atomic_compare_exchange_weak_explicit(&g_shared_stats->peak_worker_rss_kb, &cur, kb,
+                                                  memory_order_relaxed, memory_order_relaxed)) {
+    }
+  }
   return kb;
 }
 
-/* Async-signal-safe summary writer: never overwrites existing files or follows symlinks. */
-static bool write_summary_safe(const char *status, int exit_code, int sig) {
+static uint64_t count_local_edges(void) {
+  if (!g_global_cov || g_total_counters == 0) return 0;
+  uint64_t edges = 0;
+  for (size_t i = 0; i < g_total_counters; ++i) {
+    if (g_global_cov[i] != 0) ++edges;
+  }
+  g_total_edges = edges;
+  return edges;
+}
+
+static void count_shared_cov_and_ft(uint64_t *out_edges, uint64_t *out_ft) {
+  uint64_t edges = 0;
+  uint64_t ft = 0;
+  if (g_shared_cov && g_total_counters > 0) {
+    size_t n = g_total_counters < g_shared_cov_len ? g_total_counters : g_shared_cov_len;
+    for (size_t i = 0; i < n; ++i) {
+      uint8_t b = __atomic_load_n(&g_shared_cov[i], __ATOMIC_RELAXED);
+      if (b) {
+        ++edges;
+        ft += (uint64_t)__builtin_popcount((unsigned)b);
+      }
+    }
+  }
+  if (g_shared_vp) {
+    for (size_t i = 0; i < TF_VP_BYTES; ++i) {
+      uint8_t b = __atomic_load_n(&g_shared_vp[i], __ATOMIC_RELAXED);
+      if (b) ft += (uint64_t)__builtin_popcount((unsigned)b);
+    }
+  }
+  if (out_edges) *out_edges = edges;
+  if (out_ft) *out_ft = ft;
+}
+
+/* Async-signal-safe summary writer: never overwrites foreign files or follows symlinks. */
+static bool write_summary_impl(const char *status, int exit_code, int sig, bool rewrite_own) {
   if (!g_cfg.summary_path || !g_cfg.summary_path[0]) return true;
   uint64_t now = monotonic_ns();
   uint64_t elapsed = now >= g_start_ns ? (now - g_start_ns) : 0;
@@ -1102,8 +1286,29 @@ static bool write_summary_safe(const char *status, int exit_code, int sig) {
   ok = ok && append_str_checked(buf, &p, sizeof buf, "\"}\n");
   if (!ok) return false;
 
-  int fd = open(g_cfg.summary_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
-  if (fd < 0) return false;
+  bool rewriting = (rewrite_own && g_summary_created_by_self);
+  int fd;
+  if (rewriting) {
+    fd = open(g_cfg.summary_path, O_WRONLY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_dev != g_summary_dev || st.st_ino != g_summary_ino) {
+      close(fd);
+      return false;
+    }
+    if (ftruncate(fd, 0) != 0) {
+      close(fd);
+      return false;
+    }
+  } else {
+    fd = open(g_cfg.summary_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) == 0) {
+      g_summary_dev = st.st_dev;
+      g_summary_ino = st.st_ino;
+    }
+  }
   size_t rem = p;
   const char *src = buf;
   while (rem > 0) {
@@ -1116,17 +1321,84 @@ static bool write_summary_safe(const char *status, int exit_code, int sig) {
     rem -= (size_t)w;
   }
   if (close(fd) != 0) ok = false;
-  if (!ok) unlink(g_cfg.summary_path);
+  if (!ok && !rewriting) {
+    unlink(g_cfg.summary_path);
+    return false;
+  }
+  if (ok) {
+    g_summary_created_by_self = true;
+    g_summary_last_was_ok = (status[0] == 'o' && status[1] == 'k' && status[2] == '\0');
+  }
   return ok;
 }
 
-static bool save_artifact_safe(const char *kind) {
+static bool write_summary_safe(const char *status, int exit_code, int sig) {
+  return write_summary_impl(status, exit_code, sig, false);
+}
+
+/* Async-signal-safe exact byte comparison (no malloc). */
+static bool file_equals_bytes_safe(const char *path, const uint8_t *data, size_t size) {
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0) return false;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size != (uint64_t)size) {
+    close(fd);
+    return false;
+  }
+  uint8_t buf[512];
+  size_t off = 0;
+  while (off < size) {
+    size_t want = (size - off < sizeof buf) ? (size - off) : sizeof buf;
+    ssize_t r = read(fd, buf, want);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      close(fd);
+      return false;
+    }
+    if (r == 0) {
+      close(fd);
+      return false;
+    }
+    if (!bytes_equal(buf, data + off, (size_t)r)) {
+      close(fd);
+      return false;
+    }
+    off += (size_t)r;
+  }
+  close(fd);
+  return true;
+}
+
+static void report_artifact_save_error_safe(const char *kind, const char *path, int err) {
+  char head[128];
+  size_t p = 0;
+  head[0] = '\0';
+  append_str_checked(head, &p, sizeof head, "TF_FUZZER: warning: failed to save ");
+  append_str_checked(head, &p, sizeof head, kind);
+  append_str_checked(head, &p, sizeof head, " artifact '");
+  write_all_fd(STDERR_FILENO, head, p);
+  if (path && path[0]) {
+    write_all_fd(STDERR_FILENO, path, bounded_strlen(path, 4095u));
+  }
+  char tail[64];
+  size_t tp = 0;
+  tail[0] = '\0';
+  append_str_checked(tail, &tp, sizeof tail, "' (errno=");
+  append_u64_checked(tail, &tp, sizeof tail, (uint64_t)(err < 0 ? 0 : err));
+  append_str_checked(tail, &tp, sizeof tail, ")\n");
+  write_all_fd(STDERR_FILENO, tail, tp);
+}
+
+static bool save_artifact_safe_ex(const char *kind, int *out_errno, char *out_path, size_t out_path_cap) {
+  if (out_errno) *out_errno = 0;
+  if (out_path && out_path_cap > 0) out_path[0] = '\0';
   if (!g_in_target || !g_cur_input) return false;
   char path[4096];
   size_t p = 0;
   path[0] = '\0';
   bool ok = true;
-  if (g_cfg.exact_artifact_path && g_cfg.exact_artifact_path[0]) {
+  bool is_exact = (g_cfg.exact_artifact_path && g_cfg.exact_artifact_path[0]);
+  if (is_exact) {
     ok = append_str_checked(path, &p, sizeof path, g_cfg.exact_artifact_path);
   } else {
     char hex[17];
@@ -1137,29 +1409,113 @@ static bool save_artifact_safe(const char *kind) {
     ok = ok && append_str_checked(path, &p, sizeof path, "-");
     ok = ok && append_str_checked(path, &p, sizeof path, hex);
   }
-  if (!ok || p >= sizeof g_saved_artifact) return false;
+  if (!ok || p >= sizeof g_saved_artifact) {
+    if (out_errno) *out_errno = ENAMETOOLONG;
+    return false;
+  }
+  if (out_path && out_path_cap > 0) {
+    size_t cp = (p < out_path_cap - 1u) ? p : (out_path_cap - 1u);
+    for (size_t i = 0; i < cp; ++i) out_path[i] = path[i];
+    out_path[cp] = '\0';
+  }
 
   /* 既存ファイル・シンボリックリンクを上書きしないため O_EXCL | O_NOFOLLOW を使用 */
   int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
-  if (fd < 0) return false;
+  if (fd < 0) {
+    int err = errno;
+    if (err == EEXIST && !is_exact && file_equals_bytes_safe(path, g_cur_input, g_cur_size)) {
+      for (size_t i = 0; i <= p; ++i) g_saved_artifact[i] = path[i];
+      return true;
+    }
+    if (err == EEXIST && is_exact) {
+      /* Preserve existing -exact_artifact_path without overwriting, and fall back to <prefix><kind>-<hash>. */
+      char fb[4096];
+      size_t fp = 0;
+      fb[0] = '\0';
+      char hex[17];
+      hex16_of_sha256(g_cur_input, g_cur_size, hex);
+      const char *prefix = (g_cfg.artifact_prefix && g_cfg.artifact_prefix[0]) ? g_cfg.artifact_prefix : "./";
+      bool fb_ok = append_str_checked(fb, &fp, sizeof fb, prefix) &&
+                   append_str_checked(fb, &fp, sizeof fb, kind) &&
+                   append_str_checked(fb, &fp, sizeof fb, "-") &&
+                   append_str_checked(fb, &fp, sizeof fb, hex);
+      if (fb_ok && fp < sizeof g_saved_artifact) {
+        int fbd = open(fb, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+        if (fbd >= 0) {
+          size_t rem2 = g_cur_size;
+          const uint8_t *src2 = g_cur_input;
+          bool w_ok = true;
+          while (rem2 > 0) {
+            ssize_t w = write(fbd, src2, rem2);
+            if (w <= 0) {
+              w_ok = false;
+              break;
+            }
+            src2 += (size_t)w;
+            rem2 -= (size_t)w;
+          }
+          if (close(fbd) != 0) w_ok = false;
+          if (w_ok) {
+            for (size_t i = 0; i <= fp; ++i) g_saved_artifact[i] = fb[i];
+            return true;
+          }
+          unlink(fb);
+        } else if (errno == EEXIST && file_equals_bytes_safe(fb, g_cur_input, g_cur_size)) {
+          for (size_t i = 0; i <= fp; ++i) g_saved_artifact[i] = fb[i];
+          return true;
+        }
+      }
+    }
+    if (out_errno) *out_errno = err;
+    return false;
+  }
   size_t rem = g_cur_size;
   const uint8_t *src = g_cur_input;
+  int write_err = 0;
   while (rem > 0) {
     ssize_t w = write(fd, src, rem);
     if (w <= 0) {
+      write_err = (w < 0) ? errno : EIO;
       ok = false;
       break;
     }
     src += (size_t)w;
     rem -= (size_t)w;
   }
-  if (close(fd) != 0) ok = false;
+  if (close(fd) != 0) {
+    if (!write_err) write_err = errno;
+    ok = false;
+  }
   if (!ok) {
     unlink(path);
+    if (out_errno) *out_errno = write_err;
     return false;
   }
   for (size_t i = 0; i <= p; ++i) g_saved_artifact[i] = path[i];
+  publish_shared_artifact_safe(g_saved_artifact);
   return true;
+}
+
+static void handle_stack_trace_alarm(int sig) {
+  (void)sig;
+  _exit(TF_EXIT_CRASH);
+}
+
+static void safe_print_sync_stack_trace(void) {
+  if (!g_sanitizer_print_stack_trace) return;
+  /* Guard symbolizer against deadlock/fault with a 2s hard exit alarm and unblocked SIGALRM. */
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = handle_stack_trace_alarm;
+  sigemptyset(&sa.sa_mask);
+  (void)sigaction(SIGALRM, &sa, NULL);
+  sigset_t unblk;
+  sigemptyset(&unblk);
+  sigaddset(&unblk, SIGALRM);
+  (void)sigprocmask(SIG_UNBLOCK, &unblk, NULL);
+  alarm(2);
+  g_sanitizer_print_stack_trace();
+  alarm(0);
 }
 
 static void handle_crash_signal(int sig) {
@@ -1203,27 +1559,46 @@ static void handle_crash_signal(int sig) {
   g_crash_count = 1;
   alarm(0);
   const char *kind = is_oom ? "oom" : ((sig == SIGALRM) ? "timeout" : "crash");
-  bool saved = save_artifact_safe(kind);
+  int save_err = 0;
+  char failed_path[512];
+  bool saved = save_artifact_safe_ex(kind, &save_err, failed_path, sizeof failed_path);
   char msg[512];
   size_t p = 0;
   msg[0] = '\0';
   append_str_checked(msg, &p, sizeof msg, "TF_FUZZER: ");
   append_str_checked(msg, &p, sizeof msg, kind);
-  append_str_checked(msg, &p, sizeof msg, " (signal=");
-  append_u64_checked(msg, &p, sizeof msg, (uint64_t)sig);
-  append_str_checked(msg, &p, sizeof msg, ", execs=");
-  append_u64_checked(msg, &p, sizeof msg, g_execs);
+  if (is_oom) {
+    append_str_checked(msg, &p, sizeof msg, " (rss_kb=");
+    append_u64_checked(msg, &p, sizeof msg, atomic_load_explicit(&g_cached_rss_kb, memory_order_relaxed));
+    append_str_checked(msg, &p, sizeof msg, ", limit_mb=");
+    append_u64_checked(msg, &p, sizeof msg, g_cfg.rss_limit_mb);
+    append_str_checked(msg, &p, sizeof msg, ", execs=");
+    append_u64_checked(msg, &p, sizeof msg, g_execs);
+  } else {
+    append_str_checked(msg, &p, sizeof msg, " (signal=");
+    append_u64_checked(msg, &p, sizeof msg, (uint64_t)sig);
+    append_str_checked(msg, &p, sizeof msg, ", execs=");
+    append_u64_checked(msg, &p, sizeof msg, g_execs);
+  }
   if (saved) {
     append_str_checked(msg, &p, sizeof msg, ", artifact=");
-    append_str_checked(msg, &p, sizeof msg, g_saved_artifact);
+    write_all_fd(STDERR_FILENO, msg, p);
+    write_all_fd(STDERR_FILENO, g_saved_artifact, bounded_strlen(g_saved_artifact, sizeof g_saved_artifact - 1u));
+    write_all_fd(STDERR_FILENO, ")\n", 2u);
+  } else {
+    append_str_checked(msg, &p, sizeof msg, ")\n");
+    write_all_fd(STDERR_FILENO, msg, p);
+    if (save_err != 0) report_artifact_save_error_safe(kind, failed_path, save_err);
   }
-  append_str_checked(msg, &p, sizeof msg, ")\n");
-  write_all_fd(STDERR_FILENO, msg, p);
-  if (g_shared_stats) {
+  if (g_shared_stats && !g_shared_stats_flushed) {
     atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
+    g_shared_stats_flushed = true;
   }
-  write_summary_safe(kind, TF_EXIT_CRASH, sig);
+  write_summary_safe(kind, TF_EXIT_CRASH, is_oom ? 0 : sig);
+  if (!is_oom && sig != SIGALRM && !g_suppress_stack_trace) {
+    safe_print_sync_stack_trace();
+  }
   _exit(TF_EXIT_CRASH);
 }
 
@@ -1246,7 +1621,9 @@ static void handle_asan_death(void) {
   g_trace_cmps = false;
   g_vp_enabled = false;
   alarm(0);
-  bool saved = save_artifact_safe("crash");
+  int save_err = 0;
+  char failed_path[512];
+  bool saved = save_artifact_safe_ex("crash", &save_err, failed_path, sizeof failed_path);
   char msg[512];
   size_t p = 0;
   msg[0] = '\0';
@@ -1254,15 +1631,27 @@ static void handle_asan_death(void) {
   append_u64_checked(msg, &p, sizeof msg, g_execs);
   if (saved) {
     append_str_checked(msg, &p, sizeof msg, ", artifact=");
-    append_str_checked(msg, &p, sizeof msg, g_saved_artifact);
+    write_all_fd(STDERR_FILENO, msg, p);
+    write_all_fd(STDERR_FILENO, g_saved_artifact, bounded_strlen(g_saved_artifact, sizeof g_saved_artifact - 1u));
+    write_all_fd(STDERR_FILENO, ")\n", 2u);
+  } else {
+    append_str_checked(msg, &p, sizeof msg, ")\n");
+    write_all_fd(STDERR_FILENO, msg, p);
+    if (save_err != 0) report_artifact_save_error_safe("crash", failed_path, save_err);
   }
-  append_str_checked(msg, &p, sizeof msg, ")\n");
-  write_all_fd(STDERR_FILENO, msg, p);
-  if (g_shared_stats) {
+  if (g_shared_stats && !g_shared_stats_flushed) {
     atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
+    g_shared_stats_flushed = true;
   }
-  write_summary_safe("crash", TF_EXIT_CRASH, SIGABRT);
+  /* If main() already wrote our summary as ok/0 (e.g. atexit LeakSanitizer), update our own summary safely. */
+  if (g_summary_created_by_self) {
+    if (g_summary_last_was_ok) {
+      write_summary_impl("leak", TF_EXIT_CRASH, SIGABRT, true);
+    }
+  } else {
+    write_summary_safe("crash", TF_EXIT_CRASH, SIGABRT);
+  }
   _exit(TF_EXIT_CRASH);
 }
 
@@ -1278,7 +1667,9 @@ static void handle_target_atexit(void) {
   if (g_watchdog_active) {
     atomic_store_explicit(&g_in_target_atomic, false, memory_order_release);
   }
-  bool saved = save_artifact_safe("crash");
+  int save_err = 0;
+  char failed_path[512];
+  bool saved = save_artifact_safe_ex("crash", &save_err, failed_path, sizeof failed_path);
   g_in_target = 0;
   char msg[512];
   size_t p = 0;
@@ -1287,10 +1678,14 @@ static void handle_target_atexit(void) {
   append_u64_checked(msg, &p, sizeof msg, g_execs);
   if (saved) {
     append_str_checked(msg, &p, sizeof msg, ", artifact=");
-    append_str_checked(msg, &p, sizeof msg, g_saved_artifact);
+    write_all_fd(STDERR_FILENO, msg, p);
+    write_all_fd(STDERR_FILENO, g_saved_artifact, bounded_strlen(g_saved_artifact, sizeof g_saved_artifact - 1u));
+    write_all_fd(STDERR_FILENO, ")\n", 2u);
+  } else {
+    append_str_checked(msg, &p, sizeof msg, ")\n");
+    write_all_fd(STDERR_FILENO, msg, p);
+    if (save_err != 0) report_artifact_save_error_safe("crash", failed_path, save_err);
   }
-  append_str_checked(msg, &p, sizeof msg, ")\n");
-  write_all_fd(STDERR_FILENO, msg, p);
   if (g_shared_stats) {
     atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
@@ -1393,6 +1788,45 @@ static void install_signal_handlers(void) {
     memcpy(&fn, &sym, sizeof fn);
     fn(handle_asan_death);
     has_sanitizer_cb = true;
+  }
+
+  void *stack_sym = dlsym(RTLD_DEFAULT, "__sanitizer_print_stack_trace");
+  if (stack_sym) {
+    memcpy(&g_sanitizer_print_stack_trace, &stack_sym, sizeof g_sanitizer_print_stack_trace);
+  }
+
+  void *lsan_dis_sym = dlsym(RTLD_DEFAULT, "__lsan_disable");
+  if (lsan_dis_sym) {
+    memcpy(&g_lsan_disable, &lsan_dis_sym, sizeof g_lsan_disable);
+  }
+  /* Only activate LSan recoverable checks on Linux (or when ASAN_OPTIONS enables detect_leaks=1). */
+  bool lsan_env_off = false;
+  const char *asan_opts = getenv("ASAN_OPTIONS");
+  if (asan_opts && strstr(asan_opts, "detect_leaks=0") != NULL) lsan_env_off = true;
+  const char *lsan_opts = getenv("LSAN_OPTIONS");
+  if (lsan_opts && strstr(lsan_opts, "detect_leaks=0") != NULL) lsan_env_off = true;
+#if defined(__APPLE__)
+  bool lsan_platform_enabled = !lsan_env_off && (asan_opts && strstr(asan_opts, "detect_leaks=1") != NULL);
+#else
+  bool lsan_platform_enabled = !lsan_env_off;
+#endif
+  if (g_cfg.detect_leaks && lsan_platform_enabled) {
+    void *lsan_sym = dlsym(RTLD_DEFAULT, "__lsan_do_recoverable_leak_check");
+    if (lsan_sym) {
+      memcpy(&g_lsan_check, &lsan_sym, sizeof g_lsan_check);
+      if (!g_lsan_hooks_installed) {
+        void *hooks_sym = dlsym(RTLD_DEFAULT, "__sanitizer_install_malloc_and_free_hooks");
+        if (hooks_sym) {
+          sanitizer_install_hooks_fn install_fn;
+          memcpy(&install_fn, &hooks_sym, sizeof install_fn);
+          if (install_fn(tf_malloc_hook, tf_free_hook)) {
+            g_lsan_hooks_installed = true;
+          }
+        }
+      }
+    }
+  } else if (!g_cfg.detect_leaks && g_lsan_disable) {
+    g_lsan_disable();
   }
 
   struct sigaction sa;
@@ -1728,6 +2162,15 @@ static size_t tf_default_mutate(uint8_t *data, size_t size, size_t max_size, uin
   static const int32_t interesting32[] = {-2147483648, -100663046, -32769, 32768, 65535, 65536, 100663045, 2147483647};
 
   if (size == 0) {
+    if (g_dict_len > 0 && (rng_next(s) & 1u)) {
+      const dict_entry *de = &g_dict[rng_bound(s, g_dict_len)];
+      size_t n = de->len <= max_size ? de->len : max_size;
+      if (n > 0) {
+        memcpy(data, de->bytes, n);
+        if (g_cfg.only_ascii) enforce_ascii(data, n);
+        return n;
+      }
+    }
     size_t lim = max_size < 16u ? max_size : 16u;
     size = 1u + rng_bound(s, lim);
     for (size_t i = 0; i < size; ++i) data[i] = (uint8_t)rng_next(s);
@@ -2171,7 +2614,7 @@ static void corpus_save_new_file(const char *dir, const uint8_t *data, size_t si
     src += (size_t)w;
     rem -= (size_t)w;
   }
-  if (ok) (void)fchmod(fd, 0644);
+  if (ok) (void)fchmod(fd, umask_file_mode());
   if (close(fd) != 0) ok = false;
   if (ok) {
     if (link(tmp, path) != 0 && errno != EEXIST) {
@@ -2225,18 +2668,40 @@ static bool read_file_exact_limit(const char *path, size_t max_len, uint8_t **ou
   int fd = open(path, O_RDONLY | O_NONBLOCK);
   if (fd < 0) return false;
   struct stat st;
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
     close(fd);
     return false;
   }
-  uint8_t *buf = malloc(max_len + 1u);
+  if ((uint64_t)st.st_size > (uint64_t)max_len) {
+    close(fd);
+    return false;
+  }
+  size_t cap = (st.st_size > 0) ? ((size_t)st.st_size + 1u) : 4096u;
+  if (cap > max_len + 1u) cap = max_len + 1u;
+  uint8_t *buf = malloc(cap);
   if (!buf) {
     close(fd);
     return false;
   }
   size_t total = 0;
-  while (total <= max_len) {
-    ssize_t r = read(fd, buf + total, (max_len + 1u) - total);
+  for (;;) {
+    if (total == cap) {
+      if (cap > max_len) {
+        free(buf);
+        close(fd);
+        return false;
+      }
+      size_t ncap = (cap < (max_len + 1u) / 2u) ? (cap * 2u) : (max_len + 1u);
+      uint8_t *grown = realloc(buf, ncap);
+      if (!grown) {
+        free(buf);
+        close(fd);
+        return false;
+      }
+      buf = grown;
+      cap = ncap;
+    }
+    ssize_t r = read(fd, buf + total, cap - total);
     if (r == 0) break;
     if (r < 0) {
       if (errno == EINTR) continue;
@@ -2245,14 +2710,15 @@ static bool read_file_exact_limit(const char *path, size_t max_len, uint8_t **ou
       return false;
     }
     total += (size_t)r;
+    if (total > max_len) {
+      free(buf);
+      close(fd);
+      return false;
+    }
   }
   close(fd);
-  if (total > max_len) {
-    free(buf);
-    return false;
-  }
-  if (total > 0 && total < max_len + 1u) {
-    uint8_t *shrunk = realloc(buf, total);
+  if (total < cap) {
+    uint8_t *shrunk = realloc(buf, total ? total : 1u);
     if (shrunk) buf = shrunk;
   }
   *out_data = buf;
@@ -2344,40 +2810,175 @@ static bool read_file_with_policy(const char *path, int mode, uint8_t **out_data
   return ok;
 }
 
+static int hex_val(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
 static bool load_dict(const char *path) {
-  FILE *f = fopen(path, "r");
+  FILE *f = fopen(path, "rb");
   if (!f) {
     fprintf(stderr, "TF_FUZZER: cannot open dictionary: %s\n", path);
     return false;
   }
-  char line[1024];
-  while (fgets(line, sizeof line, f) && g_dict_len < TF_DICT_MAX) {
-    char *p = line;
-    while (*p == ' ' || *p == '\t') ++p;
-    if (*p == '\0' || *p == '\n' || *p == '#') continue;
-    char *q = strchr(p, '"');
-    if (!q) continue;
-    ++q;
-    dict_entry *de = &g_dict[g_dict_len];
-    de->len = 0;
-    while (*q && *q != '"' && de->len < TF_DICT_ENTRY_MAX) {
-      if (*q == '\\' && q[1] == 'x' && q[2] && q[3]) {
-        char hx[3] = {q[2], q[3], '\0'};
-        char *end = NULL;
-        unsigned long v = strtoul(hx, &end, 16);
-        if (end == hx + 2) {
-          de->bytes[de->len++] = (uint8_t)v;
-          q += 4;
-          continue;
-        }
-      } else if (*q == '\\' && q[1]) {
-        ++q;
+  char line[4096];
+  size_t lineno = 0;
+  size_t loaded = 0;
+  for (;;) {
+    size_t llen = 0;
+    int ch = EOF;
+    bool has_nul = false;
+    bool too_long = false;
+    while ((ch = fgetc(f)) != EOF) {
+      if (ch == '\0') has_nul = true;
+      if (llen < sizeof line - 1u) {
+        line[llen++] = (char)ch;
+      } else {
+        too_long = true;
       }
-      de->bytes[de->len++] = (uint8_t)*q++;
+      if (ch == '\n') break;
     }
-    if (de->len > 0) ++g_dict_len;
+    if (llen == 0 && ch == EOF) break;
+    line[llen] = '\0';
+    ++lineno;
+    if (has_nul) {
+      fprintf(stderr, "TF_FUZZER: dictionary %s:%zu: embedded NUL byte is not allowed\n", path, lineno);
+      fclose(f);
+      return false;
+    }
+    if (too_long) {
+      fprintf(stderr, "TF_FUZZER: dictionary %s:%zu: line too long\n", path, lineno);
+      fclose(f);
+      return false;
+    }
+    char *p = line;
+    while (*p == ' ' || *p == '\t' || *p == '\r') ++p;
+    if (*p == '\0' || *p == '\n' || *p == '#') continue;
+    /* Optional key= prefix before opening quote (non-empty identifier without whitespace) */
+    char *q = p;
+    if (*q != '"') {
+      char *key_start = q;
+      while (*q && *q != '=' && *q != '"' && *q != '\n' && *q != '\r' && *q != ' ' && *q != '\t') ++q;
+      if (q == key_start || *q != '=') {
+        fprintf(stderr, "TF_FUZZER: dictionary %s:%zu: expected quoted string or key=\"value\"\n", path, lineno);
+        fclose(f);
+        return false;
+      }
+      ++q;
+      while (*q == ' ' || *q == '\t') ++q;
+      if (*q != '"') {
+        fprintf(stderr, "TF_FUZZER: dictionary %s:%zu: expected opening '\"' after '='\n", path, lineno);
+        fclose(f);
+        return false;
+      }
+    }
+    ++q; /* past opening quote */
+    dict_entry tmp;
+    tmp.len = 0;
+    bool closed = false;
+    while (*q && *q != '\n' && *q != '\r') {
+      if (*q == '"') {
+        closed = true;
+        ++q;
+        break;
+      }
+      uint8_t byte_val = 0;
+      if (*q == '\\') {
+        ++q;
+        if (*q == '\0' || *q == '\n' || *q == '\r') {
+          fprintf(stderr, "TF_FUZZER: dictionary %s:%zu: trailing backslash\n", path, lineno);
+          fclose(f);
+          return false;
+        }
+        if (*q == 'x') {
+          int h1 = q[1] ? hex_val(q[1]) : -1;
+          int h2 = (h1 >= 0 && q[2]) ? hex_val(q[2]) : -1;
+          if (h1 < 0 || h2 < 0) {
+            fprintf(stderr, "TF_FUZZER: dictionary %s:%zu: invalid \\xHH hex escape\n", path, lineno);
+            fclose(f);
+            return false;
+          }
+          byte_val = (uint8_t)((h1 << 4) | h2);
+          q += 3;
+        } else if (*q == '\\' || *q == '"') {
+          byte_val = (uint8_t)*q++;
+        } else if (*q == 'n') {
+          byte_val = (uint8_t)'\n';
+          ++q;
+        } else if (*q == 'r') {
+          byte_val = (uint8_t)'\r';
+          ++q;
+        } else if (*q == 't') {
+          byte_val = (uint8_t)'\t';
+          ++q;
+        } else {
+          fprintf(stderr, "TF_FUZZER: dictionary %s:%zu: unsupported escape '\\%c'\n", path, lineno, *q);
+          fclose(f);
+          return false;
+        }
+      } else {
+        byte_val = (uint8_t)*q++;
+      }
+      if (tmp.len >= TF_DICT_ENTRY_MAX) {
+        fprintf(stderr, "TF_FUZZER: dictionary %s:%zu: entry exceeds max length (%d bytes)\n",
+                path, lineno, TF_DICT_ENTRY_MAX);
+        fclose(f);
+        return false;
+      }
+      tmp.bytes[tmp.len++] = byte_val;
+    }
+    if (!closed) {
+      fprintf(stderr, "TF_FUZZER: dictionary %s:%zu: unterminated quoted string\n", path, lineno);
+      fclose(f);
+      return false;
+    }
+    while (*q == ' ' || *q == '\t' || *q == '\r') ++q;
+    if (*q != '\0' && *q != '\n' && *q != '#') {
+      fprintf(stderr, "TF_FUZZER: dictionary %s:%zu: unexpected trailing characters after closing '\"'\n",
+              path, lineno);
+      fclose(f);
+      return false;
+    }
+    if (tmp.len == 0) {
+      fprintf(stderr, "TF_FUZZER: dictionary %s:%zu: empty dictionary entry\n", path, lineno);
+      fclose(f);
+      return false;
+    }
+    if (g_dict_len == g_dict_cap) {
+      enum { TF_DICT_HARD_CAP = 1u << 20 };
+      if (g_dict_cap >= TF_DICT_HARD_CAP) {
+        fprintf(stderr, "TF_FUZZER: dictionary exceeds maximum capacity (%u entries): %s\n",
+                (unsigned)TF_DICT_HARD_CAP, path);
+        fclose(f);
+        return false;
+      }
+      size_t ncap = g_dict_cap ? (g_dict_cap * 2u) : 256u;
+      if (ncap > TF_DICT_HARD_CAP) ncap = TF_DICT_HARD_CAP;
+      dict_entry *grown = realloc(g_dict, ncap * sizeof *grown);
+      if (!grown) {
+        fprintf(stderr, "TF_FUZZER: out of memory loading dictionary: %s\n", path);
+        fclose(f);
+        return false;
+      }
+      g_dict = grown;
+      g_dict_cap = ncap;
+    }
+    g_dict[g_dict_len++] = tmp;
+    ++loaded;
   }
+  bool read_err = ferror(f) != 0;
   fclose(f);
+  if (read_err) {
+    fprintf(stderr, "TF_FUZZER: I/O error reading dictionary: %s\n", path);
+    return false;
+  }
+  if (loaded == 0) {
+    fprintf(stderr, "TF_FUZZER: dictionary contains no entries: %s\n", path);
+    return false;
+  }
+  fprintf(stderr, "INFO: loaded %zu dictionary entries from %s\n", loaded, path);
   return true;
 }
 
@@ -2423,13 +3024,29 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
   } else if (g_cfg.timeout_sec > 0) {
     alarm(g_cfg.timeout_sec);
   }
+  bool track_allocs = (g_lsan_check != NULL && g_lsan_hooks_installed && !g_suppress_child_io);
+  if (track_allocs) {
+    atomic_store_explicit(&g_target_allocs, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_target_frees, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_in_target_alloc_track, true, memory_order_release);
+  }
   int ret = LLVMFuzzerTestOneInput(exact, size);
+  uint64_t allocs_now = 0, frees_now = 0;
+  if (track_allocs) {
+    atomic_store_explicit(&g_in_target_alloc_track, false, memory_order_release);
+    allocs_now = atomic_load_explicit(&g_target_allocs, memory_order_relaxed);
+    frees_now = atomic_load_explicit(&g_target_frees, memory_order_relaxed);
+  }
   if (g_watchdog_active) {
     atomic_store_explicit(&g_in_target_atomic, false, memory_order_relaxed);
   } else if (g_cfg.timeout_sec > 0 || atomic_load_explicit(&g_interrupted, memory_order_relaxed)) {
     alarm(0);
     g_intr_alarm_armed = 0;
   }
+  g_trace_cmps = false;
+  g_vp_enabled = false;
+
+  /* Check RSS limit BEFORE merging coverage so OOM-rejected inputs never pollute shared -merge=1 bitmaps. */
   if (g_cfg.rss_limit_mb > 0 &&
       (atomic_load_explicit(&g_oom_triggered, memory_order_acquire) || g_execs <= 64u || (g_execs & 63u) == 0)) {
     if (update_rss_kb() > g_cfg.rss_limit_mb * 1024u) {
@@ -2437,13 +3054,20 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
           !atomic_exchange_explicit(&g_crash_in_progress, true, memory_order_acq_rel)) {
         g_crash_handled = 1;
         g_crash_count = 1;
-        bool saved = save_artifact_safe("oom");
+        int save_err = 0;
+        char failed_path[512];
+        bool saved = save_artifact_safe_ex("oom", &save_err, failed_path, sizeof failed_path);
         fprintf(stderr, "TF_FUZZER: oom (rss_kb=%" PRIu64 ", limit_mb=%" PRIu64 ", execs=%" PRIu64 "%s%s)\n",
                 atomic_load_explicit(&g_cached_rss_kb, memory_order_relaxed), g_cfg.rss_limit_mb, g_execs,
                 saved ? ", artifact=" : "", saved ? g_saved_artifact : "");
-        if (g_shared_stats) {
+        if (!saved && save_err != 0) {
+          fprintf(stderr, "TF_FUZZER: warning: failed to save oom artifact '%s' (errno=%d)\n",
+                  failed_path, save_err);
+        }
+        if (g_shared_stats && !g_shared_stats_flushed) {
           atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
           atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
+          g_shared_stats_flushed = true;
         }
         write_summary_safe("oom", TF_EXIT_CRASH, 0);
         _exit(TF_EXIT_CRASH);
@@ -2452,21 +3076,81 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
       }
     }
   }
+
+  /* Finalize call-1 coverage before any LSan confirmation re-run so counters/VP are never double-counted. */
+  uint64_t call1_gained = 0;
+  if (ret == -1) {
+    g_vp_pending_len = 0;
+    if (commit_cov) clear_counters();
+  } else {
+    call1_gained = commit_cov ? merge_coverage() : count_new_coverage();
+  }
+
+  if (track_allocs && allocs_now > frees_now && g_lsan_checks_done < TF_LSAN_MAX_PER_INPUT_CHECKS) {
+    /* Re-run once (under full timeout/SIGINT watchdog) to filter one-time lazy global caches. */
+    bool should_check = !clamp_to_max_len; /* always check immediately in single-file replay */
+    if (!should_check) {
+      atomic_store_explicit(&g_target_allocs, 0u, memory_order_relaxed);
+      atomic_store_explicit(&g_target_frees, 0u, memory_order_relaxed);
+      atomic_store_explicit(&g_in_target_alloc_track, true, memory_order_release);
+      if (g_watchdog_active) {
+        atomic_fetch_add_explicit(&g_exec_id, 1u, memory_order_release);
+        atomic_store_explicit(&g_in_target_atomic, true, memory_order_release);
+      } else if (g_cfg.timeout_sec > 0) {
+        alarm(g_cfg.timeout_sec);
+      }
+      (void)LLVMFuzzerTestOneInput(exact, size);
+      if (g_watchdog_active) {
+        atomic_store_explicit(&g_in_target_atomic, false, memory_order_relaxed);
+      } else if (g_cfg.timeout_sec > 0 || atomic_load_explicit(&g_interrupted, memory_order_relaxed)) {
+        alarm(0);
+        g_intr_alarm_armed = 0;
+      }
+      atomic_store_explicit(&g_in_target_alloc_track, false, memory_order_release);
+      clear_counters();
+      uint64_t a2 = atomic_load_explicit(&g_target_allocs, memory_order_relaxed);
+      uint64_t f2 = atomic_load_explicit(&g_target_frees, memory_order_relaxed);
+      if (a2 > f2) should_check = true;
+    }
+    if (should_check) {
+      ++g_lsan_checks_done;
+      if (g_lsan_check() != 0) {
+        if (!atomic_exchange_explicit(&g_crash_in_progress, true, memory_order_acq_rel)) {
+          g_crash_handled = 1;
+          g_crash_count = 1;
+          int save_err = 0;
+          char failed_path[512];
+          bool saved = save_artifact_safe_ex("leak", &save_err, failed_path, sizeof failed_path);
+          fprintf(stderr, "TF_FUZZER: leak (execs=%" PRIu64 "%s%s)\n",
+                  g_execs, saved ? ", artifact=" : "", saved ? g_saved_artifact : "");
+          if (!saved && save_err != 0) {
+            fprintf(stderr, "TF_FUZZER: warning: failed to save leak artifact '%s' (errno=%d)\n",
+                    failed_path, save_err);
+          }
+          if (g_shared_stats) {
+            atomic_store_explicit(&g_shared_stats->saw_leak, 1u, memory_order_release);
+            if (!g_shared_stats_flushed) {
+              atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
+              atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
+              g_shared_stats_flushed = true;
+            }
+          }
+          update_rss_kb();
+          write_summary_safe("leak", TF_EXIT_CRASH, 0);
+          _exit(TF_EXIT_CRASH);
+        }
+      } else if (g_lsan_checks_done == TF_LSAN_MAX_PER_INPUT_CHECKS) {
+        fprintf(stderr, "WARNING: reached per-input LSan check cap (%u); deferring further leak checks to process exit\n",
+                (unsigned)TF_LSAN_MAX_PER_INPUT_CHECKS);
+      }
+    }
+  }
   g_in_target = 0;
   atomic_signal_fence(memory_order_seq_cst);
   g_cur_input = NULL;
-  g_trace_cmps = false;
-  g_vp_enabled = false;
   if (used_malloc) free(exact);
 
-  if (ret == -1) {
-    /* libFuzzer contract: return -1 rejects this input from being added to corpus */
-    g_vp_pending_len = 0;
-    if (commit_cov) clear_counters();
-    *out_gained = 0;
-    return true;
-  }
-  *out_gained = commit_cov ? merge_coverage() : count_new_coverage();
+  *out_gained = call1_gained;
   return true;
 }
 
@@ -2511,29 +3195,31 @@ static bool parse_bool_flag(const char *s, bool *out) {
 
 static void print_help(const char *prog) {
   fprintf(stderr,
-          "Usage: %s [options] [corpus_dir ... | input_file ...]\n"
+          "libtf_fuzzer %s — Usage: %s [options] [corpus_dir ... | input_file ...]\n"
           "Supported libFuzzer-compatible options:\n"
           "  -runs=N                 Max fuzzing runs (-1=unlimited, 0=seeds only)\n"
           "  -max_total_time=N       Max wall-clock seconds (0=unlimited)\n"
-          "  -max_len=N              Max input length in bytes (1..%d, default %d)\n"
+          "  -max_len=N              Max input length in bytes (1..%d, default auto >= %d)\n"
           "  -seed=N                 PRNG seed\n"
           "  -timeout=N              Per-input timeout in seconds (0=disable, default 1200)\n"
           "  -rss_limit_mb=N         RSS limit in MiB (0=disable, default 2048)\n"
-          "  -artifact_prefix=PATH   Prefix for crash/timeout files (default ./)\n"
-          "  -exact_artifact_path=P  Exact output path for crash/timeout artifact\n"
+          "  -artifact_prefix=PATH   Prefix for crash/timeout/leak files (default ./)\n"
+          "  -exact_artifact_path=P  Exact output path for crash/timeout/leak artifact\n"
           "  -print_final_stats=0|1  Print summary stats on exit\n"
           "  -only_ascii=0|1         Restrict generated inputs to printable ASCII\n"
-          "  -use_value_profile=0|1  Enable CmpTrace I2S feedback\n"
+          "  -use_value_profile=0|1  Enable Value Profile feedback (default 1; Cmp/Mem I2S always active)\n"
+          "  -detect_leaks=0|1       Enable per-input LeakSanitizer checks when LSan is linked (default 1)\n"
           "  -merge=0|1              Merge src corpus dirs into first dir without overwriting\n"
           "  -minimize_crash=0|1     Minimize a single crashing input using forked child runs\n"
           "  -cleanse_crash=0|1      Neutralize irrelevant bytes in a crashing input\n"
-          "  -ignore_crashes=0|1     Continue fuzzing after crashes (multi-bug mode)\n"
+          "  -ignore_crashes=0|1     Continue fuzzing after crashes (env TF_MAX_RESPAWNS, default 1000)\n"
           "  -fork=N                 Run N parallel workers sharing coverage via mmap\n"
           "  -dict=PATH              Load libFuzzer dictionary file\n"
           "  -tf_summary=PATH        Write structured JSON run summary (O_EXCL, or env TF_SUMMARY_PATH)\n"
-          "  -help=1                 Show this help\n"
+          "  -version=1              Print version and exit\n"
+          "  -help=1 / -h            Show this help\n"
           "Unknown options are rejected with exit code %d.\n",
-          prog, TF_MAX_INPUT_LIMIT, TF_DEFAULT_MAX_LEN, TF_EXIT_CONFIG);
+          TF_FUZZER_VERSION, prog, TF_MAX_INPUT_LIMIT, TF_DEFAULT_MAX_LEN, TF_EXIT_CONFIG);
 }
 
 static bool parse_args(int argc, char **argv) {
@@ -2544,6 +3230,7 @@ static bool parse_args(int argc, char **argv) {
   g_cfg.timeout_sec = 1200;
   g_cfg.rss_limit_mb = 2048;
   g_cfg.use_value_profile = true;
+  g_cfg.detect_leaks = true;
   g_cfg.artifact_prefix = "./";
   g_cfg.summary_path = getenv("TF_SUMMARY_PATH");
 
@@ -2559,12 +3246,16 @@ static bool parse_args(int argc, char **argv) {
     }
     if (!end_of_flags && arg[0] == '-') {
       const char *eq = strchr(arg, '=');
-      if (strcmp(arg, "-help") == 0 || strcmp(arg, "--help") == 0) {
+      if (strcmp(arg, "-h") == 0 || strcmp(arg, "-help") == 0 || strcmp(arg, "--help") == 0) {
         g_cfg.show_help = true;
         continue;
       }
+      if (strcmp(arg, "-version") == 0 || strcmp(arg, "--version") == 0) {
+        g_cfg.show_version = true;
+        continue;
+      }
       if (!eq) {
-        fprintf(stderr, "TF_FUZZER: unsupported or malformed option: %s\n", arg);
+        fprintf(stderr, "TF_FUZZER: unsupported or malformed option: %s (run with -help=1)\n", arg);
         return false;
       }
       size_t klen = (size_t)(eq - (arg + 1));
@@ -2572,18 +3263,19 @@ static bool parse_args(int argc, char **argv) {
       const char *val = eq + 1;
       if (klen == 4 && memcmp(key, "runs", 4) == 0) {
         if (!parse_i64(val, &g_cfg.runs) || g_cfg.runs < -1) {
-          fprintf(stderr, "TF_FUZZER: invalid -runs: %s\n", val);
+          fprintf(stderr, "TF_FUZZER: invalid -runs: %s (expected integer >= -1)\n", val);
           return false;
         }
       } else if (klen == 14 && memcmp(key, "max_total_time", 14) == 0) {
         if (!parse_u64(val, UINT64_MAX / UINT64_C(1000000000), &g_cfg.max_total_time)) {
-          fprintf(stderr, "TF_FUZZER: invalid -max_total_time: %s\n", val);
+          fprintf(stderr, "TF_FUZZER: invalid -max_total_time: %s (expected integer seconds >= 0)\n", val);
           return false;
         }
       } else if (klen == 7 && memcmp(key, "max_len", 7) == 0) {
         uint64_t ml = 0;
         if (!parse_u64(val, TF_MAX_INPUT_LIMIT, &ml) || ml == 0) {
-          fprintf(stderr, "TF_FUZZER: invalid -max_len: %s\n", val);
+          fprintf(stderr, "TF_FUZZER: invalid -max_len: %s (valid range 1..%d; omit -max_len for auto sizing)\n",
+                  val, TF_MAX_INPUT_LIMIT);
           return false;
         }
         g_cfg.max_len = (size_t)ml;
@@ -2597,7 +3289,7 @@ static bool parse_args(int argc, char **argv) {
       } else if (klen == 7 && memcmp(key, "timeout", 7) == 0) {
         uint64_t t = 0;
         if (!parse_u64(val, 86400u, &t)) {
-          fprintf(stderr, "TF_FUZZER: invalid -timeout: %s\n", val);
+          fprintf(stderr, "TF_FUZZER: invalid -timeout: %s (expected integer seconds 0..86400)\n", val);
           return false;
         }
         g_cfg.timeout_sec = (unsigned)t;
@@ -2608,6 +3300,7 @@ static bool parse_args(int argc, char **argv) {
         }
       } else if (klen == 15 && memcmp(key, "artifact_prefix", 15) == 0) {
         g_cfg.artifact_prefix = val;
+        g_cfg.artifact_prefix_set = true;
       } else if (klen == 19 && memcmp(key, "exact_artifact_path", 19) == 0) {
         g_cfg.exact_artifact_path = val;
       } else if (klen == 17 && memcmp(key, "print_final_stats", 17) == 0) {
@@ -2623,6 +3316,11 @@ static bool parse_args(int argc, char **argv) {
       } else if (klen == 17 && memcmp(key, "use_value_profile", 17) == 0) {
         if (!parse_bool_flag(val, &g_cfg.use_value_profile)) {
           fprintf(stderr, "TF_FUZZER: invalid -use_value_profile: %s\n", val);
+          return false;
+        }
+      } else if (klen == 12 && memcmp(key, "detect_leaks", 12) == 0) {
+        if (!parse_bool_flag(val, &g_cfg.detect_leaks)) {
+          fprintf(stderr, "TF_FUZZER: invalid -detect_leaks: %s\n", val);
           return false;
         }
       } else if (klen == 5 && memcmp(key, "merge", 5) == 0) {
@@ -2648,7 +3346,7 @@ static bool parse_args(int argc, char **argv) {
       } else if (klen == 4 && memcmp(key, "fork", 4) == 0) {
         uint64_t fw = 0;
         if (!parse_u64(val, 256u, &fw)) {
-          fprintf(stderr, "TF_FUZZER: invalid -fork: %s\n", val);
+          fprintf(stderr, "TF_FUZZER: invalid -fork: %s (valid range 0..256)\n", val);
           return false;
         }
         g_cfg.fork_workers = (unsigned)fw;
@@ -2656,13 +3354,23 @@ static bool parse_args(int argc, char **argv) {
         g_cfg.dict_path = val;
       } else if (klen == 10 && memcmp(key, "tf_summary", 10) == 0) {
         g_cfg.summary_path = val;
+      } else if (klen == 7 && memcmp(key, "version", 7) == 0) {
+        if (!parse_bool_flag(val, &g_cfg.show_version)) {
+          fprintf(stderr, "TF_FUZZER: invalid -version: %s\n", val);
+          return false;
+        }
       } else if (klen == 4 && memcmp(key, "help", 4) == 0) {
         if (!parse_bool_flag(val, &g_cfg.show_help)) {
           fprintf(stderr, "TF_FUZZER: invalid -help: %s\n", val);
           return false;
         }
       } else {
-        fprintf(stderr, "TF_FUZZER: unsupported option: %s\n", arg);
+        if ((klen == 4 && memcmp(key, "jobs", 4) == 0) ||
+            (klen == 7 && memcmp(key, "workers", 7) == 0)) {
+          fprintf(stderr, "TF_FUZZER: unsupported option: %s (hint: use -fork=N for parallel fuzzing)\n", arg);
+        } else {
+          fprintf(stderr, "TF_FUZZER: unsupported option: %s (run with -help=1)\n", arg);
+        }
         return false;
       }
     } else {
@@ -2687,6 +3395,192 @@ static int cmp_str_ptr(const void *a, const void *b) {
   const char *sb = *(const char *const *)b;
   return strcmp(sa, sb);
 }
+
+static bool is_bad_seed_hash(const uint8_t h[16]) {
+  if (!g_shared_stats) return false;
+  uint32_t cnt = atomic_load_explicit(&g_shared_stats->bad_seed_count, memory_order_acquire);
+  if (cnt > TF_BAD_SEED_MAX) cnt = TF_BAD_SEED_MAX;
+  for (uint32_t i = 0; i < cnt; ++i) {
+    if (memcmp(g_shared_stats->bad_seed_hashes[i], h, 16u) == 0) return true;
+  }
+  return false;
+}
+
+static bool record_bad_seed_hash(const uint8_t h[16]) {
+  if (!g_shared_stats) return false;
+  uint32_t cnt = atomic_load_explicit(&g_shared_stats->bad_seed_count, memory_order_acquire);
+  if (cnt > TF_BAD_SEED_MAX) cnt = TF_BAD_SEED_MAX;
+  for (uint32_t i = 0; i < cnt; ++i) {
+    if (memcmp(g_shared_stats->bad_seed_hashes[i], h, 16u) == 0) return true;
+  }
+  if (cnt < TF_BAD_SEED_MAX) {
+    memcpy(g_shared_stats->bad_seed_hashes[cnt], h, 16u);
+    atomic_store_explicit(&g_shared_stats->bad_seed_count, cnt + 1u, memory_order_release);
+    return true;
+  }
+  return false;
+}
+
+static void compute_seed_hash16(const uint8_t *data, size_t sz, uint8_t out[16]) {
+  uint8_t full[32];
+  sha256_bytes(data, sz, full);
+  memcpy(out, full, 16u);
+}
+
+static void extract_parent_dir(const char *path, char *out, size_t cap) {
+  const char *slash = strrchr(path, '/');
+  if (!slash) {
+    snprintf(out, cap, ".");
+  } else if (slash == path) {
+    snprintf(out, cap, "/");
+  } else {
+    size_t len = (size_t)(slash - path);
+    if (len >= cap) len = cap - 1u;
+    memcpy(out, path, len);
+    out[len] = '\0';
+  }
+}
+
+static bool check_parent_dir_writable(const char *opt_name, const char *path) {
+  char parent[4096];
+  extract_parent_dir(path, parent, sizeof parent);
+  struct stat pst;
+  if (stat(parent, &pst) != 0) {
+    fprintf(stderr, "TF_FUZZER: %s parent directory does not exist: %s (errno=%d)\n", opt_name, parent, errno);
+    return false;
+  }
+  if (!S_ISDIR(pst.st_mode)) {
+    fprintf(stderr, "TF_FUZZER: %s parent path is not a directory: %s\n", opt_name, parent);
+    return false;
+  }
+  if (access(parent, W_OK | X_OK) != 0) {
+    fprintf(stderr, "TF_FUZZER: %s parent directory is not writable: %s (errno=%d)\n", opt_name, parent, errno);
+    return false;
+  }
+  return true;
+}
+
+static bool paths_resolve_same_target(const char *p1, const char *p2) {
+  if (strcmp(p1, p2) == 0) return true;
+  char d1[4096], d2[4096];
+  extract_parent_dir(p1, d1, sizeof d1);
+  extract_parent_dir(p2, d2, sizeof d2);
+  char r1[4096], r2[4096];
+  if (!realpath(d1, r1) || !realpath(d2, r2)) return false;
+  if (strcmp(r1, r2) != 0) return false;
+  const char *b1 = strrchr(p1, '/');
+  const char *b2 = strrchr(p2, '/');
+  b1 = b1 ? (b1 + 1) : p1;
+  b2 = b2 ? (b2 + 1) : p2;
+  return strcmp(b1, b2) == 0;
+}
+
+/* Returns 0 on success, 1 if -tf_summary itself is invalid, 2 if artifact path is invalid. */
+static int preflight_output_paths(void) {
+  if (g_cfg.summary_path && g_cfg.summary_path[0]) {
+    size_t slen = strlen(g_cfg.summary_path);
+    if (slen >= 4096u || g_cfg.summary_path[slen - 1u] == '/') {
+      fprintf(stderr, "TF_FUZZER: invalid -tf_summary path: %s\n", g_cfg.summary_path);
+      return 1;
+    }
+    struct stat st;
+    if (lstat(g_cfg.summary_path, &st) == 0) {
+      const char *reason = S_ISLNK(st.st_mode) ? "symlink" : S_ISDIR(st.st_mode) ? "directory" : "already exists";
+      fprintf(stderr, "TF_FUZZER: -tf_summary path %s (refusing to overwrite): %s\n", reason, g_cfg.summary_path);
+      return 1;
+    } else if (errno != ENOENT) {
+      fprintf(stderr, "TF_FUZZER: cannot access -tf_summary path: %s (errno=%d)\n", g_cfg.summary_path, errno);
+      return 1;
+    }
+    if (!check_parent_dir_writable("-tf_summary", g_cfg.summary_path)) return 1;
+  }
+
+  if (g_cfg.exact_artifact_path && g_cfg.exact_artifact_path[0]) {
+    size_t elen = strlen(g_cfg.exact_artifact_path);
+    if (elen >= sizeof g_saved_artifact || g_cfg.exact_artifact_path[elen - 1u] == '/') {
+      fprintf(stderr, "TF_FUZZER: invalid -exact_artifact_path: %s\n", g_cfg.exact_artifact_path);
+      return 2;
+    }
+    struct stat st;
+    if (lstat(g_cfg.exact_artifact_path, &st) == 0) {
+      if (S_ISLNK(st.st_mode) || S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "TF_FUZZER: -exact_artifact_path is a %s: %s\n",
+                S_ISLNK(st.st_mode) ? "symlink" : "directory", g_cfg.exact_artifact_path);
+        return 2;
+      }
+    } else if (errno != ENOENT) {
+      fprintf(stderr, "TF_FUZZER: cannot access -exact_artifact_path: %s (errno=%d)\n",
+              g_cfg.exact_artifact_path, errno);
+      return 2;
+    }
+    if (!check_parent_dir_writable("-exact_artifact_path", g_cfg.exact_artifact_path)) return 2;
+    if (g_cfg.summary_path && g_cfg.summary_path[0] &&
+        paths_resolve_same_target(g_cfg.summary_path, g_cfg.exact_artifact_path)) {
+      fprintf(stderr, "TF_FUZZER: -tf_summary and -exact_artifact_path must not refer to the same file: %s\n",
+              g_cfg.exact_artifact_path);
+      return 1;
+    }
+  }
+  if (g_cfg.artifact_prefix_set && !g_cfg.merge) {
+    const char *prefix = (g_cfg.artifact_prefix && g_cfg.artifact_prefix[0]) ? g_cfg.artifact_prefix : "./";
+    if (strlen(prefix) + 36u >= sizeof g_saved_artifact) {
+      fprintf(stderr, "TF_FUZZER: -artifact_prefix too long: %s\n", prefix);
+      return 2;
+    }
+    if (!check_parent_dir_writable("-artifact_prefix", prefix)) return 2;
+  }
+  return 0;
+}
+
+static uint64_t scan_corpus_max_seed_size(void) {
+  uint64_t max_sz = 0;
+  for (size_t i = 0; i < g_cfg.num_positionals; ++i) {
+    const char *p = g_cfg.positionals[i];
+    struct stat st;
+    if (stat(p, &st) != 0) continue;
+    if (S_ISREG(st.st_mode)) {
+      if (st.st_size > 0 && (uint64_t)st.st_size > max_sz) max_sz = (uint64_t)st.st_size;
+    } else if (S_ISDIR(st.st_mode)) {
+      DIR *dp = opendir(p);
+      if (!dp) continue;
+      int dfd = dirfd(dp);
+      struct dirent *de;
+      while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        struct stat fst;
+        if (fstatat(dfd, de->d_name, &fst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(fst.st_mode)) {
+          if (fst.st_size > 0 && (uint64_t)fst.st_size > max_sz) max_sz = (uint64_t)fst.st_size;
+        }
+      }
+      closedir(dp);
+    }
+  }
+  return max_sz;
+}
+
+static size_t count_corpus_dir_files(const char *dir) {
+  if (!dir || !dir[0]) return 0;
+  DIR *dp = opendir(dir);
+  if (!dp) return 0;
+  int dfd = dirfd(dp);
+  size_t n = 0;
+  struct dirent *de;
+  while ((de = readdir(dp)) != NULL) {
+    if (de->d_name[0] == '.') continue;
+    struct stat st;
+    if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode)) {
+      ++n;
+    }
+  }
+  closedir(dp);
+  return n;
+}
+
+static size_t g_seeds_total_loaded = 0;
+static size_t g_seeds_gained_cov = 0;
+static size_t g_seeds_clamped = 0;
+static size_t g_seeds_skipped = 0;
+static size_t g_seeds_bad_skipped = 0;
 
 static bool load_corpus_dir(const char *dir, uint64_t deadline_ns) {
   DIR *dp = opendir(dir);
@@ -2733,11 +3627,33 @@ static bool load_corpus_dir(const char *dir, uint64_t deadline_ns) {
       size_t sz = 0;
       int action = 0;
       if (read_fd_with_policy(fd, TF_LEN_MODE_CORPUS, &data, &sz, &action)) {
+        if (action == TF_LEN_CLAMP) ++g_seeds_clamped;
+        uint8_t sh[16];
+        bool track_seed = (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256);
+        if (track_seed) {
+          compute_seed_hash16(data, sz, sh);
+          if (is_bad_seed_hash(sh)) {
+            ++g_seeds_bad_skipped;
+            free(data);
+            close(fd);
+            continue;
+          }
+          memcpy(g_shared_stats->active_seed_hash[g_worker_slot], sh, 16u);
+          atomic_store_explicit(&g_shared_stats->active_seed_valid[g_worker_slot], 1u, memory_order_release);
+        }
         uint64_t gained = 0;
-        if (execute_one(data, sz, g_cfg.use_value_profile, &gained)) {
+        bool ok = execute_one(data, sz, true, &gained);
+        if (track_seed) {
+          atomic_store_explicit(&g_shared_stats->active_seed_valid[g_worker_slot], 0u, memory_order_release);
+        }
+        if (ok) {
+          ++g_seeds_total_loaded;
+          if (gained > 0) ++g_seeds_gained_cov;
           corpus_add_mem(data, sz, gained ? gained + 1u : 1u);
         }
         free(data);
+      } else if (action == TF_LEN_SKIP) {
+        ++g_seeds_skipped;
       }
       close(fd);
     }
@@ -2776,6 +3692,7 @@ static bool save_file_excl(const char *path, const uint8_t *data, size_t size, i
     src += (size_t)w;
     rem -= (size_t)w;
   }
+  if (ok) (void)fchmod(fd, umask_file_mode());
   if (close(fd) != 0) {
     ok = false;
     if (out_errno) *out_errno = errno;
@@ -3209,12 +4126,15 @@ static int run_minimize_mode(uint64_t deadline_ns) {
   }
   uint8_t *orig = NULL;
   size_t orig_len = 0;
-  if (!read_file_exact_limit(g_cfg.positionals[0], g_cfg.max_len, &orig, &orig_len)) {
-    fprintf(stderr, "TF_FUZZER: failed to read crash input within max_len (%zu): %s\n",
-            g_cfg.max_len, g_cfg.positionals[0]);
+  size_t read_limit = (size_t)tf_minimize_read_limit((uint64_t)g_cfg.max_len, g_cfg.max_len_set ? 1 : 0,
+                                                     (uint64_t)TF_REPLAY_HARD_LIMIT);
+  if (!read_file_exact_limit(g_cfg.positionals[0], read_limit, &orig, &orig_len)) {
+    fprintf(stderr, "TF_FUZZER: failed to read crash input within limit (%zu): %s\n",
+            read_limit, g_cfg.positionals[0]);
     write_summary_safe("error", TF_EXIT_CONFIG, 0);
     return TF_EXIT_CONFIG;
   }
+  ensure_guard_buffer(orig_len);
 
   char out_path[4096];
   size_t op = 0;
@@ -3348,12 +4268,15 @@ static int run_cleanse_mode(uint64_t deadline_ns) {
   }
   uint8_t *orig = NULL;
   size_t len = 0;
-  if (!read_file_exact_limit(g_cfg.positionals[0], g_cfg.max_len, &orig, &len)) {
-    fprintf(stderr, "TF_FUZZER: failed to read crash input within max_len (%zu): %s\n",
-            g_cfg.max_len, g_cfg.positionals[0]);
+  size_t read_limit = (size_t)tf_minimize_read_limit((uint64_t)g_cfg.max_len, g_cfg.max_len_set ? 1 : 0,
+                                                     (uint64_t)TF_REPLAY_HARD_LIMIT);
+  if (!read_file_exact_limit(g_cfg.positionals[0], read_limit, &orig, &len)) {
+    fprintf(stderr, "TF_FUZZER: failed to read crash input within limit (%zu): %s\n",
+            read_limit, g_cfg.positionals[0]);
     write_summary_safe("error", TF_EXIT_CONFIG, 0);
     return TF_EXIT_CONFIG;
   }
+  ensure_guard_buffer(len);
   char out_path[4096];
   size_t op = 0;
   out_path[0] = '\0';
@@ -3391,8 +4314,13 @@ static int run_cleanse_mode(uint64_t deadline_ns) {
   uint64_t max_runs = (g_cfg.runs >= 0) ? (uint64_t)g_cfg.runs : 1000u;
   uint64_t tries = 0;
   static const uint8_t neutrals[2] = {' ', 0x00u};
+  size_t processed_bytes = 0;
+  bool hit_deadline = false;
   for (size_t i = 0; i < len && tries < max_runs && !g_interrupted; ++i) {
-    if (deadline_ns && monotonic_ns() >= deadline_ns) break;
+    if (deadline_ns && monotonic_ns() >= deadline_ns) {
+      hit_deadline = true;
+      break;
+    }
     uint8_t saved_b = orig[i];
     for (int k = 0; k < 2 && tries < max_runs && !g_interrupted; ++k) {
       if (saved_b == neutrals[k]) continue;
@@ -3405,6 +4333,12 @@ static int run_cleanse_mode(uint64_t deadline_ns) {
       }
       orig[i] = saved_b;
     }
+    processed_bytes = i + 1u;
+  }
+  if (!g_interrupted && processed_bytes < len) {
+    fprintf(stderr,
+            "WARNING: cleanse stopped early at byte %zu/%zu (%s; pass -runs=N to process more)\n",
+            processed_bytes, len, hit_deadline ? "time limit reached" : "run limit reached");
   }
 
   update_rss_kb();
@@ -3453,12 +4387,25 @@ static void cleanup_state(void) {
   g_in_target = 0;
   uninstall_signal_handlers();
   teardown_altstack();
-  for (size_t i = 0; i < g_corpus_len; ++i) free(g_corpus[i].data);
-  free(g_corpus);
+  if (g_corpus) {
+    for (size_t i = 0; i < g_corpus_len; ++i) free(g_corpus[i].data);
+    free(g_corpus);
+    g_corpus = NULL;
+  }
+  g_corpus_len = 0;
+  g_corpus_cap = 0;
   free(g_global_cov);
   free(g_edge_freq);
+  free(g_dict);
+  g_dict = NULL;
+  g_dict_len = 0;
+  g_dict_cap = 0;
   if (g_shared_cov && !g_is_child) munmap(g_shared_cov, g_shared_cov_len);
   if (g_shared_stats && !g_is_child) munmap(g_shared_stats, sizeof *g_shared_stats);
+  g_shared_cov = NULL;
+  g_shared_cov_len = 0;
+  g_shared_stats = NULL;
+  g_shared_vp = NULL;
   g_cur_input = NULL;
   g_cur_size = 0;
   free(g_splice_buf);
@@ -3469,7 +4416,16 @@ static void cleanup_state(void) {
 }
 
 #ifndef TF_FUZZER_NO_MAIN
+/* Exported sentinel verified by bin/tf-cc post-link check to detect silent user main() overrides. */
+__attribute__((noinline, used)) void __tf_fuzzer_engine_present(void) {}
+
 int main(int argc, char **argv) {
+  __tf_fuzzer_engine_present();
+  {
+    mode_t m = umask(0);
+    umask(m);
+    g_file_mode = (mode_t)(0666u & ~(unsigned)m);
+  }
   g_start_ns = monotonic_ns();
   update_rss_kb();
 
@@ -3487,10 +4443,21 @@ int main(int argc, char **argv) {
     cleanup_state();
     return TF_EXIT_CONFIG;
   }
+  if (g_cfg.show_version) {
+    fprintf(stderr, "libtf_fuzzer %s\n", TF_FUZZER_VERSION);
+    cleanup_state();
+    return TF_EXIT_OK;
+  }
   if (g_cfg.show_help) {
     print_help(init_argc > 0 ? init_argv[0] : "tf_fuzzer");
     cleanup_state();
     return TF_EXIT_OK;
+  }
+  int pf = preflight_output_paths();
+  if (pf != 0) {
+    if (pf == 2) write_summary_safe("error", TF_EXIT_CONFIG, 0);
+    cleanup_state();
+    return TF_EXIT_CONFIG;
   }
   int mode_count = (g_cfg.merge ? 1 : 0) + (g_cfg.minimize_crash ? 1 : 0) + (g_cfg.cleanse_crash ? 1 : 0);
   if (mode_count > 1) {
@@ -3510,20 +4477,6 @@ int main(int argc, char **argv) {
   }
   g_rng = g_cfg.seed;
 
-  g_splice_cap = g_cfg.max_len ? g_cfg.max_len : 1u;
-  g_splice_buf = malloc(g_splice_cap);
-  if (!g_splice_buf) {
-    write_summary_safe("error", TF_EXIT_CONFIG, 0);
-    cleanup_state();
-    return TF_EXIT_CONFIG;
-  }
-  init_guard_buffer(g_cfg.max_len);
-
-  install_signal_handlers();
-
-  fprintf(stderr, "INFO: libtf_fuzzer seed=%" PRIu64 " counters=%zu max_len=%zu\n",
-          g_cfg.seed, g_total_counters, g_cfg.max_len);
-
   /* Classify positional arguments: single-file replay mode vs corpus directory fuzz mode */
   bool any_file = false;
   bool any_dir = false;
@@ -3541,6 +4494,28 @@ int main(int argc, char **argv) {
       return TF_EXIT_CONFIG;
     }
   }
+
+  /* Auto-expand max_len up to 1 MiB to match largest seed when -max_len is not explicitly set. */
+  if (!g_cfg.max_len_set && !g_cfg.merge && !g_cfg.minimize_crash && !g_cfg.cleanse_crash &&
+      !(any_file && !any_dir) && g_cfg.num_positionals > 0) {
+    uint64_t max_seed = scan_corpus_max_seed_size();
+    g_cfg.max_len = (size_t)tf_corpus_auto_max_len((uint64_t)TF_DEFAULT_MAX_LEN, max_seed,
+                                                   (uint64_t)TF_MAX_INPUT_LIMIT);
+  }
+
+  g_splice_cap = g_cfg.max_len ? g_cfg.max_len : 1u;
+  g_splice_buf = malloc(g_splice_cap);
+  if (!g_splice_buf) {
+    write_summary_safe("error", TF_EXIT_CONFIG, 0);
+    cleanup_state();
+    return TF_EXIT_CONFIG;
+  }
+  init_guard_buffer(g_cfg.max_len);
+
+  install_signal_handlers();
+
+  fprintf(stderr, "INFO: libtf_fuzzer %s seed=%" PRIu64 " counters=%zu max_len=%zu\n",
+          TF_FUZZER_VERSION, g_cfg.seed, g_total_counters, g_cfg.max_len);
 
   uint64_t deadline_ns = 0;
   if (g_cfg.max_total_time) {
@@ -3597,9 +4572,15 @@ int main(int argc, char **argv) {
     g_shared_cov = (uint8_t *)scov;
     g_shared_cov_len = cov_sz;
     g_shared_stats = (shared_stats *)sstat;
+    g_shared_vp = g_shared_stats->shared_vp;
     atomic_store_explicit(&g_shared_stats->total_execs, 0, memory_order_relaxed);
     atomic_store_explicit(&g_shared_stats->total_features, 0, memory_order_relaxed);
     atomic_store_explicit(&g_shared_stats->total_crashes, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_shared_stats->peak_worker_rss_kb, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_shared_stats->bad_seed_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_shared_stats->saw_leak, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_shared_stats->artifact_published, 0, memory_order_relaxed);
+    g_shared_stats->last_artifact[0] = '\0';
 
     pid_t pids[256];
     bool stop_requested[256];
@@ -3607,6 +4588,7 @@ int main(int argc, char **argv) {
       pids[i] = -1;
       stop_requested[i] = false;
       atomic_store_explicit(&g_shared_stats->worker_clean_exit[i], 0u, memory_order_relaxed);
+      atomic_store_explicit(&g_shared_stats->active_seed_valid[i], 0u, memory_order_relaxed);
     }
     uint64_t spawn_seq = 0;
     unsigned active = 0;
@@ -3615,29 +4597,37 @@ int main(int argc, char **argv) {
     bool infra_error = false;
     uint64_t crash_count = 0;
     uint64_t max_respawns = g_cfg.ignore_crashes ? 1000u : 0u;
+    bool explicit_max_respawns = false;
     if (g_cfg.ignore_crashes) {
       const char *env_mr = getenv("TF_MAX_RESPAWNS");
       if (env_mr && env_mr[0]) {
         uint64_t parsed_mr = 0;
         if (parse_u64(env_mr, 1000000u, &parsed_mr) && parsed_mr > 0) {
           max_respawns = parsed_mr;
+          explicit_max_respawns = true;
         }
       }
     }
-    uint64_t respawns = 0;
+    uint64_t stalled_respawns = 0;
+    uint64_t total_respawns = 0;
+    const uint64_t max_total_respawns = explicit_max_respawns ? max_respawns : 100000u;
+    uint64_t last_shared_ft = 0;
     uint64_t stop_sent_ns = 0;
 
     for (unsigned i = 0; i < nworkers && !g_interrupted; ++i) {
       atomic_store_explicit(&g_shared_stats->worker_clean_exit[i], 0u, memory_order_relaxed);
+      atomic_store_explicit(&g_shared_stats->active_seed_valid[i], 0u, memory_order_relaxed);
       stop_requested[i] = false;
       fflush(NULL);
       pid_t pid = fork();
       if (pid == 0) {
         g_is_child = 1;
         g_worker_slot = (int)i;
+        g_suppress_stack_trace = g_cfg.ignore_crashes;
         g_cfg.fork_workers = 0;
         g_cfg.ignore_crashes = false;
         g_cfg.summary_path = NULL;
+        g_cfg.print_final_stats = false;
         g_cfg.seed = g_cfg.seed + (uint64_t)(i + 1u) * UINT64_C(1000003);
         g_rng = g_cfg.seed;
         goto worker_entry;
@@ -3691,27 +4681,47 @@ int main(int argc, char **argv) {
           if (!crashed && !stop_requested[i] && !clean_intr) {
             crashed = WIFSIGNALED(wstatus) || (!config_err && !clean);
           }
+          bool was_bad_seed = false;
+          if (crashed && atomic_load_explicit(&g_shared_stats->active_seed_valid[i], memory_order_acquire) != 0u) {
+            /* Worker crashed while loading a seed: record it so respawned workers skip it instead of looping. */
+            was_bad_seed = record_bad_seed_hash(g_shared_stats->active_seed_hash[i]);
+            atomic_store_explicit(&g_shared_stats->active_seed_valid[i], 0u, memory_order_release);
+          }
           if (config_err) {
             infra_error = true;
           } else if (crashed) {
             ++crash_count;
             atomic_fetch_add_explicit(&g_shared_stats->total_crashes, 1u, memory_order_relaxed);
+            /* When timed and TF_MAX_RESPAWNS is not explicitly pinned, reset stall budget on coverage progress. */
+            if (g_cfg.ignore_crashes && deadline_ns && !explicit_max_respawns && total_respawns < max_total_respawns) {
+              uint64_t cur_ft = 0;
+              count_shared_cov_and_ft(NULL, &cur_ft);
+              if (cur_ft > last_shared_ft) {
+                last_shared_ft = cur_ft;
+                stalled_respawns = 0;
+              }
+            }
             bool cur_stop = crash_stop || respawn_exhausted || infra_error || g_interrupted ||
                             (deadline_ns && monotonic_ns() >= deadline_ns);
+            uint64_t eff_respawns = (total_respawns >= max_total_respawns) ? max_respawns : stalled_respawns;
             if (!g_cfg.ignore_crashes) {
               crash_stop = true;
-            } else if (tf_fork_should_respawn(1, cur_stop ? 1 : 0, respawns, max_respawns)) {
-              ++respawns;
+            } else if (tf_fork_should_respawn(1, cur_stop ? 1 : 0, eff_respawns, max_respawns)) {
+              if (!was_bad_seed || explicit_max_respawns) ++stalled_respawns;
+              ++total_respawns;
               atomic_store_explicit(&g_shared_stats->worker_clean_exit[i], 0u, memory_order_relaxed);
+              atomic_store_explicit(&g_shared_stats->active_seed_valid[i], 0u, memory_order_relaxed);
               stop_requested[i] = false;
               fflush(NULL);
               pid_t npid = fork();
               if (npid == 0) {
                 g_is_child = 1;
                 g_worker_slot = (int)i;
+                g_suppress_stack_trace = true;
                 g_cfg.fork_workers = 0;
                 g_cfg.ignore_crashes = false;
                 g_cfg.summary_path = NULL;
+                g_cfg.print_final_stats = false;
                 g_cfg.seed = g_cfg.seed + (++spawn_seq) * UINT64_C(1000003);
                 g_rng = g_cfg.seed;
                 goto worker_entry;
@@ -3722,7 +4732,7 @@ int main(int argc, char **argv) {
               } else {
                 infra_error = true;
               }
-            } else if (tf_fork_is_respawn_exhausted(1, cur_stop ? 1 : 0, respawns, max_respawns)) {
+            } else if (tf_fork_is_respawn_exhausted(1, cur_stop ? 1 : 0, eff_respawns, max_respawns)) {
               respawn_exhausted = true;
             }
           }
@@ -3735,11 +4745,29 @@ int main(int argc, char **argv) {
       if (!reaped_any && active > 0) nanosleep(&nap, NULL);
     }
 
+    /* Count shared corpus files before removing temporary auto corpus dir. */
+    g_corpus_len = count_corpus_dir_files(out_corpus_dir);
     if (using_auto_corpus) cleanup_temp_dir(auto_corpus_dir);
     g_execs = atomic_load_explicit(&g_shared_stats->total_execs, memory_order_relaxed);
-    g_total_features = atomic_load_explicit(&g_shared_stats->total_features, memory_order_relaxed);
+    uint64_t fork_edges = 0, fork_ft = 0;
+    count_shared_cov_and_ft(&fork_edges, &fork_ft);
+    g_total_edges = fork_edges;
+    g_total_features = fork_ft;
     g_crash_count = crash_count;
-    update_rss_kb();
+    uint64_t self_rss = update_rss_kb();
+    uint64_t peak_rss = atomic_load_explicit(&g_shared_stats->peak_worker_rss_kb, memory_order_relaxed);
+    struct rusage cru;
+    if (getrusage(RUSAGE_CHILDREN, &cru) == 0) {
+#ifdef __APPLE__
+      uint64_t crss = (uint64_t)cru.ru_maxrss / 1024u;
+#else
+      uint64_t crss = (uint64_t)cru.ru_maxrss;
+#endif
+      if (crss > peak_rss) peak_rss = crss;
+    }
+    if (self_rss > peak_rss) peak_rss = self_rss;
+    atomic_store_explicit(&g_cached_rss_kb, peak_rss, memory_order_relaxed);
+
     int outcome = tf_fork_final_status(infra_error ? 1 : 0, crash_stop ? 1 : 0,
                                        respawn_exhausted ? 1 : 0, g_interrupted ? 1 : 0);
     int rc = TF_EXIT_OK;
@@ -3750,18 +4778,44 @@ int main(int argc, char **argv) {
       st_str = "error";
     } else if (outcome == TF_FORK_OUT_CRASH) {
       rc = TF_EXIT_CRASH;
-      st_str = "crash";
+      st_str = atomic_load_explicit(&g_shared_stats->saw_leak, memory_order_acquire) ? "leak" : "crash";
+      if (atomic_load_explicit(&g_shared_stats->artifact_published, memory_order_acquire) == 2u) {
+        size_t alen = bounded_strlen(g_shared_stats->last_artifact, sizeof g_saved_artifact - 1u);
+        memcpy(g_saved_artifact, g_shared_stats->last_artifact, alen);
+        g_saved_artifact[alen] = '\0';
+      }
     } else if (outcome == TF_FORK_OUT_CRASH_LIMIT) {
       rc = TF_EXIT_CRASH;
       st_str = "crash_limit";
+      fprintf(stderr,
+              "TF_FUZZER: respawn limit reached (stalled=%" PRIu64 "/%" PRIu64 ", total=%" PRIu64 "; override with TF_MAX_RESPAWNS=N)\n",
+              stalled_respawns, max_respawns, total_respawns);
     } else if (outcome == TF_FORK_OUT_INTERRUPTED) {
       rc = TF_EXIT_INTERRUPT;
       st_str = "interrupted";
       sig_out = g_interrupt_sig;
     }
-    fprintf(stderr, "FORK-DONE workers=%u crashes=%" PRIu64 " execs=%" PRIu64 " cov=%" PRIu64 " status=%s\n",
-            nworkers, crash_count, g_execs, g_total_features, st_str);
+    if (rc == TF_EXIT_OK && g_cfg.detect_leaks && g_lsan_check && g_lsan_check() != 0) {
+      rc = TF_EXIT_CRASH;
+      st_str = "leak";
+      g_crash_count = crash_count + 1u;
+    }
+    fprintf(stderr, "FORK-DONE workers=%u crashes=%" PRIu64 " execs=%" PRIu64 " cov=%" PRIu64 " ft=%" PRIu64 " status=%s\n",
+            nworkers, crash_count, g_execs, fork_edges, fork_ft, st_str);
+    if (g_cfg.print_final_stats) {
+      uint64_t elapsed_ns = monotonic_ns() - g_start_ns;
+      double secs = (double)elapsed_ns / 1e9;
+      uint64_t eps = secs > 0.0 ? (uint64_t)((double)g_execs / secs) : g_execs;
+      fprintf(stderr, "stat::number_of_executed_units: %" PRIu64 "\n", g_execs);
+      fprintf(stderr, "stat::average_exec_per_sec: %" PRIu64 "\n", eps);
+      fprintf(stderr, "stat::peak_rss_mb: %" PRIu64 "\n", peak_rss / 1024u);
+    }
     if (!write_summary_safe(st_str, rc, sig_out)) rc = TF_EXIT_CONFIG;
+    if ((!g_cfg.detect_leaks && g_lsan_disable) || strcmp(st_str, "leak") == 0 || rc == TF_EXIT_INTERRUPT) {
+      fflush(NULL);
+      cleanup_state();
+      _exit(rc);
+    }
     cleanup_state();
     return rc;
   }
@@ -3782,8 +4836,11 @@ worker_entry:
         cleanup_state();
         return TF_EXIT_CONFIG;
       }
+      ensure_guard_buffer(sz);
+      uint64_t t0 = monotonic_ns();
       uint64_t gained = 0;
       bool exec_ok = execute_one_ex(data, sz, false, true, false, &gained);
+      uint64_t t1 = monotonic_ns();
       free(data);
       if (!exec_ok) {
         stop_watchdog();
@@ -3792,11 +4849,20 @@ worker_entry:
         cleanup_state();
         return TF_EXIT_CONFIG;
       }
+      fprintf(stderr, "Executed %s in %" PRIu64 " ms\n",
+              g_cfg.positionals[i], (t1 >= t0) ? ((t1 - t0) / UINT64_C(1000000)) : 0u);
     }
     stop_watchdog();
     update_rss_kb();
     int rc = g_interrupted ? TF_EXIT_INTERRUPT : TF_EXIT_OK;
-    if (!write_summary_safe(g_interrupted ? "interrupted" : "ok", rc, g_interrupted ? g_interrupt_sig : 0)) {
+    const char *rep_status = g_interrupted ? "interrupted" : "ok";
+    int rep_sig = g_interrupted ? g_interrupt_sig : 0;
+    if (rc == TF_EXIT_OK && g_cfg.detect_leaks && g_lsan_check && g_lsan_check() != 0) {
+      rc = TF_EXIT_CRASH;
+      rep_status = "leak";
+      g_crash_count = 1;
+    }
+    if (!write_summary_safe(rep_status, rc, rep_sig)) {
       fprintf(stderr, "TF_FUZZER: failed to write summary: %s\n", g_cfg.summary_path);
       rc = TF_EXIT_CONFIG;
     }
@@ -3804,6 +4870,11 @@ worker_entry:
       fprintf(stderr, "stat::number_of_executed_units: %" PRIu64 "\n", g_execs);
       fprintf(stderr, "stat::peak_rss_mb: %" PRIu64 "\n",
               atomic_load_explicit(&g_cached_rss_kb, memory_order_relaxed) / 1024u);
+    }
+    if ((!g_cfg.detect_leaks && g_lsan_disable) || strcmp(rep_status, "leak") == 0 || rc == TF_EXIT_INTERRUPT) {
+      fflush(NULL);
+      cleanup_state();
+      _exit(rc);
     }
     cleanup_state();
     return rc;
@@ -3814,6 +4885,11 @@ worker_entry:
   start_watchdog(deadline_ns);
 
   /* Corpus loading phase */
+  g_seeds_total_loaded = 0;
+  g_seeds_gained_cov = 0;
+  g_seeds_clamped = 0;
+  g_seeds_skipped = 0;
+  g_seeds_bad_skipped = 0;
   if (using_auto_corpus && out_corpus_dir && !g_interrupted) {
     if (!load_corpus_dir(out_corpus_dir, deadline_ns)) {
       write_summary_safe("error", TF_EXIT_CONFIG, 0);
@@ -3834,23 +4910,87 @@ worker_entry:
       size_t sz = 0;
       int action = 0;
       if (read_file_with_policy(g_cfg.positionals[i], TF_LEN_MODE_CORPUS, &data, &sz, &action)) {
+        if (action == TF_LEN_CLAMP) ++g_seeds_clamped;
+        uint8_t sh[16];
+        bool track_seed = (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256);
+        if (track_seed) {
+          compute_seed_hash16(data, sz, sh);
+          if (is_bad_seed_hash(sh)) {
+            ++g_seeds_bad_skipped;
+            free(data);
+            continue;
+          }
+          memcpy(g_shared_stats->active_seed_hash[g_worker_slot], sh, 16u);
+          atomic_store_explicit(&g_shared_stats->active_seed_valid[g_worker_slot], 1u, memory_order_release);
+        }
         uint64_t gained = 0;
-        if (execute_one(data, sz, g_cfg.use_value_profile, &gained)) {
+        bool ok = execute_one(data, sz, true, &gained);
+        if (track_seed) {
+          atomic_store_explicit(&g_shared_stats->active_seed_valid[g_worker_slot], 0u, memory_order_release);
+        }
+        if (ok) {
+          ++g_seeds_total_loaded;
+          if (gained > 0) ++g_seeds_gained_cov;
           corpus_add_mem(data, sz, gained ? gained + 1u : 1u);
         }
         free(data);
+      } else if (action == TF_LEN_SKIP) {
+        ++g_seeds_skipped;
+      }
+    }
+  }
+  if (g_seeds_clamped > 0 || g_seeds_skipped > 0) {
+    fprintf(stderr, "WARNING: corpus seed length limits applied: clamped=%zu skipped=%zu (effective max_len=%zu)\n",
+            g_seeds_clamped, g_seeds_skipped, g_cfg.max_len);
+  }
+  if (g_seeds_bad_skipped > 0) {
+    fprintf(stderr, "WARNING: skipped %zu previously crashing seed(s) in -fork/-ignore_crashes mode\n",
+            g_seeds_bad_skipped);
+  }
+  if (g_seeds_total_loaded > 0 && g_seeds_gained_cov == 0) {
+    fprintf(stderr, "WARNING: all %zu loaded seed(s) produced 0 new coverage (check seed format or harness input check)\n",
+            g_seeds_total_loaded);
+  }
+
+  /* If corpus is empty and we are allowed to run, seed with a minimal unit (respecting bad_seed_hashes). */
+  bool started_empty_corpus = (g_corpus_len == 0);
+  if (g_corpus_len == 0 && !g_interrupted && (!deadline_ns || monotonic_ns() < deadline_ns)) {
+    uint8_t cand_seeds[3][1] = {{'\n'}, {'A'}, {'0'}};
+    size_t cand_lens[3] = {g_cfg.only_ascii ? 1u : 0u, 1u, 1u};
+    bool track_seed = (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256);
+    for (int ci = 0; ci < 3 && g_corpus_len == 0; ++ci) {
+      uint8_t sh[16];
+      if (track_seed) {
+        compute_seed_hash16(cand_seeds[ci], cand_lens[ci], sh);
+        if (is_bad_seed_hash(sh)) continue;
+        memcpy(g_shared_stats->active_seed_hash[g_worker_slot], sh, 16u);
+        atomic_store_explicit(&g_shared_stats->active_seed_valid[g_worker_slot], 1u, memory_order_release);
+      }
+      uint64_t gained = 0;
+      bool ok = execute_one(cand_seeds[ci], cand_lens[ci], true, &gained);
+      if (track_seed) {
+        atomic_store_explicit(&g_shared_stats->active_seed_valid[g_worker_slot], 0u, memory_order_release);
+      }
+      if (ok) {
+        corpus_add_mem(cand_seeds[ci], cand_lens[ci], gained ? gained + 1u : 1u);
+      }
+    }
+    if (g_corpus_len == 0 && !g_interrupted && (!deadline_ns || monotonic_ns() < deadline_ns)) {
+      /* All fixed fallback seeds crashed; try a fresh random seed so always-crashing targets hit crash_limit. */
+      uint8_t rbuf[8];
+      size_t rlen = 1u + (size_t)rng_bound(&g_rng, sizeof rbuf);
+      for (size_t ri = 0; ri < rlen; ++ri) rbuf[ri] = (uint8_t)rng_next(&g_rng);
+      if (g_cfg.only_ascii) enforce_ascii(rbuf, rlen);
+      uint64_t gained = 0;
+      if (execute_one(rbuf, rlen, true, &gained)) {
+        corpus_add_mem(rbuf, rlen, gained ? gained + 1u : 1u);
       }
     }
   }
 
-  /* If corpus is empty and we are allowed to run, seed with a minimal unit */
-  if (g_corpus_len == 0 && !g_interrupted && (!deadline_ns || monotonic_ns() < deadline_ns)) {
-    uint8_t empty[1] = {'\n'};
-    size_t sz = g_cfg.only_ascii ? 1u : 0u;
-    uint64_t gained = 0;
-    if (execute_one(empty, sz, g_cfg.use_value_profile, &gained)) {
-      corpus_add_mem(empty, sz, gained ? gained + 1u : 1u);
-    }
+  if (!g_is_child) {
+    fprintf(stderr, "INITED cov: %" PRIu64 " ft: %" PRIu64 " corp: %zu (gained=%zu) execs: %" PRIu64 "\n",
+            count_local_edges(), g_total_features, g_corpus_len, g_seeds_gained_cov, g_execs);
   }
 
   /* Fuzzing loop */
@@ -3866,13 +5006,21 @@ worker_entry:
   bool can_fuzz = (g_corpus_len > 0) && !g_interrupted && (!deadline_ns || monotonic_ns() < deadline_ns);
   if (can_fuzz) start_watchdog(deadline_ns);
 
-  uint64_t fuzz_runs = 0;
+  uint64_t fuzz_runs = started_empty_corpus ? g_execs : 0;
   bool oom_hit = false;
 
   while (can_fuzz && !g_interrupted) {
     if (g_cfg.runs >= 0 && fuzz_runs >= (uint64_t)g_cfg.runs) break;
     if (g_watchdog_active) {
       if (atomic_load_explicit(&g_time_expired, memory_order_relaxed)) break;
+      if (!g_is_child && atomic_exchange_explicit(&g_progress_due, false, memory_order_relaxed)) {
+        uint64_t now_ns = monotonic_ns();
+        double psec = now_ns > g_start_ns ? (double)(now_ns - g_start_ns) / 1e9 : 0.0;
+        uint64_t peps = psec > 0.0 ? (uint64_t)((double)g_execs / psec) : g_execs;
+        fprintf(stderr, "PULSE cov: %" PRIu64 " ft: %" PRIu64 " corp: %zu execs: %" PRIu64 " exec/s: %" PRIu64 " rss: %" PRIu64 "MB\n",
+                count_local_edges(), g_total_features, g_corpus_len, g_execs, peps,
+                update_rss_kb() / 1024u);
+      }
     } else if (deadline_ns && monotonic_ns() >= deadline_ns) {
       break;
     }
@@ -3916,7 +5064,7 @@ worker_entry:
     if (g_cfg.only_ascii) enforce_ascii(work, nsz);
 
     uint64_t gained = 0;
-    execute_one(work, nsz, g_cfg.use_value_profile, &gained);
+    execute_one(work, nsz, true, &gained);
     ++fuzz_runs;
 
     if (gained > 0) {
@@ -3927,9 +5075,10 @@ worker_entry:
 
   stop_watchdog();
   free(work);
-  if (g_shared_stats) {
+  if (g_shared_stats && !g_shared_stats_flushed) {
     atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
+    g_shared_stats_flushed = true;
   }
   update_rss_kb();
 
@@ -3943,13 +5092,17 @@ worker_entry:
     rc = TF_EXIT_INTERRUPT;
     status = "interrupted";
     sig = g_interrupt_sig;
+  } else if (g_cfg.detect_leaks && g_lsan_check && g_lsan_check() != 0) {
+    rc = TF_EXIT_CRASH;
+    status = "leak";
+    g_crash_count = 1;
   }
 
   uint64_t elapsed_ns = monotonic_ns() - g_start_ns;
   double secs = (double)elapsed_ns / 1e9;
   uint64_t eps = secs > 0.0 ? (uint64_t)((double)g_execs / secs) : g_execs;
-  fprintf(stderr, "DONE  cov: %" PRIu64 " corp: %zu execs: %" PRIu64 " exec/s: %" PRIu64 " time: %.6fs\n",
-          g_total_features, g_corpus_len, g_execs, eps, secs);
+  fprintf(stderr, "DONE  cov: %" PRIu64 " ft: %" PRIu64 " corp: %zu execs: %" PRIu64 " exec/s: %" PRIu64 " time: %.6fs\n",
+          count_local_edges(), g_total_features, g_corpus_len, g_execs, eps, secs);
   if (g_cfg.print_final_stats) {
     fprintf(stderr, "stat::number_of_executed_units: %" PRIu64 "\n", g_execs);
     fprintf(stderr, "stat::average_exec_per_sec: %" PRIu64 "\n", eps);
@@ -3962,6 +5115,11 @@ worker_entry:
   }
   if (g_shared_stats && g_worker_slot >= 0 && (rc == TF_EXIT_OK || rc == TF_EXIT_INTERRUPT)) {
     atomic_store_explicit(&g_shared_stats->worker_clean_exit[g_worker_slot], 1u, memory_order_release);
+  }
+  if ((!g_cfg.detect_leaks && g_lsan_disable) || strcmp(status, "leak") == 0 || rc == TF_EXIT_INTERRUPT) {
+    fflush(NULL);
+    cleanup_state();
+    _exit(rc);
   }
   cleanup_state();
   return rc;
