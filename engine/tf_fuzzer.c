@@ -239,6 +239,8 @@ typedef struct {
   _Atomic uint32_t bad_seed_count;
   uint8_t bad_seed_hashes[TF_BAD_SEED_MAX][16];
   _Atomic uint32_t saw_leak;
+  _Atomic uint32_t warn_len_limits_emitted;
+  _Atomic uint32_t warn_bad_seeds_emitted;
   _Atomic uint32_t artifact_published;
   char last_artifact[4096];
   uint8_t shared_vp[TF_VP_BYTES];
@@ -1923,6 +1925,31 @@ static bool save_artifact_safe_ex(const char *kind, int *out_errno, char *out_pa
         }
         if (write_and_publish_artifact_safe(path, g_cur_input, g_cur_size, true, &err)) {
           err = 0;
+          if (!g_suppress_child_io) {
+            char wbuf[512];
+            size_t wp = 0;
+            wbuf[0] = '\0';
+            (void)append_str_checked(wbuf, &wp, sizeof wbuf - 1u, "WARNING: -exact_artifact_path '");
+            size_t elen = bounded_strlen(g_cfg.exact_artifact_path, sizeof g_saved_artifact);
+            size_t ecopy = elen > 180u ? 180u : elen;
+            if (wp + ecopy < sizeof wbuf - 4u) {
+              memcpy(wbuf + wp, g_cfg.exact_artifact_path, ecopy);
+              wp += ecopy;
+              wbuf[wp] = '\0';
+              if (elen > 180u) (void)append_str_checked(wbuf, &wp, sizeof wbuf - 1u, "...");
+            }
+            (void)append_str_checked(wbuf, &wp, sizeof wbuf - 1u, "' already exists; saved artifact to '");
+            size_t pcopy = p > 180u ? 180u : p;
+            if (wp + pcopy < sizeof wbuf - 4u) {
+              memcpy(wbuf + wp, path, pcopy);
+              wp += pcopy;
+              wbuf[wp] = '\0';
+              if (p > 180u) (void)append_str_checked(wbuf, &wp, sizeof wbuf - 1u, "...");
+            }
+            (void)append_str_checked(wbuf, &wp, sizeof wbuf, "' instead\n");
+            if (wp > 0 && wbuf[wp - 1u] != '\n') wbuf[wp - 1u] = '\n';
+            write_all_fd(STDERR_FILENO, wbuf, wp);
+          }
         }
       }
     }
@@ -2163,6 +2190,28 @@ static void safe_print_sync_stack_trace(void) {
   alarm(0);
 }
 
+static _Atomic bool g_final_stats_emitted = false;
+
+/* Async-signal-safe final stats output for crash/timeout/OOM/leak exit paths (standalone mode). */
+static void write_final_stats_safe(void) {
+  if (!g_cfg.print_final_stats || g_shared_stats || g_suppress_child_io) return;
+  if (atomic_exchange_explicit(&g_final_stats_emitted, true, memory_order_acq_rel)) return;
+  char sbuf[512];
+  size_t sp = 0;
+  sbuf[0] = '\0';
+  (void)append_str_checked(sbuf, &sp, sizeof sbuf, "stat::number_of_executed_units: ");
+  (void)append_u64_checked(sbuf, &sp, sizeof sbuf, g_execs);
+  (void)append_str_checked(sbuf, &sp, sizeof sbuf, "\nstat::new_units_added: ");
+  (void)append_u64_checked(sbuf, &sp, sizeof sbuf, g_new_units_added);
+  (void)append_str_checked(sbuf, &sp, sizeof sbuf, "\nstat::slowest_unit_time_sec: ");
+  (void)append_u64_checked(sbuf, &sp, sizeof sbuf, g_slowest_unit_ns / UINT64_C(1000000000));
+  (void)append_str_checked(sbuf, &sp, sizeof sbuf, "\nstat::peak_rss_mb: ");
+  (void)append_u64_checked(sbuf, &sp, sizeof sbuf,
+                           atomic_load_explicit(&g_cached_rss_kb, memory_order_relaxed) / 1024u);
+  (void)append_str_checked(sbuf, &sp, sizeof sbuf, "\n");
+  write_all_fd(STDERR_FILENO, sbuf, sp);
+}
+
 static void handle_crash_signal(int sig) {
   bool is_intr_alarm = (sig == SIGALRM) &&
                        (atomic_load_explicit(&g_interrupted, memory_order_acquire) != 0);
@@ -2192,6 +2241,7 @@ static void handle_crash_signal(int sig) {
     }
     if (!g_suppress_child_io) {
       write_summary_safe("interrupted", TF_EXIT_INTERRUPT, g_interrupt_sig ? (int)g_interrupt_sig : SIGINT);
+      write_final_stats_safe();
     }
     _exit(TF_EXIT_INTERRUPT);
   }
@@ -2241,6 +2291,7 @@ static void handle_crash_signal(int sig) {
     g_shared_stats_flushed = true;
   }
   write_summary_safe(kind, TF_EXIT_CRASH, is_oom ? 0 : sig);
+  write_final_stats_safe();
   if (!is_oom && sig != SIGALRM && !g_suppress_stack_trace) {
     safe_print_sync_stack_trace();
   }
@@ -2297,6 +2348,7 @@ static void handle_asan_death(void) {
   } else {
     write_summary_safe("crash", TF_EXIT_CRASH, SIGABRT);
   }
+  write_final_stats_safe();
   _exit(TF_EXIT_CRASH);
 }
 
@@ -2336,6 +2388,7 @@ static void handle_target_atexit(void) {
     atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
   }
   write_summary_safe("crash", TF_EXIT_CRASH, 0);
+  write_final_stats_safe();
   _exit(TF_EXIT_CRASH);
 }
 
@@ -3729,6 +3782,7 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
           g_shared_stats_flushed = true;
         }
         write_summary_safe("oom", TF_EXIT_CRASH, 0);
+        write_final_stats_safe();
         _exit(TF_EXIT_CRASH);
       } else if (g_suppress_child_io) {
         _exit(TF_EXIT_CRASH);
@@ -3825,6 +3879,7 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
             }
             update_rss_kb();
             write_summary_safe("leak", TF_EXIT_CRASH, 0);
+            write_final_stats_safe();
             _exit(TF_EXIT_CRASH);
           }
         } else {
@@ -5614,8 +5669,21 @@ int main(int argc, char **argv) {
 
   install_signal_handlers();
 
+  size_t info_max_len = g_cfg.max_len;
+  if (g_cfg.merge || g_cfg.minimize_crash || g_cfg.cleanse_crash) {
+    info_max_len = g_cfg.max_len_set ? g_cfg.max_len : (size_t)TF_REPLAY_HARD_LIMIT;
+  } else if (g_cfg.num_positionals > 0) {
+    bool all_reg = true;
+    for (size_t i = 0; i < g_cfg.num_positionals; ++i) {
+      if (!is_reg_path(g_cfg.positionals[i])) {
+        all_reg = false;
+        break;
+      }
+    }
+    if (all_reg) info_max_len = (size_t)TF_REPLAY_HARD_LIMIT;
+  }
   fprintf(stderr, "INFO: libtf_fuzzer %s seed=%" PRIu64 " counters=%zu max_len=%zu\n",
-          TF_FUZZER_VERSION, g_cfg.seed, g_total_counters, g_cfg.max_len);
+          TF_FUZZER_VERSION, g_cfg.seed, g_total_counters, info_max_len);
 
   uint64_t deadline_ns = 0;
   if (g_cfg.max_total_time) {
@@ -6076,14 +6144,22 @@ worker_entry:
     }
   }
   if (g_seeds_clamped > 0 || g_seeds_skipped > 0) {
-    fprintf(stderr, "WARNING: corpus seed length limits applied: clamped=%zu skipped=%zu (effective max_len=%zu)\n",
-            g_seeds_clamped, g_seeds_skipped, g_cfg.max_len);
+    bool emit = !g_shared_stats ||
+                atomic_exchange_explicit(&g_shared_stats->warn_len_limits_emitted, 1u, memory_order_acq_rel) == 0u;
+    if (emit) {
+      fprintf(stderr, "WARNING: corpus seed length limits applied: clamped=%zu skipped=%zu (effective max_len=%zu)\n",
+              g_seeds_clamped, g_seeds_skipped, g_cfg.max_len);
+    }
   }
   if (g_seeds_bad_skipped > 0) {
-    fprintf(stderr, "WARNING: skipped %zu previously crashing seed(s) in -fork/-ignore_crashes mode\n",
-            g_seeds_bad_skipped);
+    bool emit = !g_shared_stats ||
+                atomic_exchange_explicit(&g_shared_stats->warn_bad_seeds_emitted, 1u, memory_order_acq_rel) == 0u;
+    if (emit) {
+      fprintf(stderr, "WARNING: skipped %zu previously crashing seed(s) in -fork/-ignore_crashes mode\n",
+              g_seeds_bad_skipped);
+    }
   }
-  if (g_seeds_total_loaded > 0 && g_seeds_gained_cov == 0) {
+  if (g_seeds_total_loaded > 0 && g_seeds_gained_cov == 0 && !g_is_child && !g_shared_cov) {
     fprintf(stderr, "WARNING: all %zu loaded seed(s) produced 0 new coverage (check seed format or harness input check)\n",
             g_seeds_total_loaded);
   }

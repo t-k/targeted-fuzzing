@@ -697,12 +697,13 @@ PY
 static void *volatile cache[128];
 static int n_cache;
 static void *volatile sink;
+__attribute__((noinline)) static void do_one_leak(void) {
+  sink = malloc(100);
+  sink = 0;
+}
 int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
   if (n && d[0] == 'C' && n_cache < 128) cache[n_cache++] = malloc(8);
-  if (n && d[0] == 'L') {
-    sink = malloc(100);
-    sink = 0;
-  }
+  if (n && d[0] == 'L') do_one_leak();
   return 0;
 }
 EOF
@@ -713,11 +714,12 @@ EOF
   printf 'C98' >"$W/cap_corp/c_benign_after1"
   printf 'C99' >"$W/cap_corp/c_benign_after2"
   set +e
-  "$W/leak_after_cap" -runs=0 -artifact_prefix="$W/cap_art/" -tf_summary="$W/cap_summary.json" "$W/cap_corp" >/dev/null 2>"$W/cap.log"
+  "$W/leak_after_cap" -runs=0 -print_final_stats=1 -artifact_prefix="$W/cap_art/" -tf_summary="$W/cap_summary.json" "$W/cap_corp" >/dev/null 2>"$W/cap.log"
   rc=$?
   set -e
   [ "$rc" -eq 77 ] || { echo "FAIL P1-1 leak after cap rc=$rc"; cat "$W/cap.log"; exit 1; }
   grep -q "TF_FUZZER: leak (execs=" "$W/cap.log" || { echo "FAIL P1-1 expected mid-run backoff detection"; cat "$W/cap.log"; exit 1; }
+  grep -q "stat::number_of_executed_units:" "$W/cap.log" || { echo "FAIL P1-1 missing print_final_stats on leak exit"; cat "$W/cap.log"; exit 1; }
   python3 - "$W/cap_summary.json" <<'PY'
 import json, os, sys
 d = json.load(open(sys.argv[1]))
@@ -971,5 +973,22 @@ TF_INIT_LOG="$W/init_count.txt" "$W/init_once" -minimize_crash=1 -runs=50 -exact
 [ "$(wc -l <"$W/init_count.txt" | tr -d ' ')" -eq 1 ] || { echo "FAIL LLVMFuzzerInitialize ran more than once"; cat "$W/init_count.txt"; exit 1; }
 grep -q "reexec=1" "$W/init_count.txt" || { echo "FAIL minimize_crash did not reexec with symbolize=0"; cat "$W/init_count.txt"; exit 1; }
 [ "$(wc -c <"$W/init_min" | tr -d ' ')" -eq 2 ] || { echo "FAIL init_once minimize size"; exit 1; }
+
+# Fix Batch 6: -exact_artifact_path existing fallback emits warning, merge/replay INFO max_len accurate,
+# and -fork does not emit false "all N loaded seed(s) produced 0 new coverage"
+printf 'KEEP' >"$W/exist_exact"
+mkdir -p "$W/fb_art"
+set +e
+"$W/init_once" -print_final_stats=1 -exact_artifact_path="$W/exist_exact" -artifact_prefix="$W/fb_art/" "$W/init_crash" >/dev/null 2>"$W/fb.log"
+rc=$?
+set -e
+[ "$rc" -eq 77 ] || { echo "FAIL exact_artifact_path fallback rc=$rc"; cat "$W/fb.log"; exit 1; }
+[ "$(cat "$W/exist_exact")" = "KEEP" ] || { echo "FAIL exact_artifact_path overwrote existing file"; exit 1; }
+grep -q "WARNING: -exact_artifact_path .* already exists; saved artifact to " "$W/fb.log" || { echo "FAIL missing fallback warning"; cat "$W/fb.log"; exit 1; }
+grep -q "stat::number_of_executed_units: 1" "$W/fb.log" || { echo "FAIL missing print_final_stats on crash exit"; cat "$W/fb.log"; exit 1; }
+grep -q "max_len=67108864" "$W/fb.log" || { echo "FAIL replay INFO max_len misleading"; cat "$W/fb.log"; exit 1; }
+grep -q "max_len=67108864" "$W/nest_merge.log" || { echo "FAIL merge INFO max_len misleading"; cat "$W/nest_merge.log"; exit 1; }
+"$W/arc_fuzz" -fork=2 -runs=20 "$W/nest_corp" >/dev/null 2>"$W/fork_nowarn.log"
+! grep -q "produced 0 new coverage" "$W/fork_nowarn.log" || { echo "FAIL false 0-cov warning in -fork"; cat "$W/fork_nowarn.log"; exit 1; }
 
 echo "test_fuzzer_reliability.sh: ALL OK"
