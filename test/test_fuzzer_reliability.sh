@@ -718,8 +718,10 @@ EOF
   mkdir -p "$W/cap_corp" "$W/cap_art"
   for idx in $(seq -w 1 35); do printf 'C%s' "$idx" >"$W/cap_corp/a_$idx"; done
   printf 'Lxxxx' >"$W/cap_corp/b_leak"
-  printf 'C98' >"$W/cap_corp/c_benign_after1"
-  printf 'C99' >"$W/cap_corp/c_benign_after2"
+  printf 'C96' >"$W/cap_corp/c_benign_after1"
+  printf 'C97' >"$W/cap_corp/c_benign_after2"
+  printf 'C98' >"$W/cap_corp/c_benign_after3"
+  printf 'C99' >"$W/cap_corp/c_benign_after4"
   set +e
   "$W/leak_after_cap" -runs=0 -print_final_stats=1 -artifact_prefix="$W/cap_art/" -tf_summary="$W/cap_summary.json" "$W/cap_corp" >/dev/null 2>"$W/cap.log"
   rc=$?
@@ -810,12 +812,11 @@ grep -Fxq 'TF_FUZZER: warning: replay stopped early due to -max_total_time' "$W/
 grep -Fxq 'stat::number_of_executed_units: 1' "$W/early.log" || { echo "FAIL deadline count"; cat "$W/early.log"; exit 1; }
 [ "$(grep -c '^Executed ' "$W/early.log")" -eq 1 ] || { echo "FAIL deadline reporting"; cat "$W/early.log"; exit 1; }
 for opt in len_control reduce_inputs reload verbosity entropic close_fd_mask; do
+  "$W/simple_ok" "-$opt=1" -runs=0 "$W/unit" >/dev/null 2>"$W/opt.log" || { echo "FAIL harmless libFuzzer flag -$opt=1 should be accepted with warning"; cat "$W/opt.log"; exit 1; }
+  grep -Fq "WARNING: ignoring libFuzzer compatibility option: -$opt=1" "$W/opt.log" || { echo "FAIL missing warning for -$opt=1"; cat "$W/opt.log"; exit 1; }
   rc=0
-  hint='(hint: not needed by libtf_fuzzer; omit this flag)'
-  if [ "$opt" = close_fd_mask ]; then hint='(hint: unsupported; redirect stdout/stderr in your shell instead)'; fi
-  "$W/simple_ok" "-$opt=1" 2>"$W/hint.log" || rc=$?
-  [ "$rc" -eq 2 ] || { echo "FAIL $opt rc=$rc"; cat "$W/hint.log"; exit 1; }
-  grep -Fq "$hint" "$W/hint.log" || { echo "FAIL $opt hint"; cat "$W/hint.log"; exit 1; }
+  "$W/simple_ok" -strict_flags=0 "-$opt=1" -strict_flags=1 -runs=0 "$W/unit" >/dev/null 2>"$W/opt_strict.log" || rc=$?
+  [ "$rc" -eq 2 ] || { echo "FAIL strict_flags -$opt=1 expected rc=2 got $rc"; cat "$W/opt_strict.log"; exit 1; }
 done
 
 # Keep pointer comparisons live (explicit uintptr_t + data..data+size) across ASan and non-ASan builds.
@@ -1069,6 +1070,31 @@ d = json.load(open(sys.argv[1]))
 assert d["status"] == "ok" and d["exit_code"] == 0, d
 assert d["crashes"] == 3, d
 assert d["execs"] == 150, d
+assert "average_exec_per_sec" in d and "new_units_added" in d, d
+assert d["seed_str"] == str(d["seed"]), d
 PY
+
+# Fix Batch 10: adaptive value profile auto-enables after 1024 stalled runs + nondeterminism diagnostic
+"$W/arc_fuzz" -seed=1 -runs=1200 "$W/runs_corp" >/dev/null 2>"$W/avp.log"
+grep -q "adaptive value profile enabled after 1024 stalled runs" "$W/avp.log" || { echo "FAIL adaptive VP did not enable after stall"; cat "$W/avp.log"; exit 1; }
+! grep -q "nondeterministic" "$W/avp.log" || { echo "FAIL false nondeterminism warning on deterministic target"; cat "$W/avp.log"; exit 1; }
+"$W/arc_fuzz" -use_value_profile=0 -seed=1 -runs=1200 "$W/runs_corp" >/dev/null 2>"$W/avp_off.log"
+! grep -q "adaptive value profile enabled" "$W/avp_off.log" || { echo "FAIL explicit -use_value_profile=0 triggered adaptive VP"; cat "$W/avp_off.log"; exit 1; }
+cat >"$W/nondet.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+static unsigned flip = 0;
+volatile int sink;
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+  (void)d; (void)n;
+  if (++flip == 2) sink++;
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -O1 -g -fsanitize=fuzzer "$W/nondet.c" -o "$W/nondet"
+mkdir -p "$W/nondet_corp"
+printf 'x' >"$W/nondet_corp/s1"
+"$W/nondet" -seed=42 -runs=120 "$W/nondet_corp" >/dev/null 2>"$W/nondet.log"
+grep -q "nondeterministic" "$W/nondet.log" || { echo "FAIL missing nondeterminism warning"; cat "$W/nondet.log"; exit 1; }
 
 echo "test_fuzzer_reliability.sh: ALL OK"

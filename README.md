@@ -66,29 +66,32 @@ tf-cc --pgs-cert=build/pgs.cert.json --pgs-strict -O3 -std=c11 \
 
 | Option | Description |
 |---|---|
-| `-runs=N` | Max executions (`-1` unlimited, `0` seeds only) |
+| `-runs=N` | Max total executions including initial seeds (`-1` unlimited, `0` seeds only; per-worker budget in `-fork` across respawns) |
 | `-max_total_time=N` | Max wall-clock seconds (`0` unlimited) |
 | `-max_len=N` | Max input length in bytes (`1..1048576`, default auto `>= 4096` matching largest seed up to `1 MiB`) |
-| `-seed=N` | Deterministic PRNG seed (ASLR-independent relative PC hashing) |
+| `-seed=N` | Deterministic PRNG seed (ASLR-independent relative PC hashing; run under `setarch -R` if the target itself hashes raw pointers) |
 | `-timeout=N` | Per-input timeout in seconds (default `1200`) |
 | `-rss_limit_mb=N` | RSS memory limit in MiB (default `2048`) |
-| `-artifact_prefix=PATH` | Output prefix for crash/timeout/leak/oom artifacts (default `./`; explicit path preflight-checked) |
-| `-exact_artifact_path=PATH` | Exact output path for crash/timeout/leak/oom artifact (never overwrites existing files; falls back to `<prefix><kind>-<hash>`) |
+| `-artifact_prefix=PATH` | Output prefix for crash/timeout/leak/oom artifacts (default `./`; explicit path preflight-checked; single/multi-file replay does not write artifacts unless `-artifact_prefix` or `-exact_artifact_path` is explicitly set) |
+| `-exact_artifact_path=PATH` | Exact output path for crash/timeout/leak/oom artifact (never overwrites existing files; warns and falls back to `<prefix><kind>-<hash>`) |
 | `-only_ascii=0\|1` | Restrict generated inputs to printable ASCII |
-| `-use_value_profile=0\|1` | Enable Value Profile feedback (default `1`; CMP/Mem-TORC AutoDict I2S stays active even with `0`) |
+| `-use_value_profile=0\|1` | Enable Value Profile feedback (default adaptive: starts off for fast edge exploration and auto-enables after 1024 stalled runs; CMP/Mem-TORC AutoDict I2S is always active) |
+| `-strict_flags=0\|1` | Reject known harmless libFuzzer tuning flags (`-len_control`, `-reduce_inputs`, `-reload`, `-entropic`, `-close_fd_mask`, `-verbosity`, etc.) instead of ignoring them with a warning |
 | `-detect_leaks=0\|1` | Enable per-input LeakSanitizer checks when LSan is linked (default `1`) |
 | `-dict=PATH` | Load a libFuzzer-format dictionary file (strict line-numbered validation, dynamic capacity) |
-| `-merge=0\|1` | Merge source corpora into the first directory |
-| `-minimize_crash=0\|1` | Minimize a crashing input using isolated child runs (reads up to `64 MiB` by default, or explicit `-max_len`) |
-| `-cleanse_crash=0\|1` | Neutralize irrelevant bytes in a crashing input |
+| `-merge=0\|1` | Merge source corpora into the first directory (recursively walks subdirectories without following symlinks) |
+| `-minimize_crash=0\|1` | Minimize a crashing or leaking input using isolated child runs (reads up to `64 MiB` by default, or explicit `-max_len`; saves partial verified progress on `SIGINT`) |
+| `-cleanse_crash=0\|1` | Neutralize irrelevant bytes in a crashing or leaking input (saves partial verified progress on `SIGINT`) |
 | `-fork=N` | Run `N` parallel workers sharing edge and Value Profile coverage via `mmap` |
-| `-ignore_crashes=0\|1` | Continue fuzzing after crashes (skips crashing seeds across restarts; env `TF_MAX_RESPAWNS`, default `1000`) |
-| `-print_final_stats=0\|1` | Print aggregated final `stat::` lines on exit (including `-fork` mode) |
-| `-tf_summary=PATH` | Write structured JSON run summary (`O_EXCL`, preflight-checked at startup, or env `TF_SUMMARY_PATH`) |
+| `-ignore_crashes=0\|1` | Continue fuzzing after crashes (skips crashing seeds across restarts; env `TF_MAX_RESPAWNS`, default `1000`; in CI, inspect `crashes` in `-tf_summary` JSON since exit code is `0`) |
+| `-print_final_stats=0\|1` | Print aggregated final `stat::` lines on exit (including crash/timeout/OOM/leak and `-fork` modes) |
+| `-tf_summary=PATH` | Write structured JSON run summary (`O_EXCL`, preflight-checked at startup, or env `TF_SUMMARY_PATH`; includes `cov`, `average_exec_per_sec`, `new_units_added`, and string `seed_str`) |
 | `-version=1` / `--version` | Print `libtf_fuzzer` version and exit |
 | `-help=1` / `-h` | Show supported options and exit |
 
-Exit codes: `0` normal completion, `2` configuration/preflight/dictionary error, `77` crash/timeout/OOM/leak/respawn-limit (unified across ASan/UBSan/LSan/signals), `130` `SIGINT`/`SIGTERM` interrupt. Unknown options are rejected strictly with exit code `2` (with hints for common aliases such as `-jobs` / `-workers` → `-fork=N`).
+Exit codes: `0` normal completion, `2` configuration/preflight/dictionary error, `77` crash/timeout/OOM/leak/respawn-limit (unified across ASan/UBSan/LSan/signals), `130` `SIGINT`/`SIGTERM` interrupt. Known harmless libFuzzer tuning flags are ignored with a warning (or rejected with `-strict_flags=1`), while unknown options are rejected strictly with exit code `2` (with hints for common aliases such as `-jobs` / `-workers` → `-fork=N`).
+
+For CMake projects with standalone binaries that define `main()`, build libraries with `-fsanitize=fuzzer-no-link` and pass `-fsanitize=fuzzer` only when linking the fuzz target.
 
 ## Surviving-Mutant Campaign Orchestrator
 

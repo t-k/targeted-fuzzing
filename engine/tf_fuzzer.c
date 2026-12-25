@@ -243,6 +243,7 @@ typedef struct {
   _Atomic uint32_t saw_leak;
   _Atomic uint32_t warn_len_limits_emitted;
   _Atomic uint32_t warn_bad_seeds_emitted;
+  _Atomic uint32_t vp_adaptive_enabled;
   _Atomic uint32_t artifact_published;
   char last_artifact[4096];
   uint8_t shared_vp[TF_VP_BYTES];
@@ -1210,6 +1211,8 @@ typedef struct {
   bool print_final_stats;
   bool only_ascii;
   bool use_value_profile;
+  bool use_value_profile_set;
+  bool strict_flags;
   bool detect_leaks;
   bool merge;
   bool minimize_crash;
@@ -1236,6 +1239,7 @@ typedef struct {
   uint64_t exec_count;
   uint32_t rare_edges[TF_SEED_RARE_MAX];
   uint32_t cached_rarity;
+  uint32_t slow_penalty;
   uint8_t num_rare_edges;
 } corpus_entry;
 
@@ -1676,8 +1680,15 @@ static bool write_summary_impl(const char *status, int exit_code, int sig, bool 
   ok = ok && append_u64_checked(buf, &p, sizeof buf, elapsed);
   ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"init_ns\":");
   ok = ok && append_u64_checked(buf, &p, sizeof buf, g_init_ns);
+  uint64_t avg_eps = (elapsed > 0u)
+      ? (uint64_t)(((unsigned __int128)g_execs * UINT64_C(1000000000)) / elapsed)
+      : g_execs;
   ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"execs\":");
   ok = ok && append_u64_checked(buf, &p, sizeof buf, g_execs);
+  ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"average_exec_per_sec\":");
+  ok = ok && append_u64_checked(buf, &p, sizeof buf, avg_eps);
+  ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"new_units_added\":");
+  ok = ok && append_u64_checked(buf, &p, sizeof buf, g_new_units_added);
   ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"crashes\":");
   ok = ok && append_u64_checked(buf, &p, sizeof buf, g_crash_count);
   ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"corpus_size\":");
@@ -1688,7 +1699,9 @@ static bool write_summary_impl(const char *status, int exit_code, int sig, bool 
   ok = ok && append_u64_checked(buf, &p, sizeof buf, g_total_edges);
   ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"seed\":");
   ok = ok && append_u64_checked(buf, &p, sizeof buf, g_cfg.seed);
-  ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"max_rss_kb\":");
+  ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"seed_str\":\"");
+  ok = ok && append_u64_checked(buf, &p, sizeof buf, g_cfg.seed);
+  ok = ok && append_str_checked(buf, &p, sizeof buf, "\",\"max_rss_kb\":");
   ok = ok && append_u64_checked(buf, &p, sizeof buf, atomic_load_explicit(&g_cached_rss_kb, memory_order_relaxed));
   ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"artifact_path\":\"");
   ok = ok && append_json_escaped_checked(buf, &p, sizeof buf, g_saved_artifact);
@@ -3322,6 +3335,7 @@ static bool corpus_add_mem(const uint8_t *data, size_t size, uint64_t weight) {
   ce->num_rare_edges = g_last_rare_count;
   for (uint8_t i = 0; i < g_last_rare_count; ++i) ce->rare_edges[i] = g_last_rare_edges[i];
   ce->cached_rarity = compute_entry_rarity(ce);
+  ce->slow_penalty = 1u;
   ++g_corpus_len;
   token_harvest(data, size);
   return true;
@@ -4011,17 +4025,18 @@ static void print_help(const char *prog) {
   fprintf(stderr,
           "libtf_fuzzer %s — Usage: %s [options] [corpus_dir ... | input_file ...]\n"
           "Supported libFuzzer-compatible options:\n"
-          "  -runs=N                 Max fuzzing runs (-1=unlimited, 0=seeds only)\n"
+          "  -runs=N                 Max total executions incl. seeds (-1=unlimited, 0=seeds only; per-worker in -fork)\n"
           "  -max_total_time=N       Max wall-clock seconds (0=unlimited)\n"
           "  -max_len=N              Max input length in bytes (1..%d, default auto >= %d)\n"
-          "  -seed=N                 PRNG seed\n"
+          "  -seed=N                 PRNG seed (use 'setarch -R' if target hashes raw pointers)\n"
           "  -timeout=N              Per-input timeout in seconds (0=disable, default 1200)\n"
           "  -rss_limit_mb=N         RSS limit in MiB (0=disable, default 2048)\n"
-          "  -artifact_prefix=PATH   Prefix for crash/timeout/leak files (default ./)\n"
+          "  -artifact_prefix=PATH   Prefix for crash/timeout/leak files (default ./; replay saves only if explicit)\n"
           "  -exact_artifact_path=P  Exact output path for crash/timeout/leak artifact\n"
           "  -print_final_stats=0|1  Print summary stats on exit\n"
           "  -only_ascii=0|1         Restrict generated inputs to printable ASCII\n"
-          "  -use_value_profile=0|1  Enable Value Profile feedback (default 1; Cmp/Mem I2S always active)\n"
+          "  -use_value_profile=0|1  Enable Value Profile feedback (default adaptive: off until 1024 stalled runs)\n"
+          "  -strict_flags=0|1       Reject known harmless libFuzzer tuning flags instead of ignoring with warning\n"
           "  -detect_leaks=0|1       Enable per-input LeakSanitizer checks when LSan is linked (default 1)\n"
           "  -merge=0|1              Merge src corpus dirs into first dir without overwriting\n"
           "  -minimize_crash=0|1     Minimize a single crashing input using forked child runs\n"
@@ -4043,10 +4058,21 @@ static bool parse_args(int argc, char **argv) {
   g_cfg.max_len = TF_DEFAULT_MAX_LEN;
   g_cfg.timeout_sec = 1200;
   g_cfg.rss_limit_mb = 2048;
-  g_cfg.use_value_profile = true;
+  g_cfg.use_value_profile = false;
+  g_cfg.use_value_profile_set = false;
+  g_cfg.strict_flags = false;
   g_cfg.detect_leaks = true;
   g_cfg.artifact_prefix = "./";
   g_cfg.summary_path = getenv("TF_SUMMARY_PATH");
+
+  /* Pre-scan -strict_flags so flag ordering does not change strict-mode rejection. */
+  for (int i = 1; i < argc; ++i) {
+    if (strcmp(argv[i], "--") == 0) break;
+    if (strncmp(argv[i], "-strict_flags=", 14) == 0) {
+      bool sf = false;
+      if (parse_bool_flag(argv[i] + 14, &sf)) g_cfg.strict_flags = sf;
+    }
+  }
 
   g_cfg.positionals = calloc((size_t)(argc > 0 ? argc : 1), sizeof(const char *));
   if (!g_cfg.positionals) return false;
@@ -4132,6 +4158,14 @@ static bool parse_args(int argc, char **argv) {
           fprintf(stderr, "TF_FUZZER: invalid -use_value_profile: %s\n", val);
           return false;
         }
+        g_cfg.use_value_profile_set = true;
+      } else if (klen == 12 && memcmp(key, "strict_flags", 12) == 0) {
+        bool parsed_sf = false;
+        if (!parse_bool_flag(val, &parsed_sf)) {
+          fprintf(stderr, "TF_FUZZER: invalid -strict_flags: %s\n", val);
+          return false;
+        }
+        /* Keep final value from pre-scan so flag ordering never changes strict rejection. */
       } else if (klen == 12 && memcmp(key, "detect_leaks", 12) == 0) {
         if (!parse_bool_flag(val, &g_cfg.detect_leaks)) {
           fprintf(stderr, "TF_FUZZER: invalid -detect_leaks: %s\n", val);
@@ -4183,16 +4217,19 @@ static bool parse_args(int argc, char **argv) {
             (klen == 7 && memcmp(key, "workers", 7) == 0)) {
           fprintf(stderr, "TF_FUZZER: unsupported option: %s (hint: use -fork=N for parallel fuzzing)\n", arg);
         } else {
-          if (klen == sizeof "close_fd_mask" - 1 && !memcmp(key, "close_fd_mask", klen)) {
-            fprintf(stderr, "TF_FUZZER: unsupported option: %s (hint: unsupported; redirect stdout/stderr in your shell instead)\n", arg);
-            return false;
-          }
-          static const char *const optional[] = {
-            "len_control", "reduce_inputs", "reload", "verbosity", "entropic"
+          static const char *const harmless_lf[] = {
+            "len_control", "reduce_inputs", "reload", "verbosity", "entropic",
+            "close_fd_mask", "shuffle", "print_pcs", "print_coverage",
+            "report_slow_units", "create_missing_dirs", "malloc_limit_mb",
+            "entropic_feature_frequency_threshold", "entropic_number_of_rarest_features"
           };
-          for (size_t j = 0; j < sizeof optional / sizeof optional[0]; ++j) {
-            if (klen == strlen(optional[j]) && !memcmp(key, optional[j], klen)) {
-              fprintf(stderr, "TF_FUZZER: unsupported option: %s (hint: not needed by libtf_fuzzer; omit this flag)\n", arg);
+          for (size_t j = 0; j < sizeof harmless_lf / sizeof harmless_lf[0]; ++j) {
+            if (klen == strlen(harmless_lf[j]) && !memcmp(key, harmless_lf[j], klen)) {
+              if (!g_cfg.strict_flags) {
+                fprintf(stderr, "WARNING: ignoring libFuzzer compatibility option: %s (pass -strict_flags=1 to reject)\n", arg);
+                goto next_arg;
+              }
+              fprintf(stderr, "TF_FUZZER: unsupported option: %s (rejected by -strict_flags=1)\n", arg);
               return false;
             }
           }
@@ -4200,6 +4237,7 @@ static bool parse_args(int argc, char **argv) {
         }
         return false;
       }
+next_arg:;
     } else {
       g_cfg.positionals[g_cfg.num_positionals++] = arg;
     }
@@ -6376,16 +6414,46 @@ worker_entry:
     return TF_EXIT_CONFIG;
   }
 
+  /* One-shot nondeterminism diagnostic when -seed=N is explicitly pinned and budget remains. */
+  if (g_cfg.seed_set && !g_is_child && g_corpus_len > 0 &&
+      (g_cfg.runs < 0 || (g_cfg.runs >= 100 && (uint64_t)g_cfg.runs > g_execs)) &&
+      !g_interrupted && (!deadline_ns || monotonic_ns() < deadline_ns)) {
+    uint64_t det_gained = 0;
+    (void)execute_one_ex(g_corpus[0].data, g_corpus[0].size, false, false, true, &det_gained);
+    if (det_gained > 0) {
+      fprintf(stderr,
+              "WARNING: target produced different coverage on repeated execution of the same input "
+              "(nondeterministic or stateful target: check lazy init, time/RNG, or pointer-hash dependencies; "
+              "run under 'setarch -R' for ASLR)\n");
+    }
+  }
+
   /* Ensure counters are zeroed once before Zero-on-Scan fuzzing starts */
   clear_counters();
   bool can_fuzz = (g_corpus_len > 0) && !g_interrupted && (!deadline_ns || monotonic_ns() < deadline_ns);
   if (can_fuzz) start_watchdog(deadline_ns);
 
+  if (!g_cfg.use_value_profile_set && g_shared_stats &&
+      atomic_load_explicit(&g_shared_stats->vp_adaptive_enabled, memory_order_acquire) != 0u) {
+    g_cfg.use_value_profile = true;
+  }
+
   uint64_t fuzz_runs = g_execs;
+  uint64_t last_edge_count = count_local_edges();
+  uint64_t execs_since_edge = 0;
   bool oom_hit = false;
 
   while (can_fuzz && !g_interrupted) {
     if (g_cfg.runs >= 0 && fuzz_runs >= (uint64_t)g_cfg.runs) break;
+    if (!g_cfg.use_value_profile_set && !g_cfg.use_value_profile && execs_since_edge >= 1024u) {
+      g_cfg.use_value_profile = true;
+      if (g_shared_stats) {
+        atomic_store_explicit(&g_shared_stats->vp_adaptive_enabled, 1u, memory_order_release);
+      }
+      if (!g_is_child) {
+        fprintf(stderr, "INFO: adaptive value profile enabled after 1024 stalled runs\n");
+      }
+    }
     if (g_watchdog_active) {
       if (atomic_load_explicit(&g_time_expired, memory_order_relaxed)) break;
       if (!g_is_child && atomic_exchange_explicit(&g_progress_due, false, memory_order_relaxed)) {
@@ -6417,7 +6485,8 @@ worker_entry:
           ce->cached_rarity = compute_entry_rarity(ce);
         }
         uint64_t num = ce->cached_rarity ? (uint64_t)ce->cached_rarity : 16u;
-        uint64_t den = (16u + (ce->exec_count >> 2)) * (8u + (uint64_t)ce->size);
+        uint64_t sp = ce->slow_penalty ? (uint64_t)ce->slow_penalty : 1u;
+        uint64_t den = (16u + (ce->exec_count >> 2)) * (8u + (uint64_t)ce->size) * sp;
         if (k == 0 || (unsigned __int128)num * best_den > (unsigned __int128)best_num * den) {
           best_num = num;
           best_den = den;
@@ -6439,8 +6508,29 @@ worker_entry:
     if (g_cfg.only_ascii) enforce_ascii(work, nsz);
 
     uint64_t gained = 0;
+    bool sample_slow = (!g_cfg.seed_set && (fuzz_runs & 63u) == 0u);
+    uint64_t slow_t0 = sample_slow ? monotonic_ns() : 0u;
     execute_one(work, nsz, true, &gained);
+    if (sample_slow) {
+      uint64_t slow_t1 = monotonic_ns();
+      uint64_t slow_ns = slow_t1 >= slow_t0 ? (slow_t1 - slow_t0) : 0u;
+      if (slow_ns >= UINT64_C(5000000) && base->slow_penalty < 64u) {
+        uint32_t np = base->slow_penalty * 4u;
+        base->slow_penalty = np > 64u ? 64u : np;
+      } else if (slow_ns < UINT64_C(5000000) && base->slow_penalty > 1u) {
+        base->slow_penalty >>= 1;
+        if (base->slow_penalty == 0u) base->slow_penalty = 1u;
+      }
+    }
     ++fuzz_runs;
+    if (!g_cfg.use_value_profile_set && !g_cfg.use_value_profile) {
+      if (g_total_edges > last_edge_count) {
+        last_edge_count = g_total_edges;
+        execs_since_edge = 0;
+      } else {
+        ++execs_since_edge;
+      }
+    }
 
     if (gained > 0) {
       if (corpus_add_mem(work, nsz, g_last_rarity_score ? g_last_rarity_score : (gained + 1u))) {
