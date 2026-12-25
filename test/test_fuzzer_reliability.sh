@@ -912,4 +912,64 @@ rc=0
 "$W/nonptr_cmp" -seed=7 -runs=50000 -max_len=16 -artifact_prefix="$W/nonptr_art/" "$W/nonptr_corp" 2>"$W/nonptr.log" || rc=$?
 [ "$rc" -eq 77 ] || { echo "FAIL nonptr 32-bit switch + 64-bit const filtered out (rc=$rc)"; cat "$W/nonptr.log"; exit 1; }
 
+# Fix Batch 5: static archive harness link + CMake try_compile compatibility
+cat >"$W/arc_harness.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+  return (n > 0 && d[0] == 0x5a) ? 0 : 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -O1 -g -fsanitize=fuzzer-no-link -c "$W/arc_harness.c" -o "$W/arc_harness.o"
+ar rcs "$W/libarc_harness.a" "$W/arc_harness.o"
+"$ROOT/bin/tf-cc" -O1 -g -fsanitize=fuzzer "$W/libarc_harness.a" -o "$W/arc_fuzz"
+"$W/arc_fuzz" -runs=1 >/dev/null 2>&1 || { echo "FAIL static archive harness run"; exit 1; }
+cat >"$W/try_compile.c" <<'EOF'
+int main(void) { return 0; }
+EOF
+"$ROOT/bin/tf-cc" -O1 -g "$W/try_compile.c" -o "$W/try_compile_plain"
+"$W/try_compile_plain" || { echo "FAIL plain try_compile"; exit 1; }
+if [ "$(uname -s)" = "Linux" ]; then
+  "$ROOT/bin/tf-cc" -O1 -g -fsanitize=fuzzer "$W/try_compile.c" -o "$W/try_compile"
+  "$W/try_compile" || { echo "FAIL try_compile with -fsanitize=fuzzer"; exit 1; }
+fi
+
+# Fix Batch 5: recursive corpus loading + auto max_len expansion + symlink skip warning (runs=0 and merge=1)
+mkdir -p "$W/nest_corp/sub/deep" "$W/nest_dest"
+printf 'AAAA' >"$W/nest_corp/sub/deep/seed1"
+python3 -c "open('$W/nest_corp/sub/seed2_big','wb').write(b'B'*6000)"
+ln -s "$W/nest_corp/sub/deep/seed1" "$W/nest_corp/sym_seed"
+"$W/arc_fuzz" -runs=0 "$W/nest_corp" >/dev/null 2>"$W/nest_run.log"
+grep -q "max_len=6000" "$W/nest_run.log" || { echo "FAIL recursive max_len auto-expansion"; cat "$W/nest_run.log"; exit 1; }
+grep -q "corp: 2 " "$W/nest_run.log" || { echo "FAIL recursive corpus load missed nested seeds"; cat "$W/nest_run.log"; exit 1; }
+grep -q "WARNING: corpus .*skipped 1 symlink/non-regular/unreadable/too-deep entries" "$W/nest_run.log" || { echo "FAIL missing symlink skip warning in load"; cat "$W/nest_run.log"; exit 1; }
+"$W/arc_fuzz" -merge=1 "$W/nest_dest" "$W/nest_corp" >/dev/null 2>"$W/nest_merge.log"
+grep -q "WARNING: corpus .*skipped 1 symlink/non-regular/unreadable/too-deep entries" "$W/nest_merge.log" || { echo "FAIL missing symlink skip warning in merge"; cat "$W/nest_merge.log"; exit 1; }
+[ "$(/bin/ls -A "$W/nest_dest" | wc -l | tr -d ' ')" -ge 1 ] || { echo "FAIL recursive merge missed nested seed"; cat "$W/nest_merge.log"; exit 1; }
+
+# Fix Batch 5: minimize_crash re-exec happens BEFORE LLVMFuzzerInitialize (init runs exactly once, with symbolize=0)
+cat >"$W/init_once.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+int LLVMFuzzerInitialize(int *argc, char ***argv) {
+  (void)argc; (void)argv;
+  const char *p = getenv("TF_INIT_LOG");
+  const char *r = getenv("TF_NO_REEXEC_SYM");
+  if (p) { FILE *f = fopen(p, "a"); if (f) { fprintf(f, "reexec=%s\n", r ? r : "0"); fclose(f); } }
+  return 0;
+}
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+  if (n >= 2 && d[0] == 'X' && d[1] == 'Y') abort();
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -O1 -g -fsanitize=fuzzer,address "$W/init_once.c" -o "$W/init_once"
+printf 'XYzzzzzz' >"$W/init_crash"
+TF_INIT_LOG="$W/init_count.txt" "$W/init_once" -minimize_crash=1 -runs=50 -exact_artifact_path="$W/init_min" "$W/init_crash" >/dev/null 2>&1
+[ "$(wc -l <"$W/init_count.txt" | tr -d ' ')" -eq 1 ] || { echo "FAIL LLVMFuzzerInitialize ran more than once"; cat "$W/init_count.txt"; exit 1; }
+grep -q "reexec=1" "$W/init_count.txt" || { echo "FAIL minimize_crash did not reexec with symbolize=0"; cat "$W/init_count.txt"; exit 1; }
+[ "$(wc -c <"$W/init_min" | tr -d ' ')" -eq 2 ] || { echo "FAIL init_once minimize size"; exit 1; }
+
 echo "test_fuzzer_reliability.sh: ALL OK"

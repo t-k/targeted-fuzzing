@@ -4240,6 +4240,33 @@ static int preflight_output_paths(void) {
   return 0;
 }
 
+enum { TF_MAX_CORPUS_DEPTH = 32 };
+
+static void scan_corpus_max_seed_size_fd(int dfd, unsigned depth, uint64_t *max_sz) {
+  if (depth >= TF_MAX_CORPUS_DEPTH) {
+    close(dfd);
+    return;
+  }
+  DIR *dp = fdopendir(dfd);
+  if (!dp) {
+    close(dfd);
+    return;
+  }
+  struct dirent *de;
+  while ((de = readdir(dp)) != NULL) {
+    if (de->d_name[0] == '.') continue;
+    struct stat fst;
+    if (fstatat(dfd, de->d_name, &fst, AT_SYMLINK_NOFOLLOW) != 0) continue;
+    if (S_ISREG(fst.st_mode)) {
+      if (fst.st_size > 0 && (uint64_t)fst.st_size > *max_sz) *max_sz = (uint64_t)fst.st_size;
+    } else if (S_ISDIR(fst.st_mode)) {
+      int subfd = openat(dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (subfd >= 0) scan_corpus_max_seed_size_fd(subfd, depth + 1u, max_sz);
+    }
+  }
+  closedir(dp);
+}
+
 static uint64_t scan_corpus_max_seed_size(void) {
   uint64_t max_sz = 0;
   for (size_t i = 0; i < g_cfg.num_positionals; ++i) {
@@ -4249,39 +4276,45 @@ static uint64_t scan_corpus_max_seed_size(void) {
     if (S_ISREG(st.st_mode)) {
       if (st.st_size > 0 && (uint64_t)st.st_size > max_sz) max_sz = (uint64_t)st.st_size;
     } else if (S_ISDIR(st.st_mode)) {
-      DIR *dp = opendir(p);
-      if (!dp) continue;
-      int dfd = dirfd(dp);
-      struct dirent *de;
-      while ((de = readdir(dp)) != NULL) {
-        if (de->d_name[0] == '.') continue;
-        struct stat fst;
-        if (fstatat(dfd, de->d_name, &fst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(fst.st_mode)) {
-          if (fst.st_size > 0 && (uint64_t)fst.st_size > max_sz) max_sz = (uint64_t)fst.st_size;
-        }
-      }
-      closedir(dp);
+      int dfd = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      if (dfd >= 0) scan_corpus_max_seed_size_fd(dfd, 0u, &max_sz);
     }
   }
   return max_sz;
 }
 
-static size_t count_corpus_dir_files(const char *dir) {
-  if (!dir || !dir[0]) return 0;
-  DIR *dp = opendir(dir);
-  if (!dp) return 0;
-  int dfd = dirfd(dp);
+static size_t count_corpus_dir_files_fd(int dfd, unsigned depth) {
+  if (depth >= TF_MAX_CORPUS_DEPTH) {
+    close(dfd);
+    return 0;
+  }
+  DIR *dp = fdopendir(dfd);
+  if (!dp) {
+    close(dfd);
+    return 0;
+  }
   size_t n = 0;
   struct dirent *de;
   while ((de = readdir(dp)) != NULL) {
     if (de->d_name[0] == '.') continue;
     struct stat st;
-    if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode)) {
+    if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+    if (S_ISREG(st.st_mode)) {
       ++n;
+    } else if (S_ISDIR(st.st_mode)) {
+      int subfd = openat(dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (subfd >= 0) n += count_corpus_dir_files_fd(subfd, depth + 1u);
     }
   }
   closedir(dp);
   return n;
+}
+
+static size_t count_corpus_dir_files(const char *dir) {
+  if (!dir || !dir[0]) return 0;
+  int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd < 0) return 0;
+  return count_corpus_dir_files_fd(dfd, 0u);
 }
 
 static size_t g_seeds_total_loaded = 0;
@@ -4290,17 +4323,23 @@ static size_t g_seeds_clamped = 0;
 static size_t g_seeds_skipped = 0;
 static size_t g_seeds_bad_skipped = 0;
 
-static bool load_corpus_dir(const char *dir, uint64_t deadline_ns) {
-  DIR *dp = opendir(dir);
-  if (!dp) {
-    fprintf(stderr, "TF_FUZZER: cannot open corpus dir: %s\n", dir);
-    return false;
+static bool load_corpus_dir_fd(int dfd, uint64_t deadline_ns, unsigned depth, size_t *skipped_nonreg) {
+  if (depth >= TF_MAX_CORPUS_DEPTH) {
+    close(dfd);
+    ++(*skipped_nonreg);
+    return true;
   }
-  int dfd = dirfd(dp);
+  DIR *dp = fdopendir(dfd);
+  if (!dp) {
+    close(dfd);
+    ++(*skipped_nonreg);
+    return true;
+  }
   char **names = NULL;
   size_t count = 0, cap = 0;
   struct dirent *de;
-  while ((de = readdir(dp)) != NULL) {
+  while ((de = readdir(dp)) != NULL && !g_interrupted) {
+    if (deadline_ns && monotonic_ns() >= deadline_ns) break;
     if (de->d_name[0] == '.') continue;
     if (count == cap) {
       size_t ncap = cap ? cap * 2u : 64u;
@@ -4329,6 +4368,30 @@ static bool load_corpus_dir(const char *dir, uint64_t deadline_ns) {
 
   for (size_t i = 0; i < count && !g_interrupted; ++i) {
     if (deadline_ns && monotonic_ns() >= deadline_ns) break;
+    struct stat st;
+    if (fstatat(dfd, names[i], &st, AT_SYMLINK_NOFOLLOW) != 0) {
+      ++(*skipped_nonreg);
+      continue;
+    }
+    if (S_ISDIR(st.st_mode)) {
+      int subfd = openat(dfd, names[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (subfd < 0) {
+        ++(*skipped_nonreg);
+        continue;
+      }
+      bool rok = load_corpus_dir_fd(subfd, deadline_ns, depth + 1u, skipped_nonreg);
+      if (!rok) {
+        for (size_t j = 0; j < count; ++j) free(names[j]);
+        free(names);
+        closedir(dp);
+        return false;
+      }
+      continue;
+    }
+    if (!S_ISREG(st.st_mode)) {
+      ++(*skipped_nonreg);
+      continue;
+    }
     int fd = openat(dfd, names[i], O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd >= 0) {
       uint8_t *data = NULL;
@@ -4362,14 +4425,33 @@ static bool load_corpus_dir(const char *dir, uint64_t deadline_ns) {
         free(data);
       } else if (action == TF_LEN_SKIP) {
         ++g_seeds_skipped;
+      } else {
+        ++(*skipped_nonreg);
       }
       close(fd);
+    } else {
+      ++(*skipped_nonreg);
     }
   }
   for (size_t i = 0; i < count; ++i) free(names[i]);
   free(names);
   closedir(dp);
   return true;
+}
+
+static bool load_corpus_dir(const char *dir, uint64_t deadline_ns) {
+  int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd < 0) {
+    fprintf(stderr, "TF_FUZZER: cannot open corpus dir: %s\n", dir);
+    return false;
+  }
+  size_t skipped_nonreg = 0;
+  bool ok = load_corpus_dir_fd(dfd, deadline_ns, 0u, &skipped_nonreg);
+  if (ok && skipped_nonreg > 0 && !g_is_child) {
+    fprintf(stderr, "WARNING: corpus '%s': skipped %zu symlink/non-regular/unreadable/too-deep entries\n",
+            dir, skipped_nonreg);
+  }
+  return ok;
 }
 
 /* Write fully to a temp sibling file and publish atomically via link() without replacing existing path. */
@@ -4438,19 +4520,54 @@ static int cmp_merge_item(const void *a, const void *b) {
   return strcmp(ia->path, ib->path);
 }
 
-static bool collect_dir_items(const char *dir, uint64_t deadline_ns, merge_item **items, size_t *len, size_t *cap) {
-  DIR *dp = opendir(dir);
-  if (!dp) {
-    fprintf(stderr, "TF_FUZZER: cannot open merge dir: %s\n", dir);
-    return false;
+static bool collect_dir_items_fd(int dfd, const char *dir, uint64_t deadline_ns, unsigned depth,
+                                 merge_item **items, size_t *len, size_t *cap, size_t *skipped_nonreg) {
+  if (depth >= TF_MAX_CORPUS_DEPTH) {
+    close(dfd);
+    ++(*skipped_nonreg);
+    return true;
   }
-  int dfd = dirfd(dp);
+  DIR *dp = fdopendir(dfd);
+  if (!dp) {
+    close(dfd);
+    ++(*skipped_nonreg);
+    return true;
+  }
   struct dirent *de;
   while ((de = readdir(dp)) != NULL && !g_interrupted) {
     if (deadline_ns && monotonic_ns() >= deadline_ns) break;
     if (de->d_name[0] == '.') continue;
     struct stat st;
-    if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) continue;
+    if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+      ++(*skipped_nonreg);
+      continue;
+    }
+    if (S_ISDIR(st.st_mode)) {
+      int subfd = openat(dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (subfd < 0) {
+        ++(*skipped_nonreg);
+        continue;
+      }
+      size_t slen = strlen(dir) + 1u + strlen(de->d_name) + 1u;
+      char *sub = malloc(slen);
+      if (!sub) {
+        close(subfd);
+        closedir(dp);
+        return false;
+      }
+      snprintf(sub, slen, "%s/%s", dir, de->d_name);
+      bool rok = collect_dir_items_fd(subfd, sub, deadline_ns, depth + 1u, items, len, cap, skipped_nonreg);
+      free(sub);
+      if (!rok) {
+        closedir(dp);
+        return false;
+      }
+      continue;
+    }
+    if (!S_ISREG(st.st_mode)) {
+      ++(*skipped_nonreg);
+      continue;
+    }
     if (*len == *cap) {
       size_t ncap = *cap ? (*cap * 2u) : 64u;
       merge_item *grown = realloc(*items, ncap * sizeof *grown);
@@ -4474,6 +4591,21 @@ static bool collect_dir_items(const char *dir, uint64_t deadline_ns, merge_item 
   }
   closedir(dp);
   return true;
+}
+
+static bool collect_dir_items(const char *dir, uint64_t deadline_ns, merge_item **items, size_t *len, size_t *cap) {
+  int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd < 0) {
+    fprintf(stderr, "TF_FUZZER: cannot open merge dir: %s\n", dir);
+    return false;
+  }
+  size_t skipped_nonreg = 0;
+  bool ok = collect_dir_items_fd(dfd, dir, deadline_ns, 0u, items, len, cap, &skipped_nonreg);
+  if (ok && skipped_nonreg > 0) {
+    fprintf(stderr, "WARNING: corpus '%s': skipped %zu symlink/non-regular/unreadable/too-deep entries\n",
+            dir, skipped_nonreg);
+  }
+  return ok;
 }
 
 typedef struct {
@@ -5109,6 +5241,17 @@ static int run_minimize_mode(uint64_t deadline_ns) {
   update_rss_kb();
 
   if (g_interrupted) {
+    if (best_len < orig_len) {
+      int save_err = 0;
+      if (save_file_excl(out_path, best, best_len, &save_err)) {
+        memcpy(g_saved_artifact, out_path, op + 1u);
+        fprintf(stderr, "CRASH_MIN: interrupted; saved partial %zu -> %zu bytes in %" PRIu64 " runs: %s\n",
+                orig_len, best_len, g_execs, g_saved_artifact);
+      } else {
+        fprintf(stderr, "TF_FUZZER: warning: failed to save partial minimized artifact (errno=%d): %s\n",
+                save_err, out_path);
+      }
+    }
     free(best);
     write_summary_safe("interrupted", TF_EXIT_INTERRUPT, g_interrupt_sig);
     return TF_EXIT_INTERRUPT;
@@ -5188,6 +5331,7 @@ static int run_cleanse_mode(uint64_t deadline_ns) {
   uint64_t tries = 0;
   static const uint8_t neutrals[2] = {' ', 0x00u};
   size_t processed_bytes = 0;
+  size_t cleansed_bytes = 0;
   bool hit_deadline = false;
   for (size_t i = 0; i < len && tries < max_runs && !g_interrupted; ++i) {
     if (deadline_ns && monotonic_ns() >= deadline_ns) {
@@ -5202,6 +5346,7 @@ static int run_cleanse_mode(uint64_t deadline_ns) {
       crash_outcome co = run_child_crash_check(orig, len, deadline_ns);
       if (same_crash_kind(orig_crash, co)) {
         saved_b = neutrals[k];
+        ++cleansed_bytes;
         break;
       }
       orig[i] = saved_b;
@@ -5216,6 +5361,17 @@ static int run_cleanse_mode(uint64_t deadline_ns) {
 
   update_rss_kb();
   if (g_interrupted) {
+    if (cleansed_bytes > 0) {
+      int save_err = 0;
+      if (save_file_excl(out_path, orig, len, &save_err)) {
+        memcpy(g_saved_artifact, out_path, op + 1u);
+        fprintf(stderr, "CLEANSE: interrupted; saved partial (%zu bytes neutralized) in %" PRIu64 " runs: %s\n",
+                cleansed_bytes, g_execs, g_saved_artifact);
+      } else {
+        fprintf(stderr, "TF_FUZZER: warning: failed to save partial cleansed artifact (errno=%d): %s\n",
+                save_err, out_path);
+      }
+    }
     free(orig);
     write_summary_safe("interrupted", TF_EXIT_INTERRUPT, g_interrupt_sig);
     return TF_EXIT_INTERRUPT;
@@ -5298,9 +5454,69 @@ static bool replay_time_expired(uint64_t deadline_ns) {
 /* Exported sentinel verified by bin/tf-cc post-link check to detect silent user main() overrides. */
 __attribute__((noinline, used)) void __tf_fuzzer_engine_present(void) {}
 
+static bool append_env_symbolize0(const char *var) {
+  const char *cur = getenv(var);
+  if (cur && (strstr(cur, "symbolize=") != NULL || strstr(cur, "suppressions=") != NULL)) return false;
+  size_t len = cur ? strlen(cur) : 0u;
+  char *buf = malloc(len + 32u);
+  if (!buf) return false;
+  if (len > 0) snprintf(buf, len + 32u, "%s:symbolize=0", cur);
+  else snprintf(buf, 32u, "symbolize=0");
+  bool ok = (setenv(var, buf, 1) == 0);
+  free(buf);
+  return ok;
+}
+
+/* Disable ASan/UBSan symbolizer for -minimize_crash / -cleanse_crash probe children via one-time re-exec
+ * BEFORE LLVMFuzzerInitialize so target initialization side effects never execute twice. */
+static void maybe_reexec_without_symbolizer(int argc, char **argv) {
+  if (getenv("TF_NO_REEXEC_SYM") != NULL) return;
+  bool want_min = false;
+  bool want_cleanse = false;
+  for (int i = 1; i < argc; ++i) {
+    const char *a = argv[i];
+    if (!a) continue;
+    if (strcmp(a, "--") == 0) break;
+    if (strcmp(a, "-h") == 0 || strcmp(a, "-help") == 0 || strcmp(a, "--help") == 0 ||
+        (strncmp(a, "-help=", 6) == 0 && strcmp(a + 6, "0") != 0) ||
+        strcmp(a, "-version") == 0 || strcmp(a, "--version") == 0 ||
+        (strncmp(a, "-version=", 9) == 0 && strcmp(a + 9, "0") != 0)) {
+      return;
+    }
+    if (strncmp(a, "-minimize_crash=", 16) == 0) want_min = (strcmp(a + 16, "0") != 0);
+    if (strncmp(a, "-cleanse_crash=", 15) == 0) want_cleanse = (strcmp(a + 15, "0") != 0);
+  }
+  if (!want_min && !want_cleanse) return;
+  bool has_asan = (dlsym(RTLD_DEFAULT, "__asan_init") != NULL);
+  bool has_ubsan = (dlsym(RTLD_DEFAULT, "__ubsan_handle_type_mismatch_v1") != NULL);
+  if (!has_asan && !has_ubsan) return;
+  const char *ao = getenv("ASAN_OPTIONS");
+  const char *uo = getenv("UBSAN_OPTIONS");
+  if ((ao && strstr(ao, "suppressions=") != NULL) || (uo && strstr(uo, "suppressions=") != NULL)) return;
+  bool need_asan = has_asan && (!ao || strstr(ao, "symbolize=") == NULL);
+  bool need_ubsan = has_ubsan && (!uo || strstr(uo, "symbolize=") == NULL);
+  if (!need_asan && !need_ubsan) return;
+  char exe_path[4096];
+#if defined(__linux__)
+  snprintf(exe_path, sizeof exe_path, "/proc/self/exe");
+#elif defined(__APPLE__)
+  uint32_t exe_sz = (uint32_t)sizeof exe_path;
+  if (_NSGetExecutablePath(exe_path, &exe_sz) != 0) return;
+#else
+  return;
+#endif
+  bool updated = false;
+  if (need_asan && append_env_symbolize0("ASAN_OPTIONS")) updated = true;
+  if (need_ubsan && append_env_symbolize0("UBSAN_OPTIONS")) updated = true;
+  if (updated && setenv("TF_NO_REEXEC_SYM", "1", 1) == 0) {
+    execv(exe_path, argv);
+  }
+}
+
 int main(int argc, char **argv) {
   __tf_fuzzer_engine_present();
   if (argc > 0 && argv && argv[0]) g_orig_argv0 = argv[0];
+  maybe_reexec_without_symbolizer(argc, argv);
   {
     mode_t m = umask(0);
     umask(m);

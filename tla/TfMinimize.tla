@@ -51,10 +51,10 @@ FinishMinimize(saveOk) ==
          /\ exitCode' = 2
          /\ UNCHANGED <<origIntact, existingDestIntact, bestSize, bestVerified, runs>>
 
-Interrupt ==
+Interrupt(saveOk) ==
     /\ phase \in {"verify_orig", "minimizing"}
     /\ phase' = "done_interrupted"
-    /\ saved' = FALSE
+    /\ saved' = (phase = "minimizing" /\ bestVerified /\ bestSize < InitSize /\ saveOk)
     /\ exitCode' = 130
     /\ UNCHANGED <<origIntact, existingDestIntact, bestSize, bestVerified, runs>>
 
@@ -62,7 +62,7 @@ Next ==
     \/ (\E c \in BOOLEAN : VerifyOrig(c))
     \/ (\E ns \in 0..InitSize, sc \in BOOLEAN : TryShrink(ns, sc))
     \/ (\E ok \in BOOLEAN : FinishMinimize(ok))
-    \/ Interrupt
+    \/ (\E ok \in BOOLEAN : Interrupt(ok))
     \/ (phase \in Terminal /\ UNCHANGED vars)
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
@@ -72,9 +72,9 @@ Safety ==
     /\ existingDestIntact = TRUE
     /\ runs <= MaxRuns
     /\ bestSize \in 0..InitSize
-    /\ (saved => bestVerified /\ phase = "done_ok" /\ exitCode = 0)
+    /\ (saved => bestVerified /\ ((phase = "done_ok" /\ exitCode = 0) \/ (phase = "done_interrupted" /\ exitCode = 130 /\ bestSize < InitSize)))
     /\ (phase = "done_error" => ~saved /\ exitCode = 2)
-    /\ (phase = "done_interrupted" => ~saved /\ exitCode = 130)
+    /\ (phase = "done_interrupted" => exitCode = 130 /\ (saved => bestVerified /\ bestSize < InitSize))
 
 EventuallyDone == <>(phase \in Terminal)
 

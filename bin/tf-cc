@@ -156,7 +156,29 @@ if [ "$has_fuzzer" -eq 1 ] && [ "$compile_only" -eq 0 ] && [ "$is_shared" -eq 0 
   if [ "$skip_postcheck" -eq 0 ] && [ "$out_path" != "/dev/null" ] && [ "$out_path" != "-" ] && [ -e "$out_path" ]; then
     existed_before=1
   fi
-  "$REAL_CC" "$@" -x none "$LIB" -pthread
+  use_group=0
+  if [ "$(uname -s)" = "Linux" ]; then
+    use_group=1
+    for a in "$@"; do
+      case "$a" in
+        *--start-group*|-Wl,-\(*|-Wl,*,-\(*|-\(*) use_group=0; break ;;
+        @*)
+          rsp="${a#@}"
+          if [ ! -f "$rsp" ] || grep -Eq -- '--start-group|-\(' "$rsp" 2>/dev/null; then
+            use_group=0
+            break
+          fi
+          ;;
+      esac
+    done
+  fi
+  if [ "$use_group" -eq 1 ]; then
+    "$REAL_CC" -Wl,--start-group "$@" -x none "$LIB" -Wl,--end-group -pthread
+  elif [ "$(uname -s)" = "Darwin" ]; then
+    "$REAL_CC" -x none "$LIB" "$@" -pthread
+  else
+    "$REAL_CC" "$@" -x none "$LIB" -pthread
+  fi
   if [ "$skip_postcheck" -eq 0 ] && [ "${TF_ALLOW_USER_MAIN:-0}" != "1" ] && \
      [ "$out_path" != "/dev/null" ] && [ "$out_path" != "-" ] && [ -f "$out_path" ] && \
      command -v nm >/dev/null 2>&1; then
@@ -173,7 +195,7 @@ if [ "$has_fuzzer" -eq 1 ] && [ "$compile_only" -eq 0 ] && [ "$is_shared" -eq 0 
       if printf '%s\n' "$nm_out" | grep -Eq '^_?LLVMFuzzerTestOneInput[[:space:]]+[Tt]([[:space:]]|$)' && \
          ! printf '%s\n' "$nm_out" | grep -Eq '^_?__tf_fuzzer_engine_present[[:space:]]+[Tt]([[:space:]]|$)'; then
         echo "$(basename "$0"): error: linked '$out_path' defines LLVMFuzzerTestOneInput with a user-supplied main(), so libtf_fuzzer was NOT linked." >&2
-        echo "  Remove the standalone main() (e.g. pass LIB_FUZZING_ENGINE=-fsanitize=fuzzer or -DFMT_FUZZ_LINKMAIN=Off), or set TF_ALLOW_USER_MAIN=1 to allow it." >&2
+        echo "  Build libraries with -fsanitize=fuzzer-no-link and link only the fuzz target with -fsanitize=fuzzer (or pass LIB_FUZZING_ENGINE=-fsanitize=fuzzer / -DFMT_FUZZ_LINKMAIN=Off), or set TF_ALLOW_USER_MAIN=1 to allow it." >&2
         if [ "$existed_before" -eq 0 ]; then
           rm -f "$safe_out"
         fi
