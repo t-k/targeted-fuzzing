@@ -234,6 +234,8 @@ typedef struct {
   _Atomic uint64_t total_crashes;
   _Atomic uint64_t peak_worker_rss_kb;
   _Atomic uint32_t worker_clean_exit[256];
+  _Atomic uint64_t worker_execs[256];
+  _Atomic uint32_t worker_flushed[256];
   _Atomic uint32_t active_seed_valid[256];
   uint8_t active_seed_hash[256][16];
   _Atomic uint32_t bad_seed_count;
@@ -2207,12 +2209,17 @@ static void write_final_stats_safe(void) {
   char sbuf[512];
   size_t sp = 0;
   sbuf[0] = '\0';
+  uint64_t now_ns = monotonic_ns();
+  uint64_t el_ns = now_ns > g_start_ns ? (now_ns - g_start_ns) : 0u;
+  uint64_t eps = (el_ns > 0u) ? (uint64_t)(((unsigned __int128)g_execs * UINT64_C(1000000000)) / el_ns) : g_execs;
   (void)append_str_checked(sbuf, &sp, sizeof sbuf, "stat::number_of_executed_units: ");
   (void)append_u64_checked(sbuf, &sp, sizeof sbuf, g_execs);
   (void)append_str_checked(sbuf, &sp, sizeof sbuf, "\nstat::new_units_added: ");
   (void)append_u64_checked(sbuf, &sp, sizeof sbuf, g_new_units_added);
   (void)append_str_checked(sbuf, &sp, sizeof sbuf, "\nstat::slowest_unit_time_sec: ");
   (void)append_u64_checked(sbuf, &sp, sizeof sbuf, g_slowest_unit_ns / UINT64_C(1000000000));
+  (void)append_str_checked(sbuf, &sp, sizeof sbuf, "\nstat::average_exec_per_sec: ");
+  (void)append_u64_checked(sbuf, &sp, sizeof sbuf, eps);
   (void)append_str_checked(sbuf, &sp, sizeof sbuf, "\nstat::peak_rss_mb: ");
   (void)append_u64_checked(sbuf, &sp, sizeof sbuf,
                            atomic_load_explicit(&g_cached_rss_kb, memory_order_relaxed) / 1024u);
@@ -2241,6 +2248,9 @@ static void handle_crash_signal(int sig) {
     if (atomic_exchange_explicit(&g_crash_in_progress, true, memory_order_acq_rel)) return;
     alarm(0);
     if (g_shared_stats) {
+      if (g_worker_slot >= 0 && g_worker_slot < 256) {
+        atomic_store_explicit(&g_shared_stats->worker_flushed[g_worker_slot], 1u, memory_order_release);
+      }
       atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
       atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
       if (g_worker_slot >= 0) {
@@ -2294,7 +2304,10 @@ static void handle_crash_signal(int sig) {
     if (save_err != 0) report_artifact_save_error_safe(kind, failed_path, save_err);
   }
   if (g_shared_stats && !g_shared_stats_flushed) {
-    atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
+    if (g_worker_slot >= 0 && g_worker_slot < 256) {
+        atomic_store_explicit(&g_shared_stats->worker_flushed[g_worker_slot], 1u, memory_order_release);
+      }
+      atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
     g_shared_stats_flushed = true;
   }
@@ -2357,7 +2370,10 @@ static void handle_asan_death(void) {
     if (save_err != 0) report_artifact_save_error_safe("crash", failed_path, save_err);
   }
   if (g_shared_stats && !g_shared_stats_flushed) {
-    atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
+    if (g_worker_slot >= 0 && g_worker_slot < 256) {
+        atomic_store_explicit(&g_shared_stats->worker_flushed[g_worker_slot], 1u, memory_order_release);
+      }
+      atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
     g_shared_stats_flushed = true;
   }
@@ -2405,7 +2421,10 @@ static void handle_target_atexit(void) {
     if (save_err != 0) report_artifact_save_error_safe("crash", failed_path, save_err);
   }
   if (g_shared_stats) {
-    atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
+    if (g_worker_slot >= 0 && g_worker_slot < 256) {
+        atomic_store_explicit(&g_shared_stats->worker_flushed[g_worker_slot], 1u, memory_order_release);
+      }
+      atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
   }
   write_summary_safe("crash", TF_EXIT_CRASH, 0);
@@ -3733,6 +3752,9 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
   g_vp_enabled = track_cmp && commit_cov && g_cfg.use_value_profile;
   g_vp_pending_len = 0;
   ++g_execs;
+  if (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256) {
+    atomic_store_explicit(&g_shared_stats->worker_execs[g_worker_slot], g_execs, memory_order_relaxed);
+  }
   if (g_watchdog_active) {
     atomic_fetch_add_explicit(&g_exec_id, 1u, memory_order_release);
   }
@@ -3813,7 +3835,10 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
                   failed_path, save_err);
         }
         if (g_shared_stats && !g_shared_stats_flushed) {
-          atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
+          if (g_worker_slot >= 0 && g_worker_slot < 256) {
+        atomic_store_explicit(&g_shared_stats->worker_flushed[g_worker_slot], 1u, memory_order_release);
+      }
+      atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
           atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
           g_shared_stats_flushed = true;
         }
@@ -3909,7 +3934,10 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
                       g_lsan_skipped_since_clean, g_lsan_dropped_since_clean, probe_failures);
             }
             if (g_shared_stats && !g_shared_stats_flushed) {
-              atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
+              if (g_worker_slot >= 0 && g_worker_slot < 256) {
+        atomic_store_explicit(&g_shared_stats->worker_flushed[g_worker_slot], 1u, memory_order_release);
+      }
+      atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
               atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
               g_shared_stats_flushed = true;
             }
@@ -5060,6 +5088,9 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
   }
   if (lpipe[1] >= 0) close(lpipe[1]);
   ++g_execs;
+  if (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256) {
+    atomic_store_explicit(&g_shared_stats->worker_execs[g_worker_slot], g_execs, memory_order_relaxed);
+  }
 
   int status = 0;
   struct timespec nap = {0, 1000000L}; /* 1 ms */
@@ -5540,7 +5571,8 @@ static int run_cleanse_mode(uint64_t deadline_ns) {
   }
   free(orig);
   memcpy(g_saved_artifact, out_path, op + 1u);
-  fprintf(stderr, "CLEANSE: cleansed %zu bytes in %" PRIu64 " runs: %s\n", len, g_execs, g_saved_artifact);
+  fprintf(stderr, "CLEANSE: cleansed %zu/%zu bytes in %" PRIu64 " runs: %s\n",
+          cleansed_bytes, len, g_execs, g_saved_artifact);
   if (!write_summary_safe("ok", TF_EXIT_OK, 0)) {
     fprintf(stderr, "TF_FUZZER: failed to write summary: %s\n", g_cfg.summary_path);
     return TF_EXIT_CONFIG;
@@ -5858,6 +5890,8 @@ int main(int argc, char **argv) {
       pids[i] = -1;
       stop_requested[i] = false;
       atomic_store_explicit(&g_shared_stats->worker_clean_exit[i], 0u, memory_order_relaxed);
+      atomic_store_explicit(&g_shared_stats->worker_execs[i], 0u, memory_order_relaxed);
+      atomic_store_explicit(&g_shared_stats->worker_flushed[i], 0u, memory_order_relaxed);
       atomic_store_explicit(&g_shared_stats->active_seed_valid[i], 0u, memory_order_relaxed);
     }
     uint64_t spawn_seq = 0;
@@ -5910,6 +5944,12 @@ int main(int argc, char **argv) {
       }
     }
 
+    uint64_t total_runs_budget = 0;
+    if (g_cfg.runs > 0) {
+      uint64_t r = (uint64_t)g_cfg.runs;
+      total_runs_budget = (r <= UINT64_MAX / (uint64_t)nworkers) ? (r * (uint64_t)nworkers) : UINT64_MAX;
+    }
+
     struct timespec nap = {0, 2000000L}; /* 2 ms */
     while (active > 0) {
       uint64_t now = monotonic_ns();
@@ -5943,6 +5983,14 @@ int main(int argc, char **argv) {
           reaped_any = true;
           pids[i] = -1;
           --active;
+          if (atomic_exchange_explicit(&g_shared_stats->worker_flushed[i], 1u, memory_order_acq_rel) == 0u) {
+            uint64_t wex = atomic_exchange_explicit(&g_shared_stats->worker_execs[i], 0u, memory_order_relaxed);
+            if (wex > 0) {
+              atomic_fetch_add_explicit(&g_shared_stats->total_execs, wex, memory_order_relaxed);
+            }
+          } else {
+            atomic_store_explicit(&g_shared_stats->worker_execs[i], 0u, memory_order_relaxed);
+          }
           bool clean = atomic_load_explicit(&g_shared_stats->worker_clean_exit[i], memory_order_acquire) != 0u;
           bool config_err = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_CONFIG;
           bool clean_intr = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_INTERRUPT && clean;
@@ -5971,7 +6019,14 @@ int main(int argc, char **argv) {
                 stalled_respawns = 0;
               }
             }
-            bool cur_stop = crash_stop || respawn_exhausted || infra_error || g_interrupted ||
+            uint64_t done_execs = atomic_load_explicit(&g_shared_stats->total_execs, memory_order_relaxed);
+            for (unsigned j = 0; j < nworkers; ++j) {
+              if (pids[j] > 0) {
+                done_execs += atomic_load_explicit(&g_shared_stats->worker_execs[j], memory_order_relaxed);
+              }
+            }
+            bool cur_runs_done = (total_runs_budget > 0 && done_execs >= total_runs_budget);
+            bool cur_stop = crash_stop || respawn_exhausted || infra_error || g_interrupted || cur_runs_done ||
                             (deadline_ns && monotonic_ns() >= deadline_ns);
             uint64_t eff_respawns = (total_respawns >= max_total_respawns) ? max_respawns : stalled_respawns;
             if (!g_cfg.ignore_crashes) {
@@ -5980,6 +6035,8 @@ int main(int argc, char **argv) {
               if (!was_bad_seed || explicit_max_respawns) ++stalled_respawns;
               ++total_respawns;
               atomic_store_explicit(&g_shared_stats->worker_clean_exit[i], 0u, memory_order_relaxed);
+              atomic_store_explicit(&g_shared_stats->worker_execs[i], 0u, memory_order_relaxed);
+              atomic_store_explicit(&g_shared_stats->worker_flushed[i], 0u, memory_order_relaxed);
               atomic_store_explicit(&g_shared_stats->active_seed_valid[i], 0u, memory_order_relaxed);
               stop_requested[i] = false;
               fflush(NULL);
@@ -5992,6 +6049,10 @@ int main(int argc, char **argv) {
                 g_cfg.ignore_crashes = false;
                 g_cfg.summary_path = NULL;
                 g_cfg.print_final_stats = false;
+                if (total_runs_budget > 0) {
+                  uint64_t rem = (done_execs < total_runs_budget) ? (total_runs_budget - done_execs) : 1u;
+                  if (rem < (uint64_t)g_cfg.runs) g_cfg.runs = (int64_t)rem;
+                }
                 g_cfg.seed = g_cfg.seed + (++spawn_seq) * UINT64_C(1000003);
                 g_rng = g_cfg.seed;
                 goto worker_entry;
@@ -6393,7 +6454,10 @@ worker_entry:
   stop_watchdog();
   free(work);
   if (g_shared_stats && !g_shared_stats_flushed) {
-    atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
+    if (g_worker_slot >= 0 && g_worker_slot < 256) {
+        atomic_store_explicit(&g_shared_stats->worker_flushed[g_worker_slot], 1u, memory_order_release);
+      }
+      atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
     g_shared_stats_flushed = true;
   }

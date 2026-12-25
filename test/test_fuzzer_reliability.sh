@@ -1014,6 +1014,7 @@ set -e
 [ "$(cat "$W/exist_exact")" = "KEEP" ] || { echo "FAIL exact_artifact_path overwrote existing file"; exit 1; }
 grep -q "WARNING: -exact_artifact_path .* already exists; saved artifact to " "$W/fb.log" || { echo "FAIL missing fallback warning"; cat "$W/fb.log"; exit 1; }
 grep -q "stat::number_of_executed_units: 1" "$W/fb.log" || { echo "FAIL missing print_final_stats on crash exit"; cat "$W/fb.log"; exit 1; }
+grep -q "stat::average_exec_per_sec:" "$W/fb.log" || { echo "FAIL missing average_exec_per_sec on crash exit"; cat "$W/fb.log"; exit 1; }
 grep -q "max_len=67108864" "$W/fb.log" || { echo "FAIL replay INFO max_len misleading"; cat "$W/fb.log"; exit 1; }
 grep -q "max_len=67108864" "$W/nest_merge.log" || { echo "FAIL merge INFO max_len misleading"; cat "$W/nest_merge.log"; exit 1; }
 "$W/arc_fuzz" -fork=2 -runs=20 "$W/nest_corp" >/dev/null 2>"$W/fork_nowarn.log"
@@ -1045,5 +1046,29 @@ rc=$?
 set -e
 [ "$rc" -eq 77 ] || { echo "FAIL explicit prefix replay rc=$rc"; exit 1; }
 [ -n "$(/bin/ls -A "$W/explicit_cwd")" ] || { echo "FAIL explicit -artifact_prefix=./ did not save artifact"; exit 1; }
+
+# Fix Batch 9 (nghttp2 P1-2): -ignore_crashes=1 -runs=N must stop when total execs reach budget across respawns
+cat >"$W/freq_crash.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+static unsigned calls = 0;
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+  (void)d; (void)n;
+  if (++calls == 40) abort();
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -O1 -g -fsanitize=fuzzer "$W/freq_crash.c" -o "$W/freq_crash"
+mkdir -p "$W/fc_corp" "$W/fc_art"
+printf 'a' >"$W/fc_corp/s1"
+"$W/freq_crash" -fork=1 -ignore_crashes=1 -runs=150 -max_total_time=10 -artifact_prefix="$W/fc_art/" -tf_summary="$W/fc_sum.json" "$W/fc_corp" >/dev/null 2>"$W/fc.log"
+python3 - "$W/fc_sum.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["status"] == "ok" and d["exit_code"] == 0, d
+assert d["crashes"] == 3, d
+assert d["execs"] == 150, d
+PY
 
 echo "test_fuzzer_reliability.sh: ALL OK"
