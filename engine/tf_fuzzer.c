@@ -225,6 +225,8 @@ static uint8_t *g_shared_vp = NULL;
 enum { TF_BAD_SEED_MAX = 4096 };
 typedef struct {
   _Atomic uint64_t total_execs;
+  _Atomic uint64_t new_units_added;
+  _Atomic uint64_t slowest_unit_ns;
   _Atomic uint64_t total_features;
   _Atomic uint64_t total_crashes;
   _Atomic uint64_t peak_worker_rss_kb;
@@ -243,6 +245,8 @@ static int g_worker_slot = -1;
 static uint16_t *g_edge_freq = NULL;
 static size_t g_global_cov_cap = 0;
 static uint64_t g_total_features = 0;
+static uint64_t g_new_units_added, g_slowest_unit_ns;
+static bool g_track_unit_time = false;
 static uint64_t g_total_edges = 0;
 static uint64_t g_last_rarity_score = 1;
 enum { TF_SEED_RARE_MAX = 16 };
@@ -962,6 +966,7 @@ static inline void scan_block_merge(uint8_t *c, size_t n, size_t gbase, uint64_t
       size_t gidx = gbase + k;
       uint8_t bit = bucket_bit(v);
       if (!(g_global_cov[gidx] & bit)) {
+        if (g_global_cov[gidx] == 0) ++g_total_edges;
         g_global_cov[gidx] |= bit;
         bool is_new = true;
         if (g_shared_cov && gidx < g_shared_cov_len) {
@@ -1554,6 +1559,8 @@ static bool write_summary_impl(const char *status, int exit_code, int sig, bool 
   ok = ok && append_u64_checked(buf, &p, sizeof buf, g_corpus_len);
   ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"features\":");
   ok = ok && append_u64_checked(buf, &p, sizeof buf, g_total_features);
+  ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"cov\":");
+  ok = ok && append_u64_checked(buf, &p, sizeof buf, g_total_edges);
   ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"seed\":");
   ok = ok && append_u64_checked(buf, &p, sizeof buf, g_cfg.seed);
   ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"max_rss_kb\":");
@@ -1666,6 +1673,84 @@ static void report_artifact_save_error_safe(const char *kind, const char *path, 
   write_all_fd(STDERR_FILENO, tail, tp);
 }
 
+/* Keep partial writes invisible to other workers on filesystems with hard links. */
+static bool write_and_publish_artifact_safe(const char *dst, const uint8_t *data,
+                                            size_t size, bool allow_dedup, int *out_errno) {
+  static _Atomic uint64_t seq;
+  if (allow_dedup && file_equals_bytes_safe(dst, data, size)) return true;
+  char tmp[4096];
+  size_t dst_len = bounded_strlen(dst, 4095u);
+  size_t dir = 0;
+  for (size_t i = 0; i < dst_len; ++i) if (dst[i] == '/') dir = i + 1;
+  if (dir >= sizeof tmp) {
+    *out_errno = ENAMETOOLONG;
+    return false;
+  }
+  memcpy(tmp, dst, dir);
+  const int flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW;
+  int fd = -1;
+  uint64_t salt = g_start_ns ^ (uint64_t)getpid();
+  for (unsigned attempt = 0; attempt < 32; ++attempt) {
+    size_t pos = dir;
+    if (!append_str_checked(tmp, &pos, sizeof tmp, ".tf-tmp-") ||
+        !append_u64_checked(tmp, &pos, sizeof tmp, (uint64_t)getpid()) ||
+        !append_str_checked(tmp, &pos, sizeof tmp, "-") ||
+        !append_u64_checked(tmp, &pos, sizeof tmp, salt ^ atomic_fetch_add_explicit(&seq, 1, memory_order_relaxed))) {
+      *out_errno = ENAMETOOLONG;
+      return false;
+    }
+    if (pos == dst_len && bytes_equal((const uint8_t *)tmp, (const uint8_t *)dst, pos)) continue;
+    fd = open(tmp, flags, 0644);
+    if (fd >= 0) break;
+    if (errno != EEXIST) {
+      *out_errno = errno;
+      return false;
+    }
+  }
+  if (fd < 0) {
+    *out_errno = EBUSY;
+    return false;
+  }
+  bool direct = false;
+  for (;;) {
+    int err = 0;
+    for (size_t off = 0; off < size;) {
+      ssize_t n = write(fd, data + off, size - off);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) {
+        err = n < 0 ? errno : EIO;
+        break;
+      }
+      off += (size_t)n;
+    }
+    if (close(fd) != 0 && !err) err = errno;
+    if (err) {
+      unlink(direct ? dst : tmp);
+      *out_errno = err;
+      return false;
+    }
+    if (direct) return true;
+    if (link(tmp, dst) != 0) err = errno;
+    unlink(tmp);
+    if (!err) return true;
+    if (err == EEXIST) {
+      if (allow_dedup && file_equals_bytes_safe(dst, data, size)) return true;
+      *out_errno = EEXIST;
+      return false;
+    }
+    /* Fallback for filesystems that disallow hard links (e.g. FAT/certain FUSE mounts). */
+    fd = open(dst, flags, 0644);
+    if (fd >= 0) {
+      direct = true;
+      continue;
+    }
+    err = errno;
+    if (err == EEXIST && allow_dedup && file_equals_bytes_safe(dst, data, size)) return true;
+    *out_errno = err;
+    return false;
+  }
+}
+
 static bool save_artifact_safe_ex(const char *kind, int *out_errno, char *out_path, size_t out_path_cap) {
   if (out_errno) *out_errno = 0;
   if (out_path && out_path_cap > 0) out_path[0] = '\0';
@@ -1696,77 +1781,34 @@ static bool save_artifact_safe_ex(const char *kind, int *out_errno, char *out_pa
     out_path[cp] = '\0';
   }
 
-  /* 既存ファイル・シンボリックリンクを上書きしないため O_EXCL | O_NOFOLLOW を使用 */
-  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
-  if (fd < 0) {
-    int err = errno;
-    if (err == EEXIST && !is_exact && file_equals_bytes_safe(path, g_cur_input, g_cur_size)) {
-      for (size_t i = 0; i <= p; ++i) g_saved_artifact[i] = path[i];
-      return true;
-    }
+  int err = 0;
+  if (!write_and_publish_artifact_safe(path, g_cur_input, g_cur_size, !is_exact, &err)) {
     if (err == EEXIST && is_exact) {
-      /* Preserve existing -exact_artifact_path without overwriting, and fall back to <prefix><kind>-<hash>. */
-      char fb[4096];
-      size_t fp = 0;
-      fb[0] = '\0';
+      /* Retry with the normal content-addressed name. */
       char hex[17];
       hex16_of_sha256(g_cur_input, g_cur_size, hex);
       const char *prefix = (g_cfg.artifact_prefix && g_cfg.artifact_prefix[0]) ? g_cfg.artifact_prefix : "./";
-      bool fb_ok = append_str_checked(fb, &fp, sizeof fb, prefix) &&
-                   append_str_checked(fb, &fp, sizeof fb, kind) &&
-                   append_str_checked(fb, &fp, sizeof fb, "-") &&
-                   append_str_checked(fb, &fp, sizeof fb, hex);
-      if (fb_ok && fp < sizeof g_saved_artifact) {
-        int fbd = open(fb, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
-        if (fbd >= 0) {
-          size_t rem2 = g_cur_size;
-          const uint8_t *src2 = g_cur_input;
-          bool w_ok = true;
-          while (rem2 > 0) {
-            ssize_t w = write(fbd, src2, rem2);
-            if (w <= 0) {
-              w_ok = false;
-              break;
-            }
-            src2 += (size_t)w;
-            rem2 -= (size_t)w;
-          }
-          if (close(fbd) != 0) w_ok = false;
-          if (w_ok) {
-            for (size_t i = 0; i <= fp; ++i) g_saved_artifact[i] = fb[i];
-            return true;
-          }
-          unlink(fb);
-        } else if (errno == EEXIST && file_equals_bytes_safe(fb, g_cur_input, g_cur_size)) {
-          for (size_t i = 0; i <= fp; ++i) g_saved_artifact[i] = fb[i];
-          return true;
+      p = 0;
+      if (!append_str_checked(path, &p, sizeof path, prefix) ||
+          !append_str_checked(path, &p, sizeof path, kind) ||
+          !append_str_checked(path, &p, sizeof path, "-") ||
+          !append_str_checked(path, &p, sizeof path, hex) || p >= sizeof g_saved_artifact) {
+        err = ENAMETOOLONG;
+      } else {
+        if (out_path && out_path_cap > 0) {
+          size_t cp = (p < out_path_cap - 1u) ? p : (out_path_cap - 1u);
+          for (size_t i = 0; i < cp; ++i) out_path[i] = path[i];
+          out_path[cp] = '\0';
+        }
+        if (write_and_publish_artifact_safe(path, g_cur_input, g_cur_size, true, &err)) {
+          err = 0;
         }
       }
     }
-    if (out_errno) *out_errno = err;
-    return false;
-  }
-  size_t rem = g_cur_size;
-  const uint8_t *src = g_cur_input;
-  int write_err = 0;
-  while (rem > 0) {
-    ssize_t w = write(fd, src, rem);
-    if (w <= 0) {
-      write_err = (w < 0) ? errno : EIO;
-      ok = false;
-      break;
+    if (err) {
+      if (out_errno) *out_errno = err;
+      return false;
     }
-    src += (size_t)w;
-    rem -= (size_t)w;
-  }
-  if (close(fd) != 0) {
-    if (!write_err) write_err = errno;
-    ok = false;
-  }
-  if (!ok) {
-    unlink(path);
-    if (out_errno) *out_errno = write_err;
-    return false;
   }
   for (size_t i = 0; i <= p; ++i) g_saved_artifact[i] = path[i];
   publish_shared_artifact_safe(g_saved_artifact);
@@ -3307,7 +3349,21 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
     atomic_store_explicit(&g_target_frees, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_in_target_alloc_track, true, memory_order_release);
   }
+  uint64_t unit_start = g_track_unit_time ? monotonic_ns() : 0u;
   int ret = LLVMFuzzerTestOneInput(exact, size);
+  if (g_track_unit_time) {
+    uint64_t t_end = monotonic_ns();
+    uint64_t unit_ns = (t_end >= unit_start) ? (t_end - unit_start) : 0u;
+    if (unit_ns > g_slowest_unit_ns) {
+      g_slowest_unit_ns = unit_ns;
+      if (g_shared_stats) {
+        uint64_t prev = atomic_load_explicit(&g_shared_stats->slowest_unit_ns, memory_order_relaxed);
+        while (prev < unit_ns &&
+               !atomic_compare_exchange_weak_explicit(&g_shared_stats->slowest_unit_ns, &prev, unit_ns,
+                                                      memory_order_relaxed, memory_order_relaxed)) {}
+      }
+    }
+  }
   uint64_t allocs_now = 0, frees_now = 0;
   if (track_allocs) {
     atomic_store_explicit(&g_in_target_alloc_track, false, memory_order_release);
@@ -4299,6 +4355,11 @@ static int run_merge_mode(uint64_t deadline_ns) {
     free(data);
   }
   free(keep_flags);
+  {
+    uint64_t m_edges = 0, m_ft = 0;
+    count_shared_cov_and_ft(&m_edges, &m_ft);
+    g_total_edges = m_edges;
+  }
   munmap(scov, cov_sz);
   g_shared_cov = NULL;
   g_shared_cov_len = 0;
@@ -4478,7 +4539,7 @@ static int run_minimize_mode(uint64_t deadline_ns) {
   uint64_t max_runs = (g_cfg.runs >= 0) ? (uint64_t)g_cfg.runs : 1000u;
   uint64_t tries = 0;
 
-  /* Phase 1: ddmin-style chunk deletion */
+  /* Phase 1: full ddmin-style chunk deletion (zero regression vs baseline on large inputs) */
   for (size_t gran = 2; gran <= best_len && tries < max_runs && !g_interrupted; ) {
     if (deadline_ns && monotonic_ns() >= deadline_ns) break;
     size_t chunk = best_len / gran;
@@ -4506,23 +4567,178 @@ static int run_minimize_mode(uint64_t deadline_ns) {
     }
   }
 
-  /* Phase 2: single-byte deletion from end to start */
-  bool progress = true;
-  while (progress && best_len > 0 && tries < max_runs && !g_interrupted) {
-    progress = false;
-    for (size_t i = best_len; i > 0 && tries < max_runs && !g_interrupted; --i) {
-      if (deadline_ns && monotonic_ns() >= deadline_ns) break;
-      size_t pos = i - 1u;
-      size_t nlen = best_len - 1u;
-      if (pos) memcpy(cand, best, pos);
-      if (pos + 1u < best_len) memcpy(cand + pos, best + pos + 1u, best_len - pos - 1u);
-      ++tries;
-      crash_outcome co = run_child_crash_check(cand, nlen, deadline_ns);
-      if (same_crash_kind(orig_crash, co)) {
-        if (nlen) memcpy(best, cand, nlen);
-        best_len = nlen;
-        progress = true;
-        break;
+  /* Phase 2 & 3: single-byte deletion to convergence, then structured span & budgeted sliding-window passes */
+  bool outer_progress = true;
+  while (outer_progress && best_len > 0 && tries < max_runs && !g_interrupted) {
+    outer_progress = false;
+    if (deadline_ns && monotonic_ns() >= deadline_ns) break;
+
+    /* Phase 2: single-byte deletion to convergence (runs first so small budgets never regress) */
+    bool byte_progress = true;
+    while (byte_progress && best_len > 0 && tries < max_runs && !g_interrupted) {
+      byte_progress = false;
+      for (size_t i = best_len; i > 0 && tries < max_runs && !g_interrupted; --i) {
+        if (deadline_ns && monotonic_ns() >= deadline_ns) break;
+        size_t pos = i - 1u;
+        size_t nlen = best_len - 1u;
+        if (pos) memcpy(cand, best, pos);
+        if (pos + 1u < best_len) memcpy(cand + pos, best + pos + 1u, best_len - pos - 1u);
+        ++tries;
+        crash_outcome co = run_child_crash_check(cand, nlen, deadline_ns);
+        if (same_crash_kind(orig_crash, co)) {
+          if (nlen) memcpy(best, cand, nlen);
+          best_len = nlen;
+          byte_progress = true;
+          outer_progress = true;
+          break;
+        }
+      }
+    }
+
+    /* Phase 3a: balanced bracket / quote / JSON pair span deletion (linear scan budget prevents O(n^2)) */
+    if (best_len >= 3 && best_len <= 16384 && tries < max_runs && !g_interrupted) {
+      size_t scan_budget = 65536u;
+      for (size_t i = 0; i < best_len && scan_budget > 0 && tries < max_runs && !g_interrupted; ) {
+        if (deadline_ns && monotonic_ns() >= deadline_ns) break;
+        uint8_t op_ch = best[i];
+        uint8_t cl_ch = 0;
+        if (op_ch == '{') cl_ch = '}';
+        else if (op_ch == '[') cl_ch = ']';
+        else if (op_ch == '(') cl_ch = ')';
+        else if (op_ch == '<') cl_ch = '>';
+        else if (op_ch == '"' || op_ch == '\'') cl_ch = op_ch;
+        else { ++i; continue; }
+
+        size_t end_pos = 0;
+        if (op_ch == '"' || op_ch == '\'') {
+          for (size_t j = i + 1u; j < best_len && scan_budget > 0; ++j, --scan_budget) {
+            if (best[j] == '\\' && j + 1u < best_len) { ++j; continue; }
+            if (best[j] == cl_ch) { end_pos = j + 1u; break; }
+          }
+        } else {
+          size_t depth = 1;
+          uint8_t in_q = 0;
+          for (size_t j = i + 1u; j < best_len && scan_budget > 0; ++j, --scan_budget) {
+            uint8_t c = best[j];
+            if (in_q) {
+              if (c == '\\' && j + 1u < best_len) { ++j; continue; }
+              if (c == in_q) in_q = 0;
+              continue;
+            }
+            if (c == '"' || c == '\'') { in_q = c; continue; }
+            if (c == op_ch) ++depth;
+            else if (c == cl_ch && --depth == 0) { end_pos = j + 1u; break; }
+          }
+        }
+        if (end_pos <= i + 1u || (i == 0 && end_pos == best_len)) { ++i; continue; }
+
+        size_t ws_after = end_pos;
+        while (ws_after < best_len && (best[ws_after] == ' ' || best[ws_after] == '\t' ||
+                                       best[ws_after] == '\r' || best[ws_after] == '\n')) ++ws_after;
+        size_t ws_before = i;
+        while (ws_before > 0 && (best[ws_before - 1u] == ' ' || best[ws_before - 1u] == '\t' ||
+                                 best[ws_before - 1u] == '\r' || best[ws_before - 1u] == '\n')) --ws_before;
+
+        size_t spans[4][2];
+        size_t nspans = 0;
+        /* Prefer full JSON key:value pair + comma first when applicable */
+        if ((op_ch == '"' || op_ch == '\'') && ws_after < best_len && best[ws_after] == ':') {
+          size_t v = ws_after + 1u;
+          while (v < best_len && (best[v] == ' ' || best[v] == '\t' || best[v] == '\r' || best[v] == '\n')) ++v;
+          size_t vend = v;
+          if (v < best_len) {
+            uint8_t vc = best[v];
+            if (vc == '{' || vc == '[') {
+              uint8_t vcl = (vc == '{') ? '}' : ']';
+              size_t d = 1;
+              uint8_t in_q = 0;
+              for (size_t j = v + 1u; j < best_len && scan_budget > 0; ++j, --scan_budget) {
+                uint8_t c = best[j];
+                if (in_q) {
+                  if (c == '\\' && j + 1u < best_len) { ++j; continue; }
+                  if (c == in_q) in_q = 0;
+                  continue;
+                }
+                if (c == '"' || c == '\'') { in_q = c; continue; }
+                if (c == vc) ++d;
+                else if (c == vcl && --d == 0) { vend = j + 1u; break; }
+              }
+            } else if (vc == '"' || vc == '\'') {
+              for (size_t j = v + 1u; j < best_len && scan_budget > 0; ++j, --scan_budget) {
+                if (best[j] == '\\' && j + 1u < best_len) { ++j; continue; }
+                if (best[j] == vc) { vend = j + 1u; break; }
+              }
+            } else {
+              while (vend < best_len && best[vend] != ',' && best[vend] != '}' && best[vend] != ']' &&
+                     best[vend] != '\r' && best[vend] != '\n') ++vend;
+            }
+          }
+          if (vend > v) {
+            size_t s0 = ws_before, s1 = vend;
+            size_t va = s1;
+            while (va < best_len && (best[va] == ' ' || best[va] == '\t' || best[va] == '\r' || best[va] == '\n')) ++va;
+            if (va < best_len && best[va] == ',') s1 = va + 1u;
+            else if (s0 > 0 && best[s0 - 1u] == ',') --s0;
+            if (!(s0 == 0 && s1 == best_len)) {
+              spans[nspans][0] = s0; spans[nspans][1] = s1; ++nspans;
+            }
+          }
+        }
+        spans[nspans][0] = i; spans[nspans][1] = end_pos; ++nspans;
+        if (ws_after < best_len && (best[ws_after] == ',' || best[ws_after] == ';' || best[ws_after] == ':')) {
+          spans[nspans][0] = i; spans[nspans][1] = ws_after + 1u; ++nspans;
+        }
+        if (ws_before > 0 && (best[ws_before - 1u] == ',' || best[ws_before - 1u] == ';' || best[ws_before - 1u] == ':')) {
+          spans[nspans][0] = ws_before - 1u; spans[nspans][1] = end_pos; ++nspans;
+        }
+
+        bool hit = false;
+        for (size_t si = 0; si < nspans && tries < max_runs && !g_interrupted; ++si) {
+          size_t s0 = spans[si][0], s1 = spans[si][1];
+          if (s1 <= s0 || s1 > best_len) continue;
+          size_t nlen = best_len - (s1 - s0);
+          if (s0) memcpy(cand, best, s0);
+          if (s1 < best_len) memcpy(cand + s0, best + s1, best_len - s1);
+          ++tries;
+          crash_outcome co = run_child_crash_check(cand, nlen, deadline_ns);
+          if (same_crash_kind(orig_crash, co)) {
+            if (nlen) memcpy(best, cand, nlen);
+            best_len = nlen;
+            outer_progress = true;
+            i = s0; /* continue from deletion point instead of restarting at 0 */
+            hit = true;
+            break;
+          }
+        }
+        if (!hit) ++i;
+      }
+    }
+    if (outer_progress) continue;
+
+    /* Phase 3b: budgeted sliding-window substring deletion for unaligned multi-byte chunks */
+    if (best_len >= 3 && best_len <= 512 && tries < max_runs && !g_interrupted) {
+      uint64_t slide_limit = tries + 256u;
+      if (slide_limit > max_runs) slide_limit = max_runs;
+      bool hit = false;
+      for (size_t del = best_len / 2u; del >= 2u && !hit && tries < slide_limit && !g_interrupted; ) {
+        if (deadline_ns && monotonic_ns() >= deadline_ns) break;
+        for (size_t off = 0; off + del <= best_len && tries < slide_limit && !g_interrupted; ++off) {
+          if (deadline_ns && monotonic_ns() >= deadline_ns) break;
+          size_t nlen = best_len - del;
+          if (off) memcpy(cand, best, off);
+          if (off + del < best_len) memcpy(cand + off, best + off + del, best_len - (off + del));
+          ++tries;
+          crash_outcome co = run_child_crash_check(cand, nlen, deadline_ns);
+          if (same_crash_kind(orig_crash, co)) {
+            if (nlen) memcpy(best, cand, nlen);
+            best_len = nlen;
+            outer_progress = true;
+            hit = true;
+            break;
+          }
+        }
+        if (del <= 8u) --del;
+        else del = (del * 3u) / 4u;
       }
     }
   }
@@ -4814,6 +5030,8 @@ int main(int argc, char **argv) {
   init_asan_shadow_bounds();
   init_ptr_map_ranges();
 
+  g_track_unit_time = g_cfg.print_final_stats;
+
   install_signal_handlers();
 
   fprintf(stderr, "INFO: libtf_fuzzer %s seed=%" PRIu64 " counters=%zu max_len=%zu\n",
@@ -4874,6 +5092,8 @@ int main(int argc, char **argv) {
     g_shared_cov = (uint8_t *)scov;
     g_shared_cov_len = cov_sz;
     g_shared_stats = (shared_stats *)sstat;
+    atomic_init(&g_shared_stats->new_units_added, 0);
+    atomic_init(&g_shared_stats->slowest_unit_ns, 0);
     g_shared_vp = g_shared_stats->shared_vp;
     atomic_store_explicit(&g_shared_stats->total_execs, 0, memory_order_relaxed);
     atomic_store_explicit(&g_shared_stats->total_features, 0, memory_order_relaxed);
@@ -5054,6 +5274,8 @@ int main(int argc, char **argv) {
     uint64_t fork_edges = 0, fork_ft = 0;
     count_shared_cov_and_ft(&fork_edges, &fork_ft);
     g_total_edges = fork_edges;
+    g_new_units_added = atomic_load(&g_shared_stats->new_units_added);
+    g_slowest_unit_ns = atomic_load(&g_shared_stats->slowest_unit_ns);
     g_total_features = fork_ft;
     g_crash_count = crash_count;
     uint64_t self_rss = update_rss_kb();
@@ -5109,6 +5331,8 @@ int main(int argc, char **argv) {
       double secs = (double)elapsed_ns / 1e9;
       uint64_t eps = secs > 0.0 ? (uint64_t)((double)g_execs / secs) : g_execs;
       fprintf(stderr, "stat::number_of_executed_units: %" PRIu64 "\n", g_execs);
+      fprintf(stderr, "stat::new_units_added: %" PRIu64 "\n", g_new_units_added);
+      fprintf(stderr, "stat::slowest_unit_time_sec: %" PRIu64 "\n", g_slowest_unit_ns / UINT64_C(1000000000));
       fprintf(stderr, "stat::average_exec_per_sec: %" PRIu64 "\n", eps);
       fprintf(stderr, "stat::peak_rss_mb: %" PRIu64 "\n", peak_rss / 1024u);
     }
@@ -5175,6 +5399,7 @@ worker_entry:
       fprintf(stderr, "TF_FUZZER: warning: replay stopped early due to -max_total_time\n");
     }
     stop_watchdog();
+    (void)count_local_edges();
     update_rss_kb();
     int rc = g_interrupted ? TF_EXIT_INTERRUPT : TF_EXIT_OK;
     const char *rep_status = g_interrupted ? "interrupted" : "ok";
@@ -5190,6 +5415,8 @@ worker_entry:
     }
     if (g_cfg.print_final_stats) {
       fprintf(stderr, "stat::number_of_executed_units: %" PRIu64 "\n", g_execs);
+      fprintf(stderr, "stat::new_units_added: %" PRIu64 "\n", g_new_units_added);
+      fprintf(stderr, "stat::slowest_unit_time_sec: %" PRIu64 "\n", g_slowest_unit_ns / UINT64_C(1000000000));
       fprintf(stderr, "stat::peak_rss_mb: %" PRIu64 "\n",
               atomic_load_explicit(&g_cached_rss_kb, memory_order_relaxed) / 1024u);
     }
@@ -5390,7 +5617,10 @@ worker_entry:
     ++fuzz_runs;
 
     if (gained > 0) {
-      corpus_add_mem(work, nsz, g_last_rarity_score ? g_last_rarity_score : (gained + 1u));
+      if (corpus_add_mem(work, nsz, g_last_rarity_score ? g_last_rarity_score : (gained + 1u))) {
+        ++g_new_units_added;
+        if (g_shared_stats) atomic_fetch_add(&g_shared_stats->new_units_added, 1);
+      }
       if (out_corpus_dir) corpus_save_new_file(out_corpus_dir, work, nsz);
     }
   }
@@ -5427,6 +5657,8 @@ worker_entry:
           count_local_edges(), g_total_features, g_corpus_len, g_execs, eps, secs);
   if (g_cfg.print_final_stats) {
     fprintf(stderr, "stat::number_of_executed_units: %" PRIu64 "\n", g_execs);
+    fprintf(stderr, "stat::new_units_added: %" PRIu64 "\n", g_new_units_added);
+    fprintf(stderr, "stat::slowest_unit_time_sec: %" PRIu64 "\n", g_slowest_unit_ns / UINT64_C(1000000000));
     fprintf(stderr, "stat::average_exec_per_sec: %" PRIu64 "\n", eps);
     fprintf(stderr, "stat::peak_rss_mb: %" PRIu64 "\n",
             atomic_load_explicit(&g_cached_rss_kb, memory_order_relaxed) / 1024u);

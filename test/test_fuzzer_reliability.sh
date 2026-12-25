@@ -463,6 +463,80 @@ assert d["corpus_size"] >= 2, f"expected corpus_size >= 2, got {d}"
 assert d["max_rss_kb"] > 0, d
 PY
 
+# Concurrent publication of the same seed must leave one complete artifact.
+mkdir "$W/race_corp" "$W/race_art"
+python3 -c 'import sys; sys.stdout.buffer.write(b"BAD" + bytes(524285))' >"$W/race_corp/seed"
+"$W/badseed_fuzz" -fork=4 -ignore_crashes=1 -max_total_time=2 -max_len=524288 \
+  -artifact_prefix="$W/race_art/" "$W/race_corp" 2>"$W/race.log"
+if grep -q 'errno=17' "$W/race.log"; then cat "$W/race.log"; exit 1; fi
+matched_seed=0
+for af in "$W/race_art"/crash-*; do
+  [ -f "$af" ] || continue
+  if cmp -s "$W/race_corp/seed" "$af"; then matched_seed=1; break; fi
+done
+[ "$matched_seed" -eq 1 ] || { echo "FAIL race artifact missing seed match"; ls -la "$W/race_art"; cat "$W/race.log"; exit 1; }
+[ -z "$(find "$W/race_art" -name '.tf-tmp-*' -print)" ] || { echo "FAIL leftover .tf-tmp"; exit 1; }
+
+"$W/badseed_fuzz" -seed=1 -runs=50 -tf_summary="$W/stats.json" -print_final_stats=1 2>"$W/stats.log" || { echo "FAIL stats run"; cat "$W/stats.log"; exit 1; }
+for mode in stats v3_fork; do
+  python3 - "$W/$mode.json" <<'PYJSON'
+import json, sys
+d = json.load(open(sys.argv[1]))
+cov = d["cov"]
+assert type(cov) is int and cov > 0, d
+PYJSON
+  grep -Eq '^stat::new_units_added: [0-9]+$' "$W/$mode.log" || { echo "FAIL missing new_units_added ($mode)"; cat "$W/$mode.log"; exit 1; }
+  grep -Eq '^stat::slowest_unit_time_sec: [0-9]+$' "$W/$mode.log" || { echo "FAIL missing slowest_unit_time_sec ($mode)"; cat "$W/$mode.log"; exit 1; }
+done
+
+# Verify -fork=2 propagates slowest_unit_time_sec >= 1 from workers.
+cat >"$W/slow_once.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <unistd.h>
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  static int slept = 0;
+  if (!slept && size > 0 && data[0] == 'S') {
+    slept = 1;
+    sleep(1);
+    usleep(150000);
+  }
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -O1 -fsanitize=fuzzer "$W/slow_once.c" -o "$W/slow_once"
+mkdir -p "$W/slow_corp"
+printf 'S' >"$W/slow_corp/s1"
+"$W/slow_once" -fork=2 -max_total_time=2 -print_final_stats=1 "$W/slow_corp" 2>"$W/slow_fork.log" || { echo "FAIL slow_once fork"; cat "$W/slow_fork.log"; exit 1; }
+grep -Eq '^stat::slowest_unit_time_sec: [1-9][0-9]*$' "$W/slow_fork.log" || { echo "FAIL fork slowest_unit_time_sec was 0"; cat "$W/slow_fork.log"; exit 1; }
+
+# Accept the fixture's JSON grammar with optional siblings and a required boom string.
+cat >"$W/structured.c" <<'EOF'
+#include <regex.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  char buf[128];
+  if (size >= sizeof buf) return 0;
+  memcpy(buf, data, size);
+  buf[size] = 0;
+  regex_t re;
+  if (regcomp(&re, "^[{](\"z*\":\\[([0-9](,[0-9])*)?\\],)?\"boom\":\"q*\"(,\"k\":[{]\"l\":[{]\"m\":null[}][}])?[}]$", REG_EXTENDED | REG_NOSUB)) return 0;
+  int match = regexec(&re, buf, 0, NULL, 0);
+  regfree(&re);
+  if (!match) abort();
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -O1 -fsanitize=fuzzer "$W/structured.c" -o "$W/structured"
+printf '%s' '{"zzzzzzzzzzzz":[1,2,3,4,5,6,7,8],"boom":"qqqqqqqqqqqqqqqqqqqqqqqq","k":{"l":{"m":null}}}' >"$W/original.json"
+"$W/structured" -minimize_crash=1 -runs=5000 -exact_artifact_path="$W/reduced.json" "$W/original.json" 2>"$W/reduce.log"
+[ "$(wc -c <"$W/reduced.json")" -le 16 ] || { cat "$W/reduce.log"; exit 1; }
+rc=0
+"$W/structured" -artifact_prefix="$W/" "$W/reduced.json" 2>"$W/replay.log" || rc=$?
+[ "$rc" -eq 77 ]
+
 # ---------- V3-4: -use_value_profile=0 still breaks 4-byte magic via CMP I2S, exact -runs=100, CLI UX ----------
 cat >"$W/magic_target.c" <<'EOF'
 #include <stddef.h>
