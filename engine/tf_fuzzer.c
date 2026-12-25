@@ -2317,8 +2317,21 @@ static void handle_interrupt_signal(int sig) {
   }
 }
 
+static volatile sig_atomic_t g_in_lsan_probe = 0;
+static volatile sig_atomic_t g_lsan_probe_fd = -1;
+
 static void handle_asan_death(void) {
-  if (g_suppress_child_io) _exit(TF_EXIT_CRASH);
+  if (g_suppress_child_io) {
+    if (g_in_lsan_probe) {
+      int fd = (int)g_lsan_probe_fd;
+      if (fd >= 0) {
+        char tag = 'E';
+        (void)write(fd, &tag, 1u);
+      }
+      _exit(79);
+    }
+    _exit(TF_EXIT_CRASH);
+  }
   if (atomic_exchange_explicit(&g_crash_in_progress, true, memory_order_acq_rel)) return;
   g_crash_handled = 1;
   g_crash_count = 1;
@@ -3777,9 +3790,24 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
         int save_err = 0;
         char failed_path[512];
         bool saved = save_artifact_safe_ex("oom", &save_err, failed_path, sizeof failed_path);
-        fprintf(stderr, "TF_FUZZER: oom (rss_kb=%" PRIu64 ", limit_mb=%" PRIu64 ", execs=%" PRIu64 "%s%s)\n",
-                atomic_load_explicit(&g_cached_rss_kb, memory_order_relaxed), g_cfg.rss_limit_mb, g_execs,
-                saved ? ", artifact=" : "", saved ? g_saved_artifact : "");
+        {
+          char obuf[sizeof g_saved_artifact + 256u];
+          size_t op = 0;
+          obuf[0] = '\0';
+          (void)append_str_checked(obuf, &op, sizeof obuf - 3u, "TF_FUZZER: oom (rss_kb=");
+          (void)append_u64_checked(obuf, &op, sizeof obuf - 3u,
+                                   atomic_load_explicit(&g_cached_rss_kb, memory_order_relaxed));
+          (void)append_str_checked(obuf, &op, sizeof obuf - 3u, ", limit_mb=");
+          (void)append_u64_checked(obuf, &op, sizeof obuf - 3u, g_cfg.rss_limit_mb);
+          (void)append_str_checked(obuf, &op, sizeof obuf - 3u, ", execs=");
+          (void)append_u64_checked(obuf, &op, sizeof obuf - 3u, g_execs);
+          if (saved) {
+            (void)append_str_checked(obuf, &op, sizeof obuf - 3u, ", artifact=");
+            (void)append_str_checked(obuf, &op, sizeof obuf - 3u, g_saved_artifact);
+          }
+          (void)append_str_checked(obuf, &op, sizeof obuf, ")\n");
+          write_all_fd(STDERR_FILENO, obuf, op);
+        }
         if (!saved && save_err != 0) {
           fprintf(stderr, "TF_FUZZER: warning: failed to save oom artifact '%s' (errno=%d)\n",
                   failed_path, save_err);
@@ -4942,23 +4970,46 @@ static int run_merge_mode(uint64_t deadline_ns) {
 typedef struct {
   bool crashed;
   bool is_signal;
+  bool is_leak;
   int code;
   bool infra_error;
 } crash_outcome;
 
-static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uint64_t deadline_ns) {
-  crash_outcome res = {false, false, 0, false};
+static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uint64_t deadline_ns, bool check_leaks) {
+  crash_outcome res = {false, false, false, 0, false};
   if (g_interrupted || (deadline_ns && monotonic_ns() >= deadline_ns)) {
     res.infra_error = true;
     return res;
   }
+  int lpipe[2] = {-1, -1};
+  bool use_lsan = check_leaks && g_cfg.detect_leaks && (g_lsan_check != NULL);
+  if (use_lsan) {
+    if (pipe(lpipe) != 0) {
+      res.infra_error = true;
+      return res;
+    }
+    int rfl = fcntl(lpipe[0], F_GETFL, 0);
+    if (rfl >= 0) (void)fcntl(lpipe[0], F_SETFL, rfl | O_NONBLOCK);
+    (void)fcntl(lpipe[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(lpipe[1], F_SETFD, FD_CLOEXEC);
+    if (lpipe[1] <= STDERR_FILENO) {
+      int nfd = fcntl(lpipe[1], F_DUPFD_CLOEXEC, 3);
+      if (nfd >= 0) {
+        close(lpipe[1]);
+        lpipe[1] = nfd;
+      }
+    }
+  }
   fflush(NULL);
   pid_t pid = fork();
   if (pid < 0) {
+    if (lpipe[0] >= 0) close(lpipe[0]);
+    if (lpipe[1] >= 0) close(lpipe[1]);
     res.infra_error = true;
     return res;
   }
   if (pid == 0) {
+    if (lpipe[0] >= 0) close(lpipe[0]);
     g_is_child = 1;
     g_suppress_child_io = 1;
     g_in_target = 0;
@@ -4972,7 +5023,7 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
     if (devnull >= 0) {
       dup2(devnull, STDOUT_FILENO);
       dup2(devnull, STDERR_FILENO);
-      close(devnull);
+      if (devnull > STDERR_FILENO) close(devnull);
     }
     if (g_cfg.timeout_sec > 0) alarm(g_cfg.timeout_sec);
     uint8_t *exact = NULL;
@@ -4990,8 +5041,24 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
     (void)LLVMFuzzerTestOneInput(exact, size);
     if (g_cfg.timeout_sec > 0) alarm(0);
     if (used_malloc) free(exact);
+    exact = NULL;
+    if (use_lsan) {
+      g_lsan_probe_fd = lpipe[1];
+      g_in_lsan_probe = 1;
+      int leaked = (g_lsan_check() != 0);
+      g_in_lsan_probe = 0;
+      g_lsan_probe_fd = -1;
+      if (leaked) {
+        char tag = 'L';
+        (void)write(lpipe[1], &tag, 1u);
+        close(lpipe[1]);
+        _exit(TF_EXIT_CRASH);
+      }
+      close(lpipe[1]);
+    }
     _exit(0);
   }
+  if (lpipe[1] >= 0) close(lpipe[1]);
   ++g_execs;
 
   int status = 0;
@@ -5001,16 +5068,33 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
     if (r == pid) break;
     if (r < 0) {
       if (errno == EINTR) continue;
+      if (lpipe[0] >= 0) close(lpipe[0]);
       res.infra_error = true;
       return res;
     }
     if (g_interrupted || (deadline_ns && monotonic_ns() >= deadline_ns)) {
       kill(pid, SIGKILL);
       while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      if (lpipe[0] >= 0) close(lpipe[0]);
       res.infra_error = true;
       return res;
     }
     nanosleep(&nap, NULL);
+  }
+
+  bool saw_leak_tag = false;
+  bool saw_lsan_err_tag = false;
+  if (lpipe[0] >= 0) {
+    char tag = 0;
+    ssize_t rn;
+    do {
+      rn = read(lpipe[0], &tag, 1u);
+    } while (rn < 0 && errno == EINTR);
+    close(lpipe[0]);
+    if (rn == 1) {
+      if (tag == 'L') saw_leak_tag = true;
+      else if (tag == 'E') saw_lsan_err_tag = true;
+    }
   }
 
   if (WIFSIGNALED(status)) {
@@ -5018,9 +5102,16 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
     res.is_signal = true;
     res.code = WTERMSIG(status);
   } else if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
-    res.crashed = true;
-    res.is_signal = false;
-    res.code = WEXITSTATUS(status);
+    int code = WEXITSTATUS(status);
+    if (saw_lsan_err_tag) {
+      /* LSan fatal error (e.g. ptrace blocked): never treat as an ASan crash or collide with target exit(79). */
+      res.crashed = false;
+    } else {
+      res.crashed = true;
+      res.is_signal = false;
+      res.is_leak = saw_leak_tag;
+      res.code = code;
+    }
   }
   return res;
 }
@@ -5028,6 +5119,7 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
 static bool same_crash_kind(crash_outcome orig, crash_outcome cand) {
   if (!cand.crashed || cand.infra_error) return false;
   if (orig.is_signal != cand.is_signal) return false;
+  if (orig.is_leak != cand.is_leak) return false;
   return orig.code == cand.code;
 }
 
@@ -5071,7 +5163,7 @@ static int run_minimize_mode(uint64_t deadline_ns) {
     return TF_EXIT_CONFIG;
   }
 
-  crash_outcome orig_crash = run_child_crash_check(orig, orig_len, deadline_ns);
+  crash_outcome orig_crash = run_child_crash_check(orig, orig_len, deadline_ns, g_cfg.detect_leaks);
   if (g_interrupted) {
     free(orig);
     write_summary_safe("interrupted", TF_EXIT_INTERRUPT, g_interrupt_sig);
@@ -5109,7 +5201,7 @@ static int run_minimize_mode(uint64_t deadline_ns) {
       if (off) memcpy(cand, best, off);
       if (off + del < best_len) memcpy(cand + off, best + off + del, best_len - (off + del));
       ++tries;
-      crash_outcome co = run_child_crash_check(cand, nlen, deadline_ns);
+      crash_outcome co = run_child_crash_check(cand, nlen, deadline_ns, orig_crash.is_leak);
       if (same_crash_kind(orig_crash, co)) {
         if (nlen) memcpy(best, cand, nlen);
         best_len = nlen;
@@ -5141,7 +5233,7 @@ static int run_minimize_mode(uint64_t deadline_ns) {
         if (pos) memcpy(cand, best, pos);
         if (pos + 1u < best_len) memcpy(cand + pos, best + pos + 1u, best_len - pos - 1u);
         ++tries;
-        crash_outcome co = run_child_crash_check(cand, nlen, deadline_ns);
+        crash_outcome co = run_child_crash_check(cand, nlen, deadline_ns, orig_crash.is_leak);
         if (same_crash_kind(orig_crash, co)) {
           if (nlen) memcpy(best, cand, nlen);
           best_len = nlen;
@@ -5257,7 +5349,7 @@ static int run_minimize_mode(uint64_t deadline_ns) {
           if (s0) memcpy(cand, best, s0);
           if (s1 < best_len) memcpy(cand + s0, best + s1, best_len - s1);
           ++tries;
-          crash_outcome co = run_child_crash_check(cand, nlen, deadline_ns);
+          crash_outcome co = run_child_crash_check(cand, nlen, deadline_ns, orig_crash.is_leak);
           if (same_crash_kind(orig_crash, co)) {
             if (nlen) memcpy(best, cand, nlen);
             best_len = nlen;
@@ -5285,7 +5377,7 @@ static int run_minimize_mode(uint64_t deadline_ns) {
           if (off) memcpy(cand, best, off);
           if (off + del < best_len) memcpy(cand + off, best + off + del, best_len - (off + del));
           ++tries;
-          crash_outcome co = run_child_crash_check(cand, nlen, deadline_ns);
+          crash_outcome co = run_child_crash_check(cand, nlen, deadline_ns, orig_crash.is_leak);
           if (same_crash_kind(orig_crash, co)) {
             if (nlen) memcpy(best, cand, nlen);
             best_len = nlen;
@@ -5377,7 +5469,7 @@ static int run_cleanse_mode(uint64_t deadline_ns) {
     write_summary_safe("error", TF_EXIT_CONFIG, 0);
     return TF_EXIT_CONFIG;
   }
-  crash_outcome orig_crash = run_child_crash_check(orig, len, deadline_ns);
+  crash_outcome orig_crash = run_child_crash_check(orig, len, deadline_ns, g_cfg.detect_leaks);
   if (g_interrupted) {
     free(orig);
     write_summary_safe("interrupted", TF_EXIT_INTERRUPT, g_interrupt_sig);
@@ -5406,7 +5498,7 @@ static int run_cleanse_mode(uint64_t deadline_ns) {
       if (saved_b == neutrals[k]) continue;
       orig[i] = neutrals[k];
       ++tries;
-      crash_outcome co = run_child_crash_check(orig, len, deadline_ns);
+      crash_outcome co = run_child_crash_check(orig, len, deadline_ns, orig_crash.is_leak);
       if (same_crash_kind(orig_crash, co)) {
         saved_b = neutrals[k];
         ++cleansed_bytes;

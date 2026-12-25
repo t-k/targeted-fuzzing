@@ -701,8 +701,15 @@ __attribute__((noinline)) static void do_one_leak(void) {
   sink = malloc(100);
   sink = 0;
 }
+__attribute__((noinline)) static void scrub_stack_c(void) {
+  volatile char buf[256];
+  for (size_t i = 0; i < sizeof buf; ++i) buf[i] = 0;
+}
 int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
-  if (n && d[0] == 'C' && n_cache < 128) cache[n_cache++] = malloc(8);
+  if (n && d[0] == 'C' && n_cache < 128) {
+    cache[n_cache++] = malloc(8);
+    scrub_stack_c();
+  }
   if (n && d[0] == 'L') do_one_leak();
   return 0;
 }
@@ -731,9 +738,10 @@ PY
 
   # Oversized (>64KiB) leaking input skipped during backoff must NOT misattribute leak to next benign seed.
   mkdir -p "$W/big_corp" "$W/big_art"
-  for idx in $(seq -w 1 32); do printf 'C%s' "$idx" >"$W/big_corp/a_$idx"; done
+  for idx in $(seq -w 1 35); do printf 'C%s' "$idx" >"$W/big_corp/a_$idx"; done
   python3 -c "open('$W/big_corp/b_big_leak','wb').write(b'L' + b'x'*70000)"
-  printf 'C99' >"$W/big_corp/c_benign_after"
+  printf 'C98' >"$W/big_corp/c_benign_after1"
+  printf 'C99' >"$W/big_corp/c_benign_after2"
   set +e
   "$W/leak_after_cap" -runs=0 -artifact_prefix="$W/big_art/" -tf_summary="$W/big_summary.json" "$W/big_corp" >/dev/null 2>"$W/big.log"
   rc=$?
@@ -748,6 +756,26 @@ assert d["status"] == "leak" and d["exit_code"] == 77, d
 p = d.get("artifact_path", "")
 assert not p or open(p, "rb").read() != b"C99", f"misattributed benign input: {p}"
 PY
+
+  # Fix Batch 8 (jansson P1-1): -minimize_crash=1 must minimize LSan leak inputs
+  cat >"$W/leak_min.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+static void *volatile g;
+__attribute__((noinline)) static void do_leak_min(void) { g = malloc(77); g = 0; }
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+  if (n >= 4 && memcmp(d, "LEAK", 4) == 0) do_leak_min();
+  return 0;
+}
+EOF
+  "$ROOT/bin/tf-cc" -std=c11 -O1 -g -fsanitize=fuzzer,address "$W/leak_min.c" -o "$W/leak_min"
+  printf 'LEAKtrailing_padding' >"$W/leak_in"
+  "$W/leak_min" -minimize_crash=1 -detect_leaks=1 -runs=200 -exact_artifact_path="$W/leak_out" "$W/leak_in" >/dev/null 2>"$W/leak_min.log"
+  [ "$(cat "$W/leak_out")" = "LEAK" ] || { echo "FAIL leak minimize expected LEAK, got: $(cat "$W/leak_out")"; cat "$W/leak_min.log"; exit 1; }
+  "$W/leak_min" -cleanse_crash=1 -detect_leaks=1 -runs=200 -exact_artifact_path="$W/leak_clean" "$W/leak_in" >/dev/null 2>"$W/leak_clean.log"
+  [ "$(cat "$W/leak_clean")" = "LEAK                " ] || { echo "FAIL leak cleanse expected 'LEAK' + 16 spaces, got: '$(cat "$W/leak_clean")'"; cat "$W/leak_clean.log"; exit 1; }
 fi
 
 # File replay and compatibility hints
