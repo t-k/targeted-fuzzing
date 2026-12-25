@@ -201,6 +201,10 @@ if [ "$has_fuzzer" -eq 1 ] && [ "$compile_only" -eq 0 ] && [ "$is_shared" -eq 0 
         fi
         exit 1
       fi
+      if printf '%s\n' "$nm_out" | grep -Eq '^_?__tf_fuzzer_engine_present[[:space:]]+[Tt]([[:space:]]|$)' && \
+         ! printf '%s\n' "$nm_out" | grep -Eq 'sancov\.module_ctor|__sancov_gen_|__start___sancov_cntrs'; then
+        echo "$(basename "$0"): warning: could not detect SanitizerCoverage instrumentation in '$out_path' (counters=0); compile object files with -fsanitize=fuzzer or -fsanitize=fuzzer-no-link" >&2
+      fi
     fi
   fi
 else

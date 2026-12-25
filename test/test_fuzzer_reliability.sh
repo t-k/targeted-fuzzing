@@ -1242,4 +1242,41 @@ d = json.load(open(sys.argv[1]))
 assert d["new_units_added"] >= 1, d
 PY
 
+# Fix Batch 12: crash hex/base64 dump, SIGKILL shm artifact recovery, FORK-DONE artifact=, counters=0 strict + tf-cc link warn,
+# TF_MAX_ARTIFACTS cap, coalesced compat-flag warn, corpus skip breakdown, REPLAY-OK & (replay), merge pre-banner check, INITED seeds/bytes
+grep -q "crashing input (len=8): hex=0x50,0x49,0x50,0x45,0x7a,0x7a,0x7a,0x7a base64=UElQRXp6eno=" "$W/pipe.log" || { echo "FAIL missing crash hex/base64 dump"; cat "$W/pipe.log"; exit 1; }
+grep -q "FORK-DONE .*artifact=" "$W/pipe.log" || { echo "FAIL FORK-DONE missing artifact="; cat "$W/pipe.log"; exit 1; }
+kill_art=$(find "$W/kill_art" -maxdepth 1 -type f -name 'crash-*' | head -n 1)
+[ -n "$kill_art" ] && [ "$(cat "$kill_art")" = "KILLzzzz" ] || { echo "FAIL SIGKILL fork did not recover input from shm"; cat "$W/kill.log"; exit 1; }
+grep -q "FORK-DONE .*artifact=" "$W/kill.log" || { echo "FAIL SIGKILL FORK-DONE missing artifact="; cat "$W/kill.log"; exit 1; }
+
+"$ROOT/bin/tf-cc" -O1 -fsanitize=fuzzer "$W/noinst.o" -o "$W/noinst_warn" 2>"$W/noinst_link.log"
+grep -q "could not detect SanitizerCoverage instrumentation" "$W/noinst_link.log" || { echo "FAIL tf-cc missing counters=0 link warning"; cat "$W/noinst_link.log"; exit 1; }
+set +e
+"$W/noinst" -strict_flags=1 -runs=1 >/dev/null 2>"$W/noinst_strict.log"
+rc_ns=$?
+set -e
+[ "$rc_ns" -eq 2 ] || { echo "FAIL counters=0 -strict_flags=1 expected rc=2 got $rc_ns"; cat "$W/noinst_strict.log"; exit 1; }
+
+mkdir -p "$W/cap_art_dir" "$W/cap_corp2"
+printf 'a' >"$W/cap_corp2/s1"
+TF_MAX_ARTIFACTS=2 "$W/freq_crash" -fork=1 -ignore_crashes=1 -runs=200 -max_total_time=10 -artifact_prefix="$W/cap_art_dir/" "$W/cap_corp2" >/dev/null 2>"$W/cap_art.log"
+[ "$(find "$W/cap_art_dir" -maxdepth 1 -type f -name 'crash-*' | wc -l | tr -d ' ')" -le 2 ] || { echo "FAIL TF_MAX_ARTIFACTS=2 exceeded"; ls -la "$W/cap_art_dir"; exit 1; }
+
+"$W/sig_test" -len_control=0 -entropic=1 -runs=0 "$W/dot_corp" >/dev/null 2>"$W/coal.log"
+grep -q "WARNING: ignoring libFuzzer compatibility options (2): -len_control=0, -entropic=1" "$W/coal.log" || { echo "FAIL compat-flag warning not coalesced"; cat "$W/coal.log"; exit 1; }
+grep -q "hidden=1, symlink=0, nonreg=0, unreadable=0, too_deep=0, e.g. '.hidden'" "$W/coal.log" || { echo "FAIL corpus skip breakdown missing"; cat "$W/coal.log"; exit 1; }
+grep -q "INITED .*seeds=1, bytes=2" "$W/coal.log" || { echo "FAIL INITED missing seeds/bytes"; cat "$W/coal.log"; exit 1; }
+
+"$W/sig_test" -runs=1 "$W/dot_corp/visible" >/dev/null 2>"$W/rep_ok.log"
+grep -q "max_len=67108864 (replay)" "$W/rep_ok.log" || { echo "FAIL replay INFO missing (replay) tag"; cat "$W/rep_ok.log"; exit 1; }
+grep -q "REPLAY-OK: executed 1 file(s), 1 run(s), no crashes" "$W/rep_ok.log" || { echo "FAIL missing REPLAY-OK line"; cat "$W/rep_ok.log"; exit 1; }
+
+set +e
+"$W/sig_test" -merge=1 "$W/dot_corp" >/dev/null 2>"$W/m_err.log"
+rc_me=$?
+set -e
+[ "$rc_me" -eq 2 ] || { echo "FAIL merge missing-arg expected rc=2 got $rc_me"; exit 1; }
+! grep -q "INFO: libtf_fuzzer" "$W/m_err.log" || { echo "FAIL merge arg error printed after INFO banner"; cat "$W/m_err.log"; exit 1; }
+
 echo "test_fuzzer_reliability.sh: ALL OK"
