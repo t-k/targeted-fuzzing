@@ -1184,7 +1184,8 @@ printf 'ok' >"$W/dot_corp/visible"
 printf 'hid' >"$W/dot_corp/.hidden"
 
 set +e
-"$W/sig_test" -fork=2 -max_total_time=4 -artifact_prefix="$W/pipe_art/" -tf_summary="$W/pipe_sum.json" "$W/pipe_corp" >/dev/null 2>"$W/pipe.log"
+python3 -c 'import os, signal, sys; signal.signal(signal.SIGPIPE, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])' \
+  "$W/sig_test" -fork=2 -max_total_time=4 -artifact_prefix="$W/pipe_art/" -tf_summary="$W/pipe_sum.json" "$W/pipe_corp" >/dev/null 2>"$W/pipe.log"
 rc_pipe=$?
 set -e
 [ "$rc_pipe" -eq 77 ] || { echo "FAIL SIGPIPE fork expected rc=77 got $rc_pipe"; cat "$W/pipe.log"; exit 1; }
