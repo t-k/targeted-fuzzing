@@ -1198,8 +1198,10 @@ assert d["status"] == "crash" and d["signal"] == 13, d
 PY
 
 # Verify SIGPIPE outside target (e.g. piped stderr closed by head -n 1) is NOT reported as a crash
+mkdir -p "$W/head_corp"
+printf 'ok' >"$W/head_corp/visible"
 set +e
-("$W/sig_test" -runs=10 -tf_summary="$W/head_sum.json" "$W/dot_corp" 2>&1; echo $? >"$W/head_rc.txt") | head -n 1 >/dev/null
+("$W/sig_test" -runs=10 -tf_summary="$W/head_sum.json" "$W/head_corp" 2>&1; echo $? >"$W/head_rc.txt") | head -n 1 >/dev/null
 set -e
 if [ -f "$W/head_sum.json" ]; then
   python3 - "$W/head_sum.json" <<'PY'
