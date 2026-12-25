@@ -973,9 +973,9 @@ ln -s "$W/nest_corp/sub/deep/seed1" "$W/nest_corp/sym_seed"
 "$W/arc_fuzz" -runs=0 "$W/nest_corp" >/dev/null 2>"$W/nest_run.log"
 grep -q "max_len=6000" "$W/nest_run.log" || { echo "FAIL recursive max_len auto-expansion"; cat "$W/nest_run.log"; exit 1; }
 grep -q "corp: 2 " "$W/nest_run.log" || { echo "FAIL recursive corpus load missed nested seeds"; cat "$W/nest_run.log"; exit 1; }
-grep -q "WARNING: corpus .*skipped 1 symlink/non-regular/unreadable/too-deep entries" "$W/nest_run.log" || { echo "FAIL missing symlink skip warning in load"; cat "$W/nest_run.log"; exit 1; }
+grep -q "WARNING: corpus .*skipped 1 symlink/non-regular/unreadable/too-deep/hidden entries" "$W/nest_run.log" || { echo "FAIL missing symlink skip warning in load"; cat "$W/nest_run.log"; exit 1; }
 "$W/arc_fuzz" -merge=1 "$W/nest_dest" "$W/nest_corp" >/dev/null 2>"$W/nest_merge.log"
-grep -q "WARNING: corpus .*skipped 1 symlink/non-regular/unreadable/too-deep entries" "$W/nest_merge.log" || { echo "FAIL missing symlink skip warning in merge"; cat "$W/nest_merge.log"; exit 1; }
+grep -q "WARNING: corpus .*skipped 1 symlink/non-regular/unreadable/too-deep/hidden entries" "$W/nest_merge.log" || { echo "FAIL missing symlink skip warning in merge"; cat "$W/nest_merge.log"; exit 1; }
 [ "$(/bin/ls -A "$W/nest_dest" | wc -l | tr -d ' ')" -ge 1 ] || { echo "FAIL recursive merge missed nested seed"; cat "$W/nest_merge.log"; exit 1; }
 
 # Fix Batch 5: minimize_crash re-exec happens BEFORE LLVMFuzzerInitialize (init runs exactly once, with symbolize=0)
@@ -1096,5 +1096,150 @@ mkdir -p "$W/nondet_corp"
 printf 'x' >"$W/nondet_corp/s1"
 "$W/nondet" -seed=42 -runs=120 "$W/nondet_corp" >/dev/null 2>"$W/nondet.log"
 grep -q "nondeterministic" "$W/nondet.log" || { echo "FAIL missing nondeterminism warning"; cat "$W/nondet.log"; exit 1; }
+
+# Fix Batch 11: reject empty path flags (-tf_summary=, -exact_artifact_path=, -dict=) with exit 2
+for badflag in "-tf_summary=" "-exact_artifact_path=" "-dict="; do
+  set +e
+  "$W/arc_fuzz" "$badflag" -runs=1 "$W/runs_corp" >/dev/null 2>"$W/empty_flag.log"
+  rc=$?
+  set -e
+  if [ "$rc" -ne 2 ]; then
+    echo "FAIL empty flag '$badflag' should exit 2, got $rc"
+    cat "$W/empty_flag.log"
+    exit 1
+  fi
+done
+
+# Fix Batch 11: exit-time LSan fallback candidate ring saves leak artifact 20/20 times
+if [ "$(uname -s)" = "Linux" ]; then
+  cat >"$W/leakonly.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+static void *volatile sink;
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+  if (n >= 4 && memcmp(d, "LEAK", 4) == 0) {
+    sink = malloc(77);
+    sink = NULL;
+  }
+  return 0;
+}
+EOF
+  "$ROOT/bin/tf-cc" -O1 -g -fsanitize=fuzzer,address,undefined "$W/leakonly.c" -o "$W/leakonly"
+  mkdir -p "$W/leakonly_corp"
+  printf 'LEAKxxxx' >"$W/leakonly_corp/s"
+  i=1
+  while [ "$i" -le 20 ]; do
+    rm -rf "$W/lk_art" "$W/lk_sum.json"
+    mkdir -p "$W/lk_art"
+    set +e
+    "$W/leakonly" -runs=1 -artifact_prefix="$W/lk_art/" -tf_summary="$W/lk_sum.json" "$W/leakonly_corp" >/dev/null 2>"$W/lk.log"
+    rc=$?
+    set -e
+    if [ "$rc" -ne 77 ]; then
+      echo "FAIL leakonly iter $i expected rc=77 got $rc"
+      cat "$W/lk.log"
+      exit 1
+    fi
+    found_art=$(find "$W/lk_art" -maxdepth 1 -type f -name 'leak-*' | head -n 1)
+    if [ -z "$found_art" ] || [ "$(cat "$found_art")" != "LEAKxxxx" ]; then
+      echo "FAIL leakonly iter $i missing/wrong leak artifact (art='$found_art')"
+      cat "$W/lk.log"
+      cat "$W/lk_sum.json" 2>/dev/null || true
+      exit 1
+    fi
+    i=$((i + 1))
+  done
+fi
+
+# Fix Batch 11: P0-1 SIGPIPE saves artifact in -fork + SIGKILL reports signal in log & summary; P2-1 hidden dotfile warning
+cat >"$W/sig_test.c" <<'EOF'
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+  if (n >= 4 && memcmp(d, "PIPE", 4) == 0) {
+    int p[2];
+    if (pipe(p) == 0) {
+      close(p[0]);
+      ssize_t r = write(p[1], "x", 1);
+      (void)r;
+      close(p[1]);
+    }
+  } else if (n >= 4 && memcmp(d, "KILL", 4) == 0) {
+    raise(SIGKILL);
+  }
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -O1 -g -fsanitize=fuzzer "$W/sig_test.c" -o "$W/sig_test"
+mkdir -p "$W/pipe_corp" "$W/pipe_art" "$W/kill_corp" "$W/kill_art" "$W/dot_corp"
+printf 'PIPEzzzz' >"$W/pipe_corp/s1"
+printf 'KILLzzzz' >"$W/kill_corp/s1"
+printf 'ok' >"$W/dot_corp/visible"
+printf 'hid' >"$W/dot_corp/.hidden"
+
+set +e
+"$W/sig_test" -fork=2 -max_total_time=4 -artifact_prefix="$W/pipe_art/" -tf_summary="$W/pipe_sum.json" "$W/pipe_corp" >/dev/null 2>"$W/pipe.log"
+rc_pipe=$?
+set -e
+[ "$rc_pipe" -eq 77 ] || { echo "FAIL SIGPIPE fork expected rc=77 got $rc_pipe"; cat "$W/pipe.log"; exit 1; }
+pipe_art=$(find "$W/pipe_art" -maxdepth 1 -type f -name 'crash-*' | head -n 1)
+[ -n "$pipe_art" ] && [ "$(cat "$pipe_art")" = "PIPEzzzz" ] || { echo "FAIL SIGPIPE fork missing/wrong artifact"; cat "$W/pipe.log"; exit 1; }
+python3 - "$W/pipe_sum.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["status"] == "crash" and d["signal"] == 13, d
+PY
+
+# Verify SIGPIPE outside target (e.g. piped stderr closed by head -n 1) is NOT reported as a crash
+set +e
+("$W/sig_test" -runs=10 -tf_summary="$W/head_sum.json" "$W/dot_corp" 2>&1; echo $? >"$W/head_rc.txt") | head -n 1 >/dev/null
+set -e
+if [ -f "$W/head_sum.json" ]; then
+  python3 - "$W/head_sum.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["status"] != "crash", d
+PY
+fi
+
+set +e
+"$W/sig_test" -fork=2 -max_total_time=4 -artifact_prefix="$W/kill_art/" -tf_summary="$W/kill_sum.json" "$W/kill_corp" >/dev/null 2>"$W/kill.log"
+rc_kill=$?
+set -e
+[ "$rc_kill" -eq 77 ] || { echo "FAIL SIGKILL fork expected rc=77 got $rc_kill"; cat "$W/kill.log"; exit 1; }
+grep -q "terminated by signal 9" "$W/kill.log" || { echo "FAIL SIGKILL fork missing signal diagnostic"; cat "$W/kill.log"; exit 1; }
+python3 - "$W/kill_sum.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["status"] == "crash" and d["signal"] == 9, d
+PY
+
+"$W/sig_test" -runs=0 "$W/dot_corp" >/dev/null 2>"$W/dot.log"
+grep -q "skipped 1 symlink/non-regular/unreadable/too-deep/hidden" "$W/dot.log" || { echo "FAIL missing hidden dotfile skip warning"; cat "$W/dot.log"; exit 1; }
+
+# Fix Batch 11: lz4 P1-1 counters=0 warning + P2-3 merge new_units_added
+cat >"$W/noinst.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { (void)d; (void)n; return 0; }
+EOF
+"$ROOT/bin/tf-cc" -O1 -c "$W/noinst.c" -o "$W/noinst.o"
+"$ROOT/bin/tf-cc" -O1 -fsanitize=fuzzer "$W/noinst.o" -o "$W/noinst"
+"$W/noinst" -runs=1200 >/dev/null 2>"$W/noinst.log"
+grep -q "WARNING: no coverage counters registered (counters=0)" "$W/noinst.log" || { echo "FAIL missing counters=0 warning"; cat "$W/noinst.log"; exit 1; }
+! grep -q "adaptive value profile enabled" "$W/noinst.log" || { echo "FAIL adaptive VP enabled when counters=0"; cat "$W/noinst.log"; exit 1; }
+mkdir -p "$W/m11_dst" "$W/m11_src"
+printf 'abc' >"$W/m11_src/s1"
+"$W/sig_test" -merge=1 -tf_summary="$W/m11.json" "$W/m11_dst" "$W/m11_src" >/dev/null 2>"$W/m11.log"
+python3 - "$W/m11.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["new_units_added"] >= 1, d
+PY
 
 echo "test_fuzzer_reliability.sh: ALL OK"

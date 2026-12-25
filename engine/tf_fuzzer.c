@@ -241,10 +241,12 @@ typedef struct {
   _Atomic uint32_t bad_seed_count;
   uint8_t bad_seed_hashes[TF_BAD_SEED_MAX][16];
   _Atomic uint32_t saw_leak;
+  _Atomic int last_crash_sig;
   _Atomic uint32_t warn_len_limits_emitted;
   _Atomic uint32_t warn_bad_seeds_emitted;
   _Atomic uint32_t vp_adaptive_enabled;
   _Atomic uint32_t artifact_published;
+  int last_artifact_sig;
   char last_artifact[4096];
   uint8_t shared_vp[TF_VP_BYTES];
 } shared_stats;
@@ -1270,18 +1272,27 @@ static bool g_lsan_hooks_installed = false;
 static _Atomic uint64_t g_target_allocs = 0;
 static _Atomic uint64_t g_target_frees = 0;
 
+static pthread_t g_watchdog_tid;
+static _Atomic bool g_watchdog_ready = false;
+
 static void tf_malloc_hook(const volatile void *ptr, size_t size) {
   (void)ptr;
   (void)size;
-  if (atomic_load_explicit(&g_in_target_alloc_track, memory_order_relaxed)) {
-    atomic_fetch_add_explicit(&g_target_allocs, 1u, memory_order_relaxed);
+  if (!atomic_load_explicit(&g_in_target_alloc_track, memory_order_relaxed)) return;
+  if (atomic_load_explicit(&g_watchdog_ready, memory_order_acquire) &&
+      pthread_equal(pthread_self(), g_watchdog_tid)) {
+    return;
   }
+  atomic_fetch_add_explicit(&g_target_allocs, 1u, memory_order_relaxed);
 }
 
 static void tf_free_hook(const volatile void *ptr) {
-  if (ptr && atomic_load_explicit(&g_in_target_alloc_track, memory_order_relaxed)) {
-    atomic_fetch_add_explicit(&g_target_frees, 1u, memory_order_relaxed);
+  if (!ptr || !atomic_load_explicit(&g_in_target_alloc_track, memory_order_relaxed)) return;
+  if (atomic_load_explicit(&g_watchdog_ready, memory_order_acquire) &&
+      pthread_equal(pthread_self(), g_watchdog_tid)) {
+    return;
   }
+  atomic_fetch_add_explicit(&g_target_frees, 1u, memory_order_relaxed);
 }
 
 static bool g_summary_created_by_self = false;
@@ -1308,6 +1319,9 @@ static lsan_cand g_lsan_cands[TF_LSAN_CAND_MAX];
 static size_t g_lsan_cand_count = 0;
 static size_t g_lsan_skipped_since_clean = 0;
 static size_t g_lsan_dropped_since_clean = 0;
+static lsan_cand g_lsan_fallback_cands[TF_LSAN_CAND_MAX];
+static size_t g_lsan_fallback_count = 0;
+static size_t g_lsan_fallback_dropped = 0;
 static const char *g_orig_argv0 = NULL;
 
 static void clear_lsan_candidates(void) {
@@ -1320,6 +1334,48 @@ static void clear_lsan_candidates(void) {
   g_lsan_cand_count = 0;
   g_lsan_skipped_since_clean = 0;
   g_lsan_dropped_since_clean = 0;
+}
+
+static void clear_lsan_fallback_candidates(void) {
+  for (size_t i = 0; i < g_lsan_fallback_count; ++i) {
+    free(g_lsan_fallback_cands[i].data);
+    g_lsan_fallback_cands[i].data = NULL;
+    g_lsan_fallback_cands[i].len = 0;
+    g_lsan_fallback_cands[i].from_seed = false;
+  }
+  g_lsan_fallback_count = 0;
+  g_lsan_fallback_dropped = 0;
+}
+
+static void push_lsan_fallback_candidate(const uint8_t *data, size_t size, bool from_seed) {
+  if (size > TF_LSAN_CAND_BYTES) {
+    ++g_lsan_fallback_dropped;
+    return;
+  }
+  if (g_lsan_fallback_count > 0) {
+    lsan_cand *last = &g_lsan_fallback_cands[g_lsan_fallback_count - 1u];
+    if (last->len == size && (size == 0 || memcmp(last->data, data, size) == 0)) {
+      if (from_seed) last->from_seed = true;
+      return;
+    }
+  }
+  uint8_t *copy = (uint8_t *)malloc(size ? size : 1u);
+  if (!copy) {
+    ++g_lsan_fallback_dropped;
+    return;
+  }
+  if (size) memcpy(copy, data, size);
+  if (g_lsan_fallback_count == TF_LSAN_CAND_MAX) {
+    free(g_lsan_fallback_cands[0].data);
+    memmove(&g_lsan_fallback_cands[0], &g_lsan_fallback_cands[1],
+            (TF_LSAN_CAND_MAX - 1u) * sizeof g_lsan_fallback_cands[0]);
+    --g_lsan_fallback_count;
+    ++g_lsan_fallback_dropped;
+  }
+  g_lsan_fallback_cands[g_lsan_fallback_count].data = copy;
+  g_lsan_fallback_cands[g_lsan_fallback_count].len = size;
+  g_lsan_fallback_cands[g_lsan_fallback_count].from_seed = from_seed;
+  ++g_lsan_fallback_count;
 }
 
 static void push_lsan_candidate(const uint8_t *data, size_t size) {
@@ -1355,6 +1411,8 @@ static mode_t umask_file_mode(void) {
   return g_file_mode;
 }
 
+static volatile sig_atomic_t g_pending_artifact_sig = 0;
+
 static void publish_shared_artifact_safe(const char *path) {
   if (!g_shared_stats || !path || !path[0]) return;
   uint32_t expected = 0u;
@@ -1363,6 +1421,7 @@ static void publish_shared_artifact_safe(const char *path) {
     size_t len = bounded_strlen(path, sizeof g_shared_stats->last_artifact - 1u);
     for (size_t i = 0; i < len; ++i) g_shared_stats->last_artifact[i] = path[i];
     g_shared_stats->last_artifact[len] = '\0';
+    g_shared_stats->last_artifact_sig = (int)g_pending_artifact_sig;
     atomic_store_explicit(&g_shared_stats->artifact_published, 2u, memory_order_release);
   }
 }
@@ -1370,6 +1429,7 @@ static void publish_shared_artifact_safe(const char *path) {
 /* Signal-safe execution state: points directly to the caller's untouched input buffer during target run. */
 static const uint8_t * volatile g_cur_input = NULL;
 static volatile size_t g_cur_size = 0;
+static volatile sig_atomic_t g_in_user_call = 0;
 static uint8_t *g_splice_buf = NULL;
 static size_t g_splice_cap = 0;
 
@@ -1460,10 +1520,12 @@ static uint64_t update_rss_kb(void);
 
 static void *watchdog_loop(void *arg) {
   (void)arg;
+  g_watchdog_tid = pthread_self();
   /* Block all signals in watchdog thread so SIGINT/SIGTERM/SIGALRM always go to main thread. */
   sigset_t all_sigs;
   sigfillset(&all_sigs);
   pthread_sigmask(SIG_BLOCK, &all_sigs, NULL);
+  atomic_store_explicit(&g_watchdog_ready, true, memory_order_release);
 
   uint64_t last_id = 0;
   uint64_t stuck_since_ns = 0;
@@ -1528,14 +1590,18 @@ static void *watchdog_loop(void *arg) {
 
 static void start_watchdog(uint64_t deadline_ns) {
   if (g_watchdog_active) return;
-  g_main_thread = pthread_self();
   g_watchdog_deadline_ns = deadline_ns;
   atomic_store_explicit(&g_watchdog_stop, false, memory_order_relaxed);
+  atomic_store_explicit(&g_watchdog_ready, false, memory_order_relaxed);
   atomic_store_explicit(&g_time_expired, false, memory_order_relaxed);
   atomic_store_explicit(&g_oom_triggered, false, memory_order_relaxed);
   atomic_store_explicit(&g_watchdog_oom_id, 0u, memory_order_relaxed);
   if (pthread_create(&g_watchdog_thread, NULL, watchdog_loop, NULL) == 0) {
     g_watchdog_active = true;
+    struct timespec tiny = {0, 100000L}; /* 0.1 ms */
+    while (!atomic_load_explicit(&g_watchdog_ready, memory_order_acquire)) {
+      nanosleep(&tiny, NULL);
+    }
   }
 }
 
@@ -1543,6 +1609,7 @@ static void stop_watchdog(void) {
   if (!g_watchdog_active) return;
   atomic_store_explicit(&g_watchdog_stop, true, memory_order_relaxed);
   pthread_join(g_watchdog_thread, NULL);
+  atomic_store_explicit(&g_watchdog_ready, false, memory_order_release);
   g_watchdog_active = false;
 }
 
@@ -2053,8 +2120,30 @@ static int verify_single_leak_in_child(const uint8_t *data, size_t size, uint64_
     return -1;
   }
 
+  extern char **environ;
+  char **env_snap = environ;
+  size_t env_count = 0;
+  if (env_snap) {
+    while (env_snap[env_count]) ++env_count;
+  }
+  char **child_env = (char **)malloc((env_count + 2u) * sizeof(char *));
+  if (!child_env) {
+    cleanup_lsan_probe_dir(tmpdir);
+    return -1;
+  }
+  {
+    size_t j = 0;
+    for (size_t i = 0; i < env_count && env_snap[i]; ++i) {
+      if (strncmp(env_snap[i], "TF_LSAN_IN_PROBE=", 17u) == 0) continue;
+      child_env[j++] = env_snap[i];
+    }
+    child_env[j++] = (char *)"TF_LSAN_IN_PROBE=1";
+    child_env[j] = NULL;
+  }
+
   pid_t pid = fork();
   if (pid < 0) {
+    free(child_env);
     cleanup_lsan_probe_dir(tmpdir);
     return -1;
   }
@@ -2077,9 +2166,10 @@ static int verify_single_leak_in_child(const uint8_t *data, size_t size, uint64_
       in_path,
       NULL
     };
-    execv(exe_path, argv);
+    execve(exe_path, argv, child_env);
     _exit(127);
   }
+  free(child_env);
   int status = 0;
   bool reaped = false;
   bool killed = false;
@@ -2154,6 +2244,21 @@ static bool save_isolated_leak_candidate(const uint8_t *cur_data, size_t cur_siz
     for (size_t i = g_lsan_cand_count; i > 0; --i) {
       if (g_interrupted || monotonic_ns() >= deadline_ns) break;
       const lsan_cand *c = &g_lsan_cands[i - 1u];
+      int v = verify_single_leak_in_child(c->data, c->len, deadline_ns);
+      if (v == 1) {
+        found_data = c->data;
+        found_len = c->len;
+        found_from_seed = c->from_seed;
+        break;
+      } else if (v < 0 && out_probe_failures) {
+        ++(*out_probe_failures);
+      }
+    }
+  }
+  if (!found_data) {
+    for (size_t i = g_lsan_fallback_count; i > 0; --i) {
+      if (g_interrupted || monotonic_ns() >= deadline_ns) break;
+      const lsan_cand *c = &g_lsan_fallback_cands[i - 1u];
       int v = verify_single_leak_in_child(c->data, c->len, deadline_ns);
       if (v == 1) {
         found_data = c->data;
@@ -2241,6 +2346,17 @@ static void write_final_stats_safe(void) {
 }
 
 static void handle_crash_signal(int sig) {
+  if (sig == SIGPIPE && (!pthread_equal(pthread_self(), g_main_thread) || !g_in_user_call)) {
+    /* SIGPIPE outside target execution on main thread (e.g., piped stderr closed by head):
+     * restore SIG_DFL and re-raise without reporting a false crash. */
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof dfl);
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    (void)sigaction(SIGPIPE, &dfl, NULL);
+    raise(SIGPIPE);
+    return;
+  }
   bool is_intr_alarm = (sig == SIGALRM) &&
                        (atomic_load_explicit(&g_interrupted, memory_order_acquire) != 0);
   bool is_oom = (sig == SIGALRM) && !is_intr_alarm &&
@@ -2287,7 +2403,9 @@ static void handle_crash_signal(int sig) {
   const char *kind = is_oom ? "oom" : ((sig == SIGALRM) ? "timeout" : "crash");
   int save_err = 0;
   char failed_path[512];
+  g_pending_artifact_sig = is_oom ? 0 : sig;
   bool saved = save_artifact_safe_ex(kind, &save_err, failed_path, sizeof failed_path);
+  g_pending_artifact_sig = 0;
   char msg[512];
   size_t p = 0;
   msg[0] = '\0';
@@ -2315,6 +2433,11 @@ static void handle_crash_signal(int sig) {
     append_str_checked(msg, &p, sizeof msg, ")\n");
     write_all_fd(STDERR_FILENO, msg, p);
     if (save_err != 0) report_artifact_save_error_safe(kind, failed_path, save_err);
+  }
+  if (g_shared_stats && !is_oom) {
+    int expected_sig = 0;
+    (void)atomic_compare_exchange_strong_explicit(&g_shared_stats->last_crash_sig, &expected_sig, sig,
+                                                  memory_order_release, memory_order_relaxed);
   }
   if (g_shared_stats && !g_shared_stats_flushed) {
     if (g_worker_slot >= 0 && g_worker_slot < 256) {
@@ -2366,7 +2489,14 @@ static void handle_asan_death(void) {
   alarm(0);
   int save_err = 0;
   char failed_path[512];
+  g_pending_artifact_sig = SIGABRT;
   bool saved = save_artifact_safe_ex("crash", &save_err, failed_path, sizeof failed_path);
+  g_pending_artifact_sig = 0;
+  if (g_shared_stats) {
+    int expected_sig = 0;
+    (void)atomic_compare_exchange_strong_explicit(&g_shared_stats->last_crash_sig, &expected_sig, SIGABRT,
+                                                  memory_order_release, memory_order_relaxed);
+  }
   char msg[512];
   size_t p = 0;
   msg[0] = '\0';
@@ -2447,9 +2577,9 @@ static void handle_target_atexit(void) {
 
 static bool g_atexit_registered = false;
 
-enum { TF_NUM_MANAGED_SIGS = 9 };
+enum { TF_NUM_MANAGED_SIGS = 10 };
 static const int g_managed_sigs[TF_NUM_MANAGED_SIGS] = {
-    SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGALRM, SIGINT, SIGTERM};
+    SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGALRM, SIGINT, SIGTERM, SIGPIPE};
 static struct sigaction g_prev_sigactions[TF_NUM_MANAGED_SIGS];
 static bool g_installed_sig[TF_NUM_MANAGED_SIGS];
 
@@ -2524,6 +2654,7 @@ static void teardown_altstack(void) {
 }
 
 static void install_signal_handlers(void) {
+  g_main_thread = pthread_self();
   if (!g_atexit_registered) {
     atexit(handle_target_atexit);
     g_atexit_registered = true;
@@ -2589,6 +2720,16 @@ static void install_signal_handlers(void) {
     install_managed_signal(i, &sa, has_sanitizer_cb);
   }
   install_managed_signal(6u, &sa, false); /* SIGALRM */
+  /* Install SIGPIPE handler only if currently SIG_DFL so SIG_IGN or custom handlers are preserved. */
+  {
+    struct sigaction old_pipe;
+    if (sigaction(SIGPIPE, NULL, &old_pipe) == 0 &&
+        !(old_pipe.sa_flags & SA_SIGINFO) && old_pipe.sa_handler == SIG_DFL) {
+      if (sigaction(SIGPIPE, &sa, &g_prev_sigactions[9u]) == 0) {
+        g_installed_sig[9u] = true;
+      }
+    }
+  }
 
   struct sigaction si;
   memset(&si, 0, sizeof si);
@@ -3786,7 +3927,11 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
     atomic_store_explicit(&g_in_target_alloc_track, true, memory_order_release);
   }
   uint64_t unit_start = g_track_unit_time ? monotonic_ns() : 0u;
+  g_in_user_call = 1;
+  atomic_signal_fence(memory_order_seq_cst);
   int ret = LLVMFuzzerTestOneInput(exact, size);
+  atomic_signal_fence(memory_order_seq_cst);
+  g_in_user_call = 0;
   if (g_track_unit_time) {
     uint64_t t_end = monotonic_ns();
     uint64_t unit_ns = (t_end >= unit_start) ? (t_end - unit_start) : 0u;
@@ -3889,7 +4034,11 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
       } else if (g_cfg.timeout_sec > 0) {
         alarm(g_cfg.timeout_sec);
       }
+      g_in_user_call = 1;
+      atomic_signal_fence(memory_order_seq_cst);
       (void)LLVMFuzzerTestOneInput(exact, size);
+      atomic_signal_fence(memory_order_seq_cst);
+      g_in_user_call = 0;
       if (g_watchdog_active) {
         atomic_store_explicit(&g_in_target_atomic, false, memory_order_relaxed);
       } else if (g_cfg.timeout_sec > 0 || atomic_load_explicit(&g_interrupted, memory_order_relaxed)) {
@@ -3928,16 +4077,34 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
             char failed_path[512];
             failed_path[0] = '\0';
             bool saved = false;
-            bool direct_attr = (g_lsan_skipped_since_clean == 0);
+            bool direct_attr = (g_lsan_skipped_since_clean == 0 &&
+                                g_lsan_fallback_count == 0 &&
+                                g_lsan_fallback_dropped == 0);
             size_t probe_failures = 0;
+            bool unverified_fallback = false;
             if (direct_attr) {
               saved = save_artifact_safe_ex("leak", &save_err, failed_path, sizeof failed_path);
             } else {
+              bool prev_seed_valid = (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256 &&
+                                      atomic_load_explicit(&g_shared_stats->active_seed_valid[g_worker_slot],
+                                                           memory_order_acquire) != 0u);
               saved = save_isolated_leak_candidate(data, size, &save_err, failed_path, sizeof failed_path,
                                                    &probe_failures);
+              if (!saved && save_err == 0 && g_lsan_skipped_since_clean == 0) {
+                /* No backoff inputs were skipped; preserve artifact for stateful/multi-run leaks when single-run probe cannot reproduce. */
+                if (prev_seed_valid && g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256) {
+                  atomic_store_explicit(&g_shared_stats->active_seed_valid[g_worker_slot], 1u, memory_order_release);
+                }
+                g_cur_input = data;
+                g_cur_size = size;
+                g_in_target = 1;
+                saved = save_artifact_safe_ex("leak", &save_err, failed_path, sizeof failed_path);
+                unverified_fallback = saved;
+              }
             }
-            fprintf(stderr, "TF_FUZZER: leak (execs=%" PRIu64 "%s%s%s)\n",
+            fprintf(stderr, "TF_FUZZER: leak (execs=%" PRIu64 "%s%s%s%s)\n",
                     g_execs, (confirmed_on_rerun && direct_attr) ? ", confirmed_on_rerun=1" : "",
+                    unverified_fallback ? ", unverified_attr=1" : "",
                     saved ? ", artifact=" : "", saved ? g_saved_artifact : "");
             if (!saved && save_err != 0) {
               fprintf(stderr, "TF_FUZZER: warning: failed to save leak artifact '%s' (errno=%d)\n",
@@ -3961,6 +4128,16 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
             _exit(TF_EXIT_CRASH);
           }
         } else {
+          /* Retain recent alloc-imbalanced inputs in the exit-time fallback ring in case
+           * per-input conservative LSan scanning missed a leak that exit-time LSan catches. */
+          for (size_t ci = 0; ci < g_lsan_cand_count; ++ci) {
+            push_lsan_fallback_candidate(g_lsan_cands[ci].data, g_lsan_cands[ci].len, g_lsan_cands[ci].from_seed);
+          }
+          bool cur_from_seed = (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256 &&
+                                atomic_load_explicit(&g_shared_stats->active_seed_valid[g_worker_slot],
+                                                     memory_order_acquire) != 0u);
+          push_lsan_fallback_candidate(data, size, cur_from_seed);
+          g_lsan_fallback_dropped += g_lsan_dropped_since_clean;
           clear_lsan_candidates();
           if (!is_replay && g_lsan_checks_done == TF_LSAN_MAX_PER_INPUT_CHECKS) {
             fprintf(stderr, "WARNING: reached per-input LSan check cap (%u); throttling per-input leak checks with exponential backoff\n",
@@ -4142,6 +4319,10 @@ static bool parse_args(int argc, char **argv) {
         g_cfg.artifact_prefix = val;
         g_cfg.artifact_prefix_set = true;
       } else if (klen == 19 && memcmp(key, "exact_artifact_path", 19) == 0) {
+        if (!val[0]) {
+          fprintf(stderr, "TF_FUZZER: invalid -exact_artifact_path: empty path\n");
+          return false;
+        }
         g_cfg.exact_artifact_path = val;
       } else if (klen == 17 && memcmp(key, "print_final_stats", 17) == 0) {
         if (!parse_bool_flag(val, &g_cfg.print_final_stats)) {
@@ -4199,8 +4380,16 @@ static bool parse_args(int argc, char **argv) {
         }
         g_cfg.fork_workers = (unsigned)fw;
       } else if (klen == 4 && memcmp(key, "dict", 4) == 0) {
+        if (!val[0]) {
+          fprintf(stderr, "TF_FUZZER: invalid -dict: empty path\n");
+          return false;
+        }
         g_cfg.dict_path = val;
       } else if (klen == 10 && memcmp(key, "tf_summary", 10) == 0) {
+        if (!val[0]) {
+          fprintf(stderr, "TF_FUZZER: invalid -tf_summary: empty path\n");
+          return false;
+        }
         g_cfg.summary_path = val;
       } else if (klen == 7 && memcmp(key, "version", 7) == 0) {
         if (!parse_bool_flag(val, &g_cfg.show_version)) {
@@ -4497,7 +4686,14 @@ static bool load_corpus_dir_fd(int dfd, uint64_t deadline_ns, unsigned depth, si
   struct dirent *de;
   while ((de = readdir(dp)) != NULL && !g_interrupted) {
     if (deadline_ns && monotonic_ns() >= deadline_ns) break;
-    if (de->d_name[0] == '.') continue;
+    if (de->d_name[0] == '.') {
+      if (strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0 &&
+          strncmp(de->d_name, ".tf.tmp.", 8u) != 0 &&
+          strncmp(de->d_name, ".tf-tmp-", 8u) != 0) {
+        ++(*skipped_nonreg);
+      }
+      continue;
+    }
     if (count == cap) {
       size_t ncap = cap ? cap * 2u : 64u;
       char **grown = realloc(names, ncap * sizeof *grown);
@@ -4605,7 +4801,7 @@ static bool load_corpus_dir(const char *dir, uint64_t deadline_ns) {
   size_t skipped_nonreg = 0;
   bool ok = load_corpus_dir_fd(dfd, deadline_ns, 0u, &skipped_nonreg);
   if (ok && skipped_nonreg > 0 && !g_is_child) {
-    fprintf(stderr, "WARNING: corpus '%s': skipped %zu symlink/non-regular/unreadable/too-deep entries\n",
+    fprintf(stderr, "WARNING: corpus '%s': skipped %zu symlink/non-regular/unreadable/too-deep/hidden entries\n",
             dir, skipped_nonreg);
   }
   return ok;
@@ -4693,7 +4889,14 @@ static bool collect_dir_items_fd(int dfd, const char *dir, uint64_t deadline_ns,
   struct dirent *de;
   while ((de = readdir(dp)) != NULL && !g_interrupted) {
     if (deadline_ns && monotonic_ns() >= deadline_ns) break;
-    if (de->d_name[0] == '.') continue;
+    if (de->d_name[0] == '.') {
+      if (strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0 &&
+          strncmp(de->d_name, ".tf.tmp.", 8u) != 0 &&
+          strncmp(de->d_name, ".tf-tmp-", 8u) != 0) {
+        ++(*skipped_nonreg);
+      }
+      continue;
+    }
     struct stat st;
     if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
       ++(*skipped_nonreg);
@@ -4759,7 +4962,7 @@ static bool collect_dir_items(const char *dir, uint64_t deadline_ns, merge_item 
   size_t skipped_nonreg = 0;
   bool ok = collect_dir_items_fd(dfd, dir, deadline_ns, 0u, items, len, cap, &skipped_nonreg);
   if (ok && skipped_nonreg > 0) {
-    fprintf(stderr, "WARNING: corpus '%s': skipped %zu symlink/non-regular/unreadable/too-deep entries\n",
+    fprintf(stderr, "WARNING: corpus '%s': skipped %zu symlink/non-regular/unreadable/too-deep/hidden entries\n",
             dir, skipped_nonreg);
   }
   return ok;
@@ -5019,6 +5222,7 @@ static int run_merge_mode(uint64_t deadline_ns) {
 
   update_rss_kb();
   g_crash_count = skipped_crashes;
+  g_new_units_added = merged;
   if (save_failed) {
     write_summary_safe("error", TF_EXIT_CONFIG, 0);
     return TF_EXIT_CONFIG;
@@ -5666,6 +5870,7 @@ static void cleanup_state(void) {
   g_splice_buf = NULL;
   g_splice_cap = 0;
   clear_lsan_candidates();
+  clear_lsan_fallback_candidates();
   free_guard_buffer();
   free(g_cfg.positionals);
 }
@@ -5854,6 +6059,9 @@ int main(int argc, char **argv) {
   }
   fprintf(stderr, "INFO: libtf_fuzzer %s seed=%" PRIu64 " counters=%zu max_len=%zu\n",
           TF_FUZZER_VERSION, g_cfg.seed, g_total_counters, info_max_len);
+  if (g_total_counters == 0 && !g_cfg.minimize_crash && !g_cfg.cleanse_crash) {
+    fprintf(stderr, "WARNING: no coverage counters registered (counters=0); compile target with -fsanitize=fuzzer or -fsanitize=fuzzer-no-link\n");
+  }
 
   uint64_t deadline_ns = 0;
   if (g_cfg.max_total_time) {
@@ -5919,7 +6127,9 @@ int main(int argc, char **argv) {
     atomic_store_explicit(&g_shared_stats->peak_worker_rss_kb, 0, memory_order_relaxed);
     atomic_store_explicit(&g_shared_stats->bad_seed_count, 0, memory_order_relaxed);
     atomic_store_explicit(&g_shared_stats->saw_leak, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_shared_stats->last_crash_sig, 0, memory_order_relaxed);
     atomic_store_explicit(&g_shared_stats->artifact_published, 0, memory_order_relaxed);
+    g_shared_stats->last_artifact_sig = 0;
     g_shared_stats->last_artifact[0] = '\0';
 
     pid_t pids[256];
@@ -6048,6 +6258,14 @@ int main(int argc, char **argv) {
           } else if (crashed) {
             ++crash_count;
             atomic_fetch_add_explicit(&g_shared_stats->total_crashes, 1u, memory_order_relaxed);
+            if (WIFSIGNALED(wstatus)) {
+              int wsig = WTERMSIG(wstatus);
+              int expected_sig = 0;
+              (void)atomic_compare_exchange_strong_explicit(&g_shared_stats->last_crash_sig, &expected_sig, wsig,
+                                                            memory_order_release, memory_order_relaxed);
+              fprintf(stderr, "TF_FUZZER: fork worker %u (pid=%ld) terminated by signal %d (no artifact saved by this worker)\n",
+                      i, (long)done, wsig);
+            }
             /* When timed and TF_MAX_RESPAWNS is not explicitly pinned, reset stall budget on coverage progress. */
             if (g_cfg.ignore_crashes && deadline_ns && !explicit_max_respawns && total_respawns < max_total_respawns) {
               uint64_t cur_ft = 0;
@@ -6150,14 +6368,20 @@ int main(int argc, char **argv) {
     } else if (outcome == TF_FORK_OUT_CRASH) {
       rc = TF_EXIT_CRASH;
       st_str = atomic_load_explicit(&g_shared_stats->saw_leak, memory_order_acquire) ? "leak" : "crash";
-      if (atomic_load_explicit(&g_shared_stats->artifact_published, memory_order_acquire) == 2u) {
+      bool pub = (atomic_load_explicit(&g_shared_stats->artifact_published, memory_order_acquire) == 2u);
+      if (pub) {
         size_t alen = bounded_strlen(g_shared_stats->last_artifact, sizeof g_saved_artifact - 1u);
         memcpy(g_saved_artifact, g_shared_stats->last_artifact, alen);
         g_saved_artifact[alen] = '\0';
       }
+      if (strcmp(st_str, "crash") == 0) {
+        sig_out = pub ? g_shared_stats->last_artifact_sig
+                      : atomic_load_explicit(&g_shared_stats->last_crash_sig, memory_order_acquire);
+      }
     } else if (outcome == TF_FORK_OUT_CRASH_LIMIT) {
       rc = TF_EXIT_CRASH;
       st_str = "crash_limit";
+      sig_out = atomic_load_explicit(&g_shared_stats->last_crash_sig, memory_order_acquire);
       fprintf(stderr,
               "TF_FUZZER: respawn limit reached (stalled=%" PRIu64 "/%" PRIu64 ", total=%" PRIu64 "; override with TF_MAX_RESPAWNS=N)\n",
               stalled_respawns, max_respawns, total_respawns);
@@ -6265,6 +6489,28 @@ worker_entry:
       rep_status = "leak";
       g_crash_count = 1;
       if (g_shared_stats) atomic_store_explicit(&g_shared_stats->saw_leak, 1u, memory_order_release);
+      if (g_saved_artifact[0] == '\0' && !g_replay_suppress_default_artifact &&
+          !getenv("TF_LSAN_IN_PROBE") &&
+          (g_lsan_cand_count > 0 || g_lsan_skipped_since_clean > 0 ||
+           g_lsan_fallback_count > 0 || g_lsan_fallback_dropped > 0)) {
+        int save_err = 0;
+        char failed_path[512];
+        failed_path[0] = '\0';
+        size_t probe_failures = 0;
+        bool saved = save_isolated_leak_candidate(NULL, 0, &save_err, failed_path, sizeof failed_path,
+                                                  &probe_failures);
+        fprintf(stderr, "TF_FUZZER: leak at exit (execs=%" PRIu64 "%s%s)\n",
+                g_execs, saved ? ", artifact=" : "", saved ? g_saved_artifact : "");
+        if (!saved && save_err != 0) {
+          fprintf(stderr, "TF_FUZZER: warning: failed to save leak artifact '%s' (errno=%d)\n",
+                  failed_path, save_err);
+        } else if (!saved) {
+          fprintf(stderr,
+                  "TF_FUZZER: warning: leak at exit could not be isolated to a single input (skipped=%zu, dropped=%zu, probe_failures=%zu)\n",
+                  g_lsan_skipped_since_clean + g_lsan_fallback_count,
+                  g_lsan_dropped_since_clean + g_lsan_fallback_dropped, probe_failures);
+        }
+      }
     }
     if (!write_summary_safe(rep_status, rc, rep_sig)) {
       fprintf(stderr, "TF_FUZZER: failed to write summary: %s\n", g_cfg.summary_path);
@@ -6445,7 +6691,7 @@ worker_entry:
 
   while (can_fuzz && !g_interrupted) {
     if (g_cfg.runs >= 0 && fuzz_runs >= (uint64_t)g_cfg.runs) break;
-    if (!g_cfg.use_value_profile_set && !g_cfg.use_value_profile && execs_since_edge >= 1024u) {
+    if (g_total_counters > 0 && !g_cfg.use_value_profile_set && !g_cfg.use_value_profile && execs_since_edge >= 1024u) {
       g_cfg.use_value_profile = true;
       if (g_shared_stats) {
         atomic_store_explicit(&g_shared_stats->vp_adaptive_enabled, 1u, memory_order_release);
@@ -6568,7 +6814,10 @@ worker_entry:
     status = "leak";
     g_crash_count = 1;
     if (g_shared_stats) atomic_store_explicit(&g_shared_stats->saw_leak, 1u, memory_order_release);
-    if (g_saved_artifact[0] == '\0' && (g_lsan_cand_count > 0 || g_lsan_skipped_since_clean > 0)) {
+    if (g_saved_artifact[0] == '\0' && !g_replay_suppress_default_artifact &&
+        !getenv("TF_LSAN_IN_PROBE") &&
+        (g_lsan_cand_count > 0 || g_lsan_skipped_since_clean > 0 ||
+         g_lsan_fallback_count > 0 || g_lsan_fallback_dropped > 0)) {
       int save_err = 0;
       char failed_path[512];
       failed_path[0] = '\0';
@@ -6583,7 +6832,8 @@ worker_entry:
       } else if (!saved) {
         fprintf(stderr,
                 "TF_FUZZER: warning: leak at exit could not be isolated to a single input (skipped=%zu, dropped=%zu, probe_failures=%zu)\n",
-                g_lsan_skipped_since_clean, g_lsan_dropped_since_clean, probe_failures);
+                g_lsan_skipped_since_clean + g_lsan_fallback_count,
+                g_lsan_dropped_since_clean + g_lsan_fallback_dropped, probe_failures);
       }
     }
   }
