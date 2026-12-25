@@ -991,4 +991,31 @@ grep -q "max_len=67108864" "$W/nest_merge.log" || { echo "FAIL merge INFO max_le
 "$W/arc_fuzz" -fork=2 -runs=20 "$W/nest_corp" >/dev/null 2>"$W/fork_nowarn.log"
 ! grep -q "produced 0 new coverage" "$W/fork_nowarn.log" || { echo "FAIL false 0-cov warning in -fork"; cat "$W/fork_nowarn.log"; exit 1; }
 
+# Fix Batch 7: -runs=N counts total executions including initial seeds (matching libFuzzer)
+mkdir -p "$W/runs_corp"
+printf 'hello' >"$W/runs_corp/s1"
+printf 'world' >"$W/runs_corp/s2"
+"$W/arc_fuzz" -runs=10 -print_final_stats=1 "$W/runs_corp" >/dev/null 2>"$W/runs10.log"
+grep -Eq "^stat::number_of_executed_units: 10$" "$W/runs10.log" || { echo "FAIL -runs=10 with 2 seeds did not total 10"; cat "$W/runs10.log"; exit 1; }
+"$W/arc_fuzz" -runs=0 -print_final_stats=1 "$W/runs_corp" >/dev/null 2>"$W/runs0.log"
+grep -Eq "^stat::number_of_executed_units: 2$" "$W/runs0.log" || { echo "FAIL -runs=0 with 2 seeds did not run 2"; cat "$W/runs0.log"; exit 1; }
+"$W/arc_fuzz" -runs=1 -print_final_stats=1 "$W/runs_corp" >/dev/null 2>"$W/runs1.log"
+grep -Eq "^stat::number_of_executed_units: 2$" "$W/runs1.log" || { echo "FAIL -runs=1 with 2 seeds did not run 2"; cat "$W/runs1.log"; exit 1; }
+
+# Fix Batch 7: single-file replay without -artifact_prefix/-exact_artifact_path must not drop ./crash-* in CWD
+mkdir -p "$W/clean_cwd" "$W/explicit_cwd"
+set +e
+(cd "$W/clean_cwd" && "$W/init_once" "$W/init_crash" >/dev/null 2>"$W/clean_replay.log")
+rc=$?
+set -e
+[ "$rc" -eq 77 ] || { echo "FAIL clean CWD replay rc=$rc"; cat "$W/clean_replay.log"; exit 1; }
+[ -z "$(/bin/ls -A "$W/clean_cwd")" ] || { echo "FAIL replay littered CWD with artifact"; /bin/ls -la "$W/clean_cwd"; exit 1; }
+! grep -q "failed to save" "$W/clean_replay.log" || { echo "FAIL false save warning on clean replay"; cat "$W/clean_replay.log"; exit 1; }
+set +e
+(cd "$W/explicit_cwd" && "$W/init_once" -artifact_prefix=./ "$W/init_crash" >/dev/null 2>"$W/explicit_replay.log")
+rc=$?
+set -e
+[ "$rc" -eq 77 ] || { echo "FAIL explicit prefix replay rc=$rc"; exit 1; }
+[ -n "$(/bin/ls -A "$W/explicit_cwd")" ] || { echo "FAIL explicit -artifact_prefix=./ did not save artifact"; exit 1; }
+
 echo "test_fuzzer_reliability.sh: ALL OK"

@@ -1874,10 +1874,13 @@ static bool write_and_publish_artifact_safe(const char *dst, const uint8_t *data
   }
 }
 
+static volatile sig_atomic_t g_replay_suppress_default_artifact = 0;
+
 static bool save_artifact_safe_ex(const char *kind, int *out_errno, char *out_path, size_t out_path_cap) {
   if (out_errno) *out_errno = 0;
   if (out_path && out_path_cap > 0) out_path[0] = '\0';
   if (!g_in_target || !g_cur_input) return false;
+  if (g_replay_suppress_default_artifact) return false;
   char path[4096];
   size_t p = 0;
   path[0] = '\0';
@@ -2175,7 +2178,8 @@ static void handle_stack_trace_alarm(int sig) {
 
 static void safe_print_sync_stack_trace(void) {
   if (!g_sanitizer_print_stack_trace) return;
-  /* Guard symbolizer against deadlock/fault with a 2s hard exit alarm and unblocked SIGALRM. */
+  /* Guard symbolizer against deadlock/fault with a hard exit alarm and unblocked SIGALRM.
+   * Keep -fork workers under the supervisor's 2s SIGTERM grace period; allow 5s on standalone macOS for atos. */
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = handle_stack_trace_alarm;
@@ -2185,7 +2189,11 @@ static void safe_print_sync_stack_trace(void) {
   sigemptyset(&unblk);
   sigaddset(&unblk, SIGALRM);
   (void)sigprocmask(SIG_UNBLOCK, &unblk, NULL);
-  alarm(2);
+#ifdef __APPLE__
+  alarm(g_shared_stats ? 1 : 5);
+#else
+  alarm(g_shared_stats ? 1 : 2);
+#endif
   g_sanitizer_print_stack_trace();
   alarm(0);
 }
@@ -6003,6 +6011,9 @@ int main(int argc, char **argv) {
 worker_entry:
 
   if (any_file && !any_dir) {
+    bool has_explicit_art = g_cfg.artifact_prefix_set ||
+                            (g_cfg.exact_artifact_path && g_cfg.exact_artifact_path[0]);
+    g_replay_suppress_default_artifact = has_explicit_art ? 0 : 1;
     uint64_t repeat = (g_cfg.runs > 0) ? (uint64_t)g_cfg.runs : 1u;
     start_watchdog(deadline_ns);
     bool timed_out = false;
@@ -6165,7 +6176,6 @@ worker_entry:
   }
 
   /* If corpus is empty and we are allowed to run, seed with a minimal unit (respecting bad_seed_hashes). */
-  bool started_empty_corpus = (g_corpus_len == 0);
   if (g_corpus_len == 0 && !g_interrupted && (!deadline_ns || monotonic_ns() < deadline_ns)) {
     uint8_t cand_seeds[3][1] = {{'\n'}, {'A'}, {'0'}};
     size_t cand_lens[3] = {g_cfg.only_ascii ? 1u : 0u, 1u, 1u};
@@ -6218,7 +6228,7 @@ worker_entry:
   bool can_fuzz = (g_corpus_len > 0) && !g_interrupted && (!deadline_ns || monotonic_ns() < deadline_ns);
   if (can_fuzz) start_watchdog(deadline_ns);
 
-  uint64_t fuzz_runs = started_empty_corpus ? g_execs : 0;
+  uint64_t fuzz_runs = g_execs;
   bool oom_hit = false;
 
   while (can_fuzz && !g_interrupted) {
