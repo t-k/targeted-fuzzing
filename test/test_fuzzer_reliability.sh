@@ -100,6 +100,14 @@ merged_file=$(/bin/ls -A "$W/m2_dest_def" | head -n 1)
   exit 1
 }
 
+# P2-2: Repeating the same merge adds no features.
+"$W/big_fuzz" -merge=1 "$W/m2_dest_def" "$W/m2_src" >/dev/null 2>"$W/m2_repeat.log"
+grep -Fq 'MERGE-OUTER: 0 new files with 0 new features added to ' "$W/m2_repeat.log" || {
+  echo "FAIL P2-2: expected zero new files and features on repeat merge"
+  cat "$W/m2_repeat.log"
+  exit 1
+}
+
 # Merge with explicit -max_len=1024: must skip 5000B file and NEVER write a truncated 1024B file
 mkdir -p "$W/m2_dest_exp"
 "$W/big_fuzz" -merge=1 -max_len=1024 "$W/m2_dest_exp" "$W/m2_src" >/dev/null 2>"$W/m2_merge_exp.log"
@@ -678,6 +686,65 @@ PY
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["status"] == "ok" and d["exit_code"] == 0, d
+PY
+
+  # P1-1: Real excess==1 leak after >32 cache-growing seeds, followed by another benign cache seed,
+  # must accurately isolate and save the leaking input (not the benign follower).
+  cat >"$W/leak_after_cap.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+static void *volatile cache[128];
+static int n_cache;
+static void *volatile sink;
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+  if (n && d[0] == 'C' && n_cache < 128) cache[n_cache++] = malloc(8);
+  if (n && d[0] == 'L') {
+    sink = malloc(100);
+    sink = 0;
+  }
+  return 0;
+}
+EOF
+  "$ROOT/bin/tf-cc" -std=c11 -O1 -g -fsanitize=fuzzer,address "$W/leak_after_cap.c" -o "$W/leak_after_cap"
+  mkdir -p "$W/cap_corp" "$W/cap_art"
+  for idx in $(seq -w 1 35); do printf 'C%s' "$idx" >"$W/cap_corp/a_$idx"; done
+  printf 'Lxxxx' >"$W/cap_corp/b_leak"
+  printf 'C98' >"$W/cap_corp/c_benign_after1"
+  printf 'C99' >"$W/cap_corp/c_benign_after2"
+  set +e
+  "$W/leak_after_cap" -runs=0 -artifact_prefix="$W/cap_art/" -tf_summary="$W/cap_summary.json" "$W/cap_corp" >/dev/null 2>"$W/cap.log"
+  rc=$?
+  set -e
+  [ "$rc" -eq 77 ] || { echo "FAIL P1-1 leak after cap rc=$rc"; cat "$W/cap.log"; exit 1; }
+  grep -q "TF_FUZZER: leak (execs=" "$W/cap.log" || { echo "FAIL P1-1 expected mid-run backoff detection"; cat "$W/cap.log"; exit 1; }
+  python3 - "$W/cap_summary.json" <<'PY'
+import json, os, sys
+d = json.load(open(sys.argv[1]))
+assert d["status"] == "leak" and d["exit_code"] == 77, d
+p = d["artifact_path"]
+assert p and os.path.isfile(p), d
+assert open(p, "rb").read() == b"Lxxxx", open(p, "rb").read()
+PY
+
+  # Oversized (>64KiB) leaking input skipped during backoff must NOT misattribute leak to next benign seed.
+  mkdir -p "$W/big_corp" "$W/big_art"
+  for idx in $(seq -w 1 32); do printf 'C%s' "$idx" >"$W/big_corp/a_$idx"; done
+  python3 -c "open('$W/big_corp/b_big_leak','wb').write(b'L' + b'x'*70000)"
+  printf 'C99' >"$W/big_corp/c_benign_after"
+  set +e
+  "$W/leak_after_cap" -runs=0 -artifact_prefix="$W/big_art/" -tf_summary="$W/big_summary.json" "$W/big_corp" >/dev/null 2>"$W/big.log"
+  rc=$?
+  set -e
+  [ "$rc" -eq 77 ] || { echo "FAIL oversized backoff leak rc=$rc"; cat "$W/big.log"; exit 1; }
+  grep -q "could not be isolated" "$W/big.log" || { echo "FAIL oversized backoff missing isolation warning"; cat "$W/big.log"; exit 1; }
+  grep -q "dropped=1" "$W/big.log" || { echo "FAIL oversized backoff missing dropped=1"; cat "$W/big.log"; exit 1; }
+  python3 - "$W/big_summary.json" <<'PY'
+import json, os, sys
+d = json.load(open(sys.argv[1]))
+assert d["status"] == "leak" and d["exit_code"] == 77, d
+p = d.get("artifact_path", "")
+assert not p or open(p, "rb").read() != b"C99", f"misattributed benign input: {p}"
 PY
 fi
 
