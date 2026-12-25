@@ -592,6 +592,7 @@ EOF
   rc=$?
   set -e
   [ "$rc" -eq 77 ] || { echo "FAIL V3-6 Linux LSan leak detection: expected rc=77, got $rc"; cat "$W/v3_leak.log"; exit 1; }
+  grep -q 'TF_FUZZER: leak (.*confirmed_on_rerun=1' "$W/v3_leak.log" || { echo "FAIL missing rerun confirmation"; cat "$W/v3_leak.log"; exit 1; }
   python3 - "$W/v3_leak.json" <<'PY'
 import json, os, sys
 d = json.load(open(sys.argv[1]))
@@ -605,5 +606,134 @@ d = json.load(open(sys.argv[1]))
 assert d["status"] == "ok" and d["exit_code"] == 0, d
 PY
 fi
+
+# File replay and compatibility hints
+cat >"$W/repeat.c" <<'EOF'
+#include <stdint.h>
+#include <stdlib.h>
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  static unsigned calls;
+  (void)data;
+  (void)size;
+  if (++calls == 3) abort();
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -O1 -g -fsanitize=fuzzer "$W/repeat.c" -o "$W/repeat"
+printf x >"$W/unit"
+"$W/repeat" "$W/unit" 2>"$W/once.log" || { echo "FAIL default replay"; cat "$W/once.log"; exit 1; }
+rc=0
+"$W/repeat" -runs=5 -artifact_prefix="$W/" "$W/unit" 2>"$W/repeat.log" || rc=$?
+[ "$rc" -eq 77 ] || { echo "FAIL repeated replay rc=$rc"; cat "$W/repeat.log"; exit 1; }
+for n in 0 5; do
+  expected=$n
+  if [ "$n" = 0 ]; then expected=1; fi
+  "$W/simple_ok" -runs="$n" -print_final_stats=1 "$W/unit" 2>"$W/count.log" || { echo "FAIL replay runs=$n"; cat "$W/count.log"; exit 1; }
+  grep -Fxq "stat::number_of_executed_units: $expected" "$W/count.log" || { echo "FAIL expected $expected units"; cat "$W/count.log"; exit 1; }
+done
+printf y >"$W/unit2"
+"$W/simple_ok" -runs=3 -print_final_stats=1 "$W/unit" "$W/unit2" 2>"$W/multi.log" || { echo "FAIL multi-file replay"; cat "$W/multi.log"; exit 1; }
+grep -Fxq 'stat::number_of_executed_units: 6' "$W/multi.log" || { echo "FAIL expected six units"; cat "$W/multi.log"; exit 1; }
+"$W/merge_slow" -max_total_time=1 -runs=2 -print_final_stats=1 "$W/s1t_src/02_slow" "$W/unit" 2>"$W/early.log" || { echo "FAIL timed replay"; cat "$W/early.log"; exit 1; }
+grep -Fxq 'TF_FUZZER: warning: replay stopped early due to -max_total_time' "$W/early.log" || { echo "FAIL missing deadline warning"; cat "$W/early.log"; exit 1; }
+grep -Fxq 'stat::number_of_executed_units: 1' "$W/early.log" || { echo "FAIL deadline count"; cat "$W/early.log"; exit 1; }
+[ "$(grep -c '^Executed ' "$W/early.log")" -eq 1 ] || { echo "FAIL deadline reporting"; cat "$W/early.log"; exit 1; }
+for opt in len_control reduce_inputs reload verbosity entropic close_fd_mask; do
+  rc=0
+  hint='(hint: not needed by libtf_fuzzer; omit this flag)'
+  if [ "$opt" = close_fd_mask ]; then hint='(hint: unsupported; redirect stdout/stderr in your shell instead)'; fi
+  "$W/simple_ok" "-$opt=1" 2>"$W/hint.log" || rc=$?
+  [ "$rc" -eq 2 ] || { echo "FAIL $opt rc=$rc"; cat "$W/hint.log"; exit 1; }
+  grep -Fq "$hint" "$W/hint.log" || { echo "FAIL $opt hint"; cat "$W/hint.log"; exit 1; }
+done
+
+# Keep pointer comparisons live (explicit uintptr_t + data..data+size) across ASan and non-ASan builds.
+cat >"$W/pointers.c" <<'EOF'
+#include <stdint.h>
+#include <stdlib.h>
+static volatile uintptr_t vptr;
+static volatile unsigned sink;
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  uint8_t *p = malloc(65);
+  vptr = (uintptr_t)p;
+  if (vptr != 0 && vptr < (uintptr_t)(p + size)) sink += (size > 0 && data[0] == 42);
+  uintptr_t dlo = (uintptr_t)data;
+  uintptr_t dhi = (uintptr_t)(data + size);
+  vptr = dlo;
+  if (vptr < dhi) sink += (data[0] == 7);
+  vptr = (uintptr_t)&p;
+  if (vptr != 0 && size > 8) sink += (data[8] == 17);
+  vptr = 0;
+  free(p);
+  return 0;
+}
+EOF
+for mode in noasan asan; do
+  if [ "$mode" = asan ]; then
+    "$ROOT/bin/tf-cc" -O1 -g -fsanitize=fuzzer,address,undefined "$W/pointers.c" -o "$W/pointers_$mode"
+  else
+    "$ROOT/bin/tf-cc" -O1 -g -fsanitize=fuzzer "$W/pointers.c" -o "$W/pointers_$mode"
+  fi
+  for vp in 0 1; do
+    for trial in a b; do
+      dir="$W/vp-$mode-$vp-$trial"
+      mkdir "$dir"
+      "$W/pointers_$mode" -use_value_profile="$vp" -seed=42 -runs=2000 -max_len=64 "$dir" 2>"$dir.log" || { echo "FAIL pointers $mode vp=$vp"; cat "$dir.log"; exit 1; }
+      grep -E '^DONE .*execs: 2000 ' "$dir.log" >"$dir.done" || { echo "FAIL pointers DONE $mode vp=$vp"; cat "$dir.log"; exit 1; }
+      awk '{print $3, $5}' "$dir.done" >"$dir.stats"
+      [ -n "$(/bin/ls -A "$dir")" ] || { echo "FAIL pointers empty corpus $mode vp=$vp"; cat "$dir.log"; exit 1; }
+    done
+    diff -r "$W/vp-$mode-$vp-a" "$W/vp-$mode-$vp-b" || { echo "FAIL pointers corpus mismatch $mode vp=$vp"; exit 1; }
+    cmp "$W/vp-$mode-$vp-a.stats" "$W/vp-$mode-$vp-b.stats" || { echo "FAIL pointers stats mismatch $mode vp=$vp"; exit 1; }
+  done
+done
+
+# Non-pointer 32-bit/64-bit switch constants and 64-bit integer constants must NOT be filtered out, and errno must be preserved.
+cat >"$W/nonptr_cmp.c" <<'EOF'
+#include <errno.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (size >= 4) {
+    uint32_t v32 = 0;
+    memcpy(&v32, data, 4);
+    errno = EAGAIN;
+    volatile uint64_t neg1 = UINT64_C(0xffffffffffffffff);
+    if (neg1 == (uint64_t)v32) return 0;
+    if (errno != EAGAIN) _exit(88);
+    switch (v32) {
+      case 0x89504E47u:
+        if (size >= 12) {
+          uint64_t v64 = 0;
+          memcpy(&v64, data + 4, 8);
+          switch (v64) {
+            case UINT64_C(0x123456789a):
+              abort();
+            case UINT64_C(0x1122334455):
+            case UINT64_C(0x89504E47):
+            case UINT64_C(0xCAFEBABE):
+              return 0;
+            default:
+              break;
+          }
+        }
+        break;
+      case 0xCAFEBABEu:
+        return 0;
+      default:
+        break;
+    }
+  }
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -O1 -g -fsanitize=fuzzer,address,undefined "$W/nonptr_cmp.c" -o "$W/nonptr_cmp"
+mkdir -p "$W/nonptr_corp" "$W/nonptr_art"
+printf '0123456789ab' >"$W/nonptr_corp/seed"
+rc=0
+"$W/nonptr_cmp" -seed=7 -runs=50000 -max_len=16 -artifact_prefix="$W/nonptr_art/" "$W/nonptr_corp" 2>"$W/nonptr.log" || rc=$?
+[ "$rc" -eq 77 ] || { echo "FAIL nonptr 32-bit switch + 64-bit const filtered out (rc=$rc)"; cat "$W/nonptr.log"; exit 1; }
 
 echo "test_fuzzer_reliability.sh: ALL OK"

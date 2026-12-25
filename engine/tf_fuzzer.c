@@ -44,6 +44,10 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 
 enum {
   TF_MAX_REGIONS = 4096,
@@ -398,9 +402,273 @@ static void record_mem_cmp(uintptr_t pc, const void *p1, const void *p2, size_t 
   g_trace_cmps = true;
 }
 
+/* Address-dependent comparisons must not influence either VP or mutation. */
+enum {
+  PTR_MAP_LIMIT = 4096,
+  PTR_MAP_FALLBACK_PAD = 64 * 1024 * 1024,
+  PTR_NEG_CACHE_SIZE = 256,
+  PTR_REFRESH_BUDGET_MAX = 64
+};
+static struct ptr_range { uint64_t start, end; } g_ptr_map[PTR_MAP_LIMIT];
+static struct ptr_range g_ptr_tmp[PTR_MAP_LIMIT];
+static size_t g_ptr_count;
+static uint64_t g_ptr_map_min, g_ptr_map_max;
+static uint64_t g_ptr_guard_lo, g_ptr_guard_hi;
+static uint64_t g_ptr_neg_cache[PTR_NEG_CACHE_SIZE];
+static unsigned g_ptr_refresh_budget = PTR_REFRESH_BUDGET_MAX;
+static uint64_t g_ptr_last_refill_execs;
+static uint64_t g_asan_shadow_lo, g_asan_shadow_hi;
+static volatile uint64_t g_execs = 0;
+static _Atomic bool g_in_target_alloc_track = false;
+
+static void init_asan_shadow_bounds(void) {
+  typedef void (*asan_shadow_fn)(size_t *, size_t *);
+  void *sym = dlsym(RTLD_DEFAULT, "__asan_get_shadow_mapping");
+  if (!sym) return;
+  asan_shadow_fn fn;
+  memcpy(&fn, &sym, sizeof fn);
+  size_t scale = 0, offset = 0;
+  fn(&scale, &offset);
+  if (scale > 0 && scale < 32 && offset > 0) {
+    g_asan_shadow_lo = (uint64_t)offset;
+    uint64_t span = UINT64_C(1) << (48u - scale);
+    g_asan_shadow_hi = (UINT64_MAX - g_asan_shadow_lo < span) ? UINT64_MAX : (g_asan_shadow_lo + span);
+  }
+}
+
+#ifdef __linux__
+static bool parse_maps_line(const char *line, uint64_t *out_start, uint64_t *out_end, char out_perms[4]) {
+  const char *p = line;
+  uint64_t start = 0, end = 0;
+  size_t d1 = 0, d2 = 0;
+  while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F')) {
+    uint64_t nib = (*p <= '9') ? (uint64_t)(*p - '0')
+                 : (*p <= 'F') ? (uint64_t)(*p - 'A' + 10)
+                               : (uint64_t)(*p - 'a' + 10);
+    start = (start << 4) | nib;
+    ++p;
+    ++d1;
+  }
+  if (d1 == 0 || *p != '-') return false;
+  ++p;
+  while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F')) {
+    uint64_t nib = (*p <= '9') ? (uint64_t)(*p - '0')
+                 : (*p <= 'F') ? (uint64_t)(*p - 'A' + 10)
+                               : (uint64_t)(*p - 'a' + 10);
+    end = (end << 4) | nib;
+    ++p;
+    ++d2;
+  }
+  if (d2 == 0 || *p != ' ') return false;
+  ++p;
+  for (int i = 0; i < 4; ++i) {
+    if (!p[i] || p[i] == ' ' || p[i] == '\n') return false;
+    out_perms[i] = p[i];
+  }
+  *out_start = start;
+  *out_end = end;
+  return true;
+}
+#endif
+
+/* Both OS iterators return ranges in ascending address order. */
+static void append_ptr_range_to(struct ptr_range *arr, size_t *cnt, uint64_t start, uint64_t end) {
+  if (start >= end) return;
+  if (*cnt) {
+    struct ptr_range *last = &arr[*cnt - 1];
+    if (start <= last->end) {
+      if (end > last->end) last->end = end;
+      return;
+    }
+  }
+  if (*cnt < PTR_MAP_LIMIT) {
+    arr[(*cnt)++] = (struct ptr_range){start, end};
+  }
+}
+
+static bool ptr_map_contains(uint64_t v) {
+  if (!g_ptr_count || v < g_ptr_map_min || v >= g_ptr_map_max) return false;
+  size_t lo = 0, hi = g_ptr_count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (v < g_ptr_map[mid].start) hi = mid;
+    else if (v >= g_ptr_map[mid].end) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
+static bool ptr_map_overlaps(uint64_t lo_addr, uint64_t hi_addr) {
+  if (!g_ptr_count || hi_addr <= g_ptr_map_min || lo_addr >= g_ptr_map_max) return false;
+  size_t lo = 0, hi = g_ptr_count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (g_ptr_map[mid].end <= lo_addr) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < g_ptr_count && g_ptr_map[lo].start < hi_addr;
+}
+
+static void init_ptr_map_ranges(void) {
+  int saved_errno = errno;
+  size_t tmp_count = 0;
+#ifdef __linux__
+  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    char buf[4096];
+    char line[512];
+    size_t line_len = 0;
+    bool discard_line = false;
+    bool read_err = false;
+    for (;;) {
+      ssize_t n = read(fd, buf, sizeof buf);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        read_err = true;
+        break;
+      }
+      if (n == 0) break;
+      for (ssize_t i = 0; i < n; ++i) {
+        char ch = buf[i];
+        if (ch == '\n') {
+          if (!discard_line && line_len > 0) {
+            line[line_len] = '\0';
+            uint64_t start = 0, end = 0;
+            char perms[4];
+            if (parse_maps_line(line, &start, &end, perms)) {
+              if (!(perms[0] == '-' && perms[1] == '-' && perms[2] == '-') &&
+                  start < (UINT64_C(1) << 57) &&
+                  !(g_asan_shadow_lo && start >= g_asan_shadow_lo && end <= g_asan_shadow_hi &&
+                    (end - start) >= (UINT64_C(64) << 20))) {
+                append_ptr_range_to(g_ptr_tmp, &tmp_count, start, end);
+              }
+            }
+          }
+          line_len = 0;
+          discard_line = false;
+        } else if (!discard_line) {
+          if (line_len + 1u < sizeof line) {
+            line[line_len++] = ch;
+          } else {
+            /* Long pathname tail is irrelevant to the first two fields; keep prefix. */
+            discard_line = false;
+          }
+        }
+      }
+    }
+    if (!read_err && line_len > 0) {
+      line[line_len] = '\0';
+      uint64_t start = 0, end = 0;
+      char perms[4];
+      if (parse_maps_line(line, &start, &end, perms)) {
+        if (!(perms[0] == '-' && perms[1] == '-' && perms[2] == '-') &&
+            start < (UINT64_C(1) << 57) &&
+            !(g_asan_shadow_lo && start >= g_asan_shadow_lo && end <= g_asan_shadow_hi &&
+              (end - start) >= (UINT64_C(64) << 20))) {
+          append_ptr_range_to(g_ptr_tmp, &tmp_count, start, end);
+        }
+      }
+    }
+    if (read_err) tmp_count = 0;
+    close(fd);
+  }
+#elif defined(__APPLE__)
+  mach_vm_address_t addr = 0;
+  for (;;) {
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    kern_return_t rc = mach_vm_region(mach_task_self(), &addr, &size,
+        VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object);
+    if (MACH_PORT_VALID(object)) mach_port_deallocate(mach_task_self(), object);
+    if (rc == KERN_INVALID_ADDRESS) break;
+    if (rc != KERN_SUCCESS || !size || size > UINT64_MAX - addr) {
+      tmp_count = 0;
+      break;
+    }
+    if (info.protection != VM_PROT_NONE && addr >= UINT64_C(0x10000) &&
+        !(g_asan_shadow_lo && addr >= g_asan_shadow_lo && (addr + size) <= g_asan_shadow_hi &&
+          size >= (UINT64_C(64) << 20))) {
+      append_ptr_range_to(g_ptr_tmp, &tmp_count, addr, addr + size);
+    }
+    addr += size;
+  }
+#endif
+  if (!tmp_count && !g_ptr_count) {
+    uint64_t points[2] = {(uintptr_t)&tmp_count, (uintptr_t)&init_ptr_map_ranges};
+    if (points[1] < points[0]) {
+      uint64_t tmp = points[0];
+      points[0] = points[1];
+      points[1] = tmp;
+    }
+    for (size_t i = 0; i < 2; ++i) {
+      uint64_t v = points[i];
+      append_ptr_range_to(g_ptr_tmp, &tmp_count,
+                          v > PTR_MAP_FALLBACK_PAD ? v - PTR_MAP_FALLBACK_PAD : 0,
+                          v > UINT64_MAX - PTR_MAP_FALLBACK_PAD ? UINT64_MAX : v + PTR_MAP_FALLBACK_PAD);
+    }
+  }
+  if (tmp_count > 0) {
+    memcpy(g_ptr_map, g_ptr_tmp, tmp_count * sizeof g_ptr_map[0]);
+    g_ptr_count = tmp_count;
+    g_ptr_map_min = g_ptr_map[0].start;
+    g_ptr_map_max = g_ptr_map[g_ptr_count - 1].end;
+    /* Invalidate only negative-cache slots whose 64KiB block overlaps a mapped range. */
+    for (size_t i = 0; i < PTR_NEG_CACHE_SIZE; ++i) {
+      uint64_t blk = g_ptr_neg_cache[i];
+      if (blk != 0 && ptr_map_overlaps(blk << 16, (blk + 1u) << 16)) {
+        g_ptr_neg_cache[i] = 0;
+      }
+    }
+  }
+  errno = saved_errno;
+}
+
+static bool is_likely_mapped_pointer(uint64_t v) {
+  if (v < UINT64_C(0x10000) || v >= (UINT64_C(1) << 57)) return false;
+  if (g_ptr_guard_lo && v >= g_ptr_guard_lo && v < g_ptr_guard_hi) return true;
+  if (ptr_map_contains(v)) return true;
+  /* Periodically refill refresh budget and expire negative cache based on deterministic exec count. */
+  if (g_execs >= g_ptr_last_refill_execs + 256u) {
+    uint64_t ticks = (g_execs - g_ptr_last_refill_execs) / 256u;
+    g_ptr_last_refill_execs += ticks * 256u;
+    memset(g_ptr_neg_cache, 0, sizeof g_ptr_neg_cache);
+    if (ticks >= PTR_REFRESH_BUDGET_MAX || g_ptr_refresh_budget + (unsigned)ticks >= PTR_REFRESH_BUDGET_MAX) {
+      g_ptr_refresh_budget = PTR_REFRESH_BUDGET_MAX;
+    } else {
+      g_ptr_refresh_budget += (unsigned)ticks;
+    }
+  }
+  uint64_t blk = v >> 16;
+  size_t slot = (size_t)((blk * UINT64_C(0x9e3779b97f4a7c15)) >> 56);
+  if (g_ptr_neg_cache[slot] == blk) return false;
+  if (g_ptr_refresh_budget == 0) return false;
+  {
+    bool prev_trace = g_trace_cmps;
+    bool prev_vp = g_vp_enabled;
+    g_trace_cmps = false;
+    g_vp_enabled = false;
+    --g_ptr_refresh_budget;
+    init_ptr_map_ranges();
+    g_vp_enabled = prev_vp;
+    g_trace_cmps = prev_trace;
+    if (ptr_map_contains(v)) return true;
+  }
+  g_ptr_neg_cache[slot] = blk;
+  return false;
+}
+
 /* Single-threaded fuzz target assumption: CmpTrace ring is updated without locks. */
-static void record_cmp(uintptr_t pc, uint64_t a, uint64_t b, uint8_t width) {
+static void record_cmp_ex(uintptr_t pc, uint64_t a, uint64_t b, uint8_t width, bool b_is_const) {
   if (!g_trace_cmps || a == b) return;
+  if (width == 8) {
+    if (b_is_const) {
+      if (is_likely_mapped_pointer(a)) return;
+    } else {
+      if (is_likely_mapped_pointer(a) || is_likely_mapped_pointer(b)) return;
+    }
+  }
   if (g_vp_enabled) {
     g_trace_cmps = false;
     uint64_t diff = a ^ b;
@@ -413,6 +681,10 @@ static void record_cmp(uintptr_t pc, uint64_t a, uint64_t b, uint8_t width) {
   g_cmp_ring[g_cmp_head].width = width;
   g_cmp_head = (g_cmp_head + 1u) % TF_CMP_RING;
   if (g_cmp_count < TF_CMP_RING) ++g_cmp_count;
+}
+
+static void record_cmp(uintptr_t pc, uint64_t a, uint64_t b, uint8_t width) {
+  record_cmp_ex(pc, a, b, width, false);
 }
 
 typedef struct {
@@ -536,27 +808,29 @@ void __sanitizer_cov_trace_const_cmp4(uint32_t Arg1, uint32_t Arg2) {
   record_cmp((uintptr_t)__builtin_return_address(0), Arg2, Arg1, 4);
 }
 void __sanitizer_cov_trace_const_cmp8(uint64_t Arg1, uint64_t Arg2) {
-  record_cmp((uintptr_t)__builtin_return_address(0), Arg2, Arg1, 8);
+  record_cmp_ex((uintptr_t)__builtin_return_address(0), Arg2, Arg1, 8, true);
 }
 
 void __sanitizer_cov_trace_switch(uint64_t Val, uint64_t *Cases) {
   if (!g_trace_cmps || !Cases) return;
-  g_trace_cmps = false;
-  uintptr_t pc = (uintptr_t)__builtin_return_address(0);
-  uintptr_t rel_pc = g_vp_enabled ? vp_normalize_pc(pc) : 0;
   uint64_t n = Cases[0];
   uint64_t bits = Cases[1];
   uint8_t w = (bits <= 8) ? 1 : (bits <= 16) ? 2 : (bits <= 32) ? 4 : 8;
+  if (w == 8 && is_likely_mapped_pointer(Val)) return;
+  g_trace_cmps = false;
+  uintptr_t pc = (uintptr_t)__builtin_return_address(0);
+  uintptr_t rel_pc = g_vp_enabled ? vp_normalize_pc(pc) : 0;
   uint64_t limit = n < 16 ? n : 16;
   for (uint64_t i = 0; i < limit; ++i) {
-    if (Val == Cases[2 + i]) continue;
+    uint64_t c = Cases[2 + i];
+    if (Val == c) continue;
     if (g_vp_enabled) {
-      uint64_t diff = Val ^ Cases[2 + i];
+      uint64_t diff = Val ^ c;
       uint32_t match_bits = (uint32_t)(64 - __builtin_popcountll(diff));
       vp_mark_norm(rel_pc + (uintptr_t)i, match_bits);
     }
     g_cmp_ring[g_cmp_head].a = Val;
-    g_cmp_ring[g_cmp_head].b = Cases[2 + i];
+    g_cmp_ring[g_cmp_head].b = c;
     g_cmp_ring[g_cmp_head].width = w;
     g_cmp_head = (g_cmp_head + 1u) % TF_CMP_RING;
     if (g_cmp_count < TF_CMP_RING) ++g_cmp_count;
@@ -915,7 +1189,6 @@ static lsan_check_fn g_lsan_check = NULL;
 static lsan_void_fn g_lsan_disable = NULL;
 static sanitizer_stack_fn g_sanitizer_print_stack_trace = NULL;
 static bool g_lsan_hooks_installed = false;
-static _Atomic bool g_in_target_alloc_track = false;
 static _Atomic uint64_t g_target_allocs = 0;
 static _Atomic uint64_t g_target_frees = 0;
 
@@ -992,6 +1265,8 @@ static void init_guard_buffer(size_t max_len) {
   g_guard_map_len = total;
   g_guard_data_bytes = data_bytes;
   g_guard_end = g_guard_map + data_bytes;
+  g_ptr_guard_lo = (uint64_t)(uintptr_t)g_guard_map;
+  g_ptr_guard_hi = g_ptr_guard_lo + (uint64_t)total;
 }
 
 static void free_guard_buffer(void);
@@ -1000,6 +1275,7 @@ static void ensure_guard_buffer(size_t needed) {
   if (!g_asan_present && needed > g_guard_data_bytes) {
     free_guard_buffer();
     init_guard_buffer(needed);
+    init_ptr_map_ranges();
   }
 }
 
@@ -1010,6 +1286,8 @@ static void free_guard_buffer(void) {
     g_guard_map_len = 0;
     g_guard_data_bytes = 0;
     g_guard_end = NULL;
+    g_ptr_guard_lo = 0;
+    g_ptr_guard_hi = 0;
   }
 }
 static volatile sig_atomic_t g_in_target = 0;
@@ -1021,7 +1299,6 @@ static volatile sig_atomic_t g_intr_alarm_armed = 0;
 static volatile sig_atomic_t g_crash_handled = 0;
 static uint64_t g_start_ns = 0;
 static uint64_t g_init_ns = 0;
-static volatile uint64_t g_execs = 0;
 static volatile uint64_t g_crash_count = 0;
 static _Atomic uint64_t g_cached_rss_kb = 0;
 static char g_saved_artifact[4096];
@@ -3088,6 +3365,7 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
 
   if (track_allocs && allocs_now > frees_now && g_lsan_checks_done < TF_LSAN_MAX_PER_INPUT_CHECKS) {
     /* Re-run once (under full timeout/SIGINT watchdog) to filter one-time lazy global caches. */
+    bool confirmed_on_rerun = false;
     bool should_check = !clamp_to_max_len; /* always check immediately in single-file replay */
     if (!should_check) {
       atomic_store_explicit(&g_target_allocs, 0u, memory_order_relaxed);
@@ -3110,7 +3388,10 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
       clear_counters();
       uint64_t a2 = atomic_load_explicit(&g_target_allocs, memory_order_relaxed);
       uint64_t f2 = atomic_load_explicit(&g_target_frees, memory_order_relaxed);
-      if (a2 > f2) should_check = true;
+      if (a2 > f2) {
+        confirmed_on_rerun = true;
+        should_check = true;
+      }
     }
     if (should_check) {
       ++g_lsan_checks_done;
@@ -3121,8 +3402,9 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
           int save_err = 0;
           char failed_path[512];
           bool saved = save_artifact_safe_ex("leak", &save_err, failed_path, sizeof failed_path);
-          fprintf(stderr, "TF_FUZZER: leak (execs=%" PRIu64 "%s%s)\n",
-                  g_execs, saved ? ", artifact=" : "", saved ? g_saved_artifact : "");
+          fprintf(stderr, "TF_FUZZER: leak (execs=%" PRIu64 "%s%s%s)\n",
+                  g_execs, confirmed_on_rerun ? ", confirmed_on_rerun=1" : "",
+                  saved ? ", artifact=" : "", saved ? g_saved_artifact : "");
           if (!saved && save_err != 0) {
             fprintf(stderr, "TF_FUZZER: warning: failed to save leak artifact '%s' (errno=%d)\n",
                     failed_path, save_err);
@@ -3369,6 +3651,19 @@ static bool parse_args(int argc, char **argv) {
             (klen == 7 && memcmp(key, "workers", 7) == 0)) {
           fprintf(stderr, "TF_FUZZER: unsupported option: %s (hint: use -fork=N for parallel fuzzing)\n", arg);
         } else {
+          if (klen == sizeof "close_fd_mask" - 1 && !memcmp(key, "close_fd_mask", klen)) {
+            fprintf(stderr, "TF_FUZZER: unsupported option: %s (hint: unsupported; redirect stdout/stderr in your shell instead)\n", arg);
+            return false;
+          }
+          static const char *const optional[] = {
+            "len_control", "reduce_inputs", "reload", "verbosity", "entropic"
+          };
+          for (size_t j = 0; j < sizeof optional / sizeof optional[0]; ++j) {
+            if (klen == strlen(optional[j]) && !memcmp(key, optional[j], klen)) {
+              fprintf(stderr, "TF_FUZZER: unsupported option: %s (hint: not needed by libtf_fuzzer; omit this flag)\n", arg);
+              return false;
+            }
+          }
           fprintf(stderr, "TF_FUZZER: unsupported option: %s (run with -help=1)\n", arg);
         }
         return false;
@@ -4416,6 +4711,11 @@ static void cleanup_state(void) {
 }
 
 #ifndef TF_FUZZER_NO_MAIN
+static bool replay_time_expired(uint64_t deadline_ns) {
+  return atomic_load_explicit(&g_time_expired, memory_order_relaxed) ||
+         (deadline_ns && monotonic_ns() >= deadline_ns);
+}
+
 /* Exported sentinel verified by bin/tf-cc post-link check to detect silent user main() overrides. */
 __attribute__((noinline, used)) void __tf_fuzzer_engine_present(void) {}
 
@@ -4511,6 +4811,8 @@ int main(int argc, char **argv) {
     return TF_EXIT_CONFIG;
   }
   init_guard_buffer(g_cfg.max_len);
+  init_asan_shadow_bounds();
+  init_ptr_map_ranges();
 
   install_signal_handlers();
 
@@ -4823,9 +5125,14 @@ int main(int argc, char **argv) {
 worker_entry:
 
   if (any_file && !any_dir) {
-    /* Replay mode: execute each file once at full length without silent truncation */
+    uint64_t repeat = (g_cfg.runs > 0) ? (uint64_t)g_cfg.runs : 1u;
     start_watchdog(deadline_ns);
+    bool timed_out = false;
     for (size_t i = 0; i < g_cfg.num_positionals && !g_interrupted; ++i) {
+      if (replay_time_expired(deadline_ns)) {
+        timed_out = true;
+        break;
+      }
       uint8_t *data = NULL;
       size_t sz = 0;
       int action = 0;
@@ -4839,7 +5146,16 @@ worker_entry:
       ensure_guard_buffer(sz);
       uint64_t t0 = monotonic_ns();
       uint64_t gained = 0;
-      bool exec_ok = execute_one_ex(data, sz, false, true, false, &gained);
+      bool exec_ok = true;
+      uint64_t j = 0;
+      for (; j < repeat && !g_interrupted; ++j) {
+        if (replay_time_expired(deadline_ns)) {
+          timed_out = true;
+          break;
+        }
+        exec_ok = execute_one_ex(data, sz, false, true, false, &gained);
+        if (!exec_ok) break;
+      }
       uint64_t t1 = monotonic_ns();
       free(data);
       if (!exec_ok) {
@@ -4849,8 +5165,14 @@ worker_entry:
         cleanup_state();
         return TF_EXIT_CONFIG;
       }
-      fprintf(stderr, "Executed %s in %" PRIu64 " ms\n",
-              g_cfg.positionals[i], (t1 >= t0) ? ((t1 - t0) / UINT64_C(1000000)) : 0u);
+      if (j > 0) {
+        fprintf(stderr, "Executed %s in %" PRIu64 " ms\n",
+                g_cfg.positionals[i], (t1 >= t0) ? ((t1 - t0) / UINT64_C(1000000)) : 0u);
+      }
+      if (timed_out) break;
+    }
+    if (timed_out) {
+      fprintf(stderr, "TF_FUZZER: warning: replay stopped early due to -max_total_time\n");
     }
     stop_watchdog();
     update_rss_kb();
