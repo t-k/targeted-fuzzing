@@ -762,6 +762,41 @@ for mode in noasan asan; do
   done
 done
 
+# Varied >=4GiB 64-bit integer comparisons must not starve dynamic secondary-mmap pointer filtering under ASLR.
+cat >"$W/secondary_ptr.c" <<'EOF'
+#include <stdint.h>
+#include <stdlib.h>
+static volatile uintptr_t vp;
+static volatile uint64_t va, vb;
+static volatile uint64_t sink;
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  uint64_t d0 = size ? data[0] : 0;
+  for (uint64_t k = 1; k <= 300; ++k) {
+    va = (UINT64_C(0x2123) << 32) | (k << 20) | (d0 << 4);
+    vb = (UINT64_C(0x2123) << 32) | (k << 20) | 0x55u;
+    if (va == vb) sink++;
+  }
+  uint8_t *p = malloc(300000);
+  if (!p) return 0;
+  vp = (uintptr_t)p;
+  if (vp != 0 && vp < (uintptr_t)(p + size)) sink += (size && data[0] == 7);
+  free(p);
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -O1 -g -fsanitize=fuzzer,address,undefined "$W/secondary_ptr.c" -o "$W/secondary_ptr"
+for trial in a b c; do
+  dir="$W/secptr-$trial"
+  mkdir "$dir"
+  "$W/secondary_ptr" -use_value_profile=1 -seed=42 -runs=600 -max_len=32 "$dir" 2>"$dir.log" || { echo "FAIL secptr $trial"; cat "$dir.log"; exit 1; }
+  grep -E '^DONE .*execs: 600 ' "$dir.log" | awk '{print $3, $5}' >"$dir.stats"
+  [ -s "$dir.stats" ] || { echo "FAIL secptr stats $trial"; cat "$dir.log"; exit 1; }
+done
+cmp "$W/secptr-a.stats" "$W/secptr-b.stats" || { echo "FAIL secptr stats a vs b"; exit 1; }
+cmp "$W/secptr-a.stats" "$W/secptr-c.stats" || { echo "FAIL secptr stats a vs c"; exit 1; }
+diff -r "$W/secptr-a" "$W/secptr-b" || { echo "FAIL secptr corpus a vs b"; exit 1; }
+diff -r "$W/secptr-a" "$W/secptr-c" || { echo "FAIL secptr corpus a vs c"; exit 1; }
+
 # Non-pointer 32-bit/64-bit switch constants and 64-bit integer constants must NOT be filtered out, and errno must be preserved.
 cat >"$W/nonptr_cmp.c" <<'EOF'
 #include <errno.h>

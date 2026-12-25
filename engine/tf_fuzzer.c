@@ -47,6 +47,8 @@
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#elif defined(__linux__)
+#include <sys/uio.h>
 #endif
 
 enum {
@@ -409,23 +411,35 @@ static void record_mem_cmp(uintptr_t pc, const void *p1, const void *p2, size_t 
 /* Address-dependent comparisons must not influence either VP or mutation. */
 enum {
   PTR_MAP_LIMIT = 4096,
+  PTR_EXCL_LIMIT = 64,
   PTR_MAP_FALLBACK_PAD = 64 * 1024 * 1024,
-  PTR_NEG_CACHE_SIZE = 256,
-  PTR_REFRESH_BUDGET_MAX = 64
+  PTR_CACHE_SIZE = 512
 };
 static struct ptr_range { uint64_t start, end; } g_ptr_map[PTR_MAP_LIMIT];
 static struct ptr_range g_ptr_tmp[PTR_MAP_LIMIT];
+static struct ptr_range g_ptr_excl[PTR_EXCL_LIMIT];
 static size_t g_ptr_count;
+static size_t g_ptr_excl_count;
 static uint64_t g_ptr_map_min, g_ptr_map_max;
 static uint64_t g_ptr_guard_lo, g_ptr_guard_hi;
-static uint64_t g_ptr_neg_cache[PTR_NEG_CACHE_SIZE];
-static unsigned g_ptr_refresh_budget = PTR_REFRESH_BUDGET_MAX;
+static uint64_t g_ptr_pos_cache[PTR_CACHE_SIZE];
+static uint64_t g_ptr_neg_cache[PTR_CACHE_SIZE];
 static uint64_t g_ptr_last_refill_execs;
+static size_t g_ptr_page_size = 4096u;
+static unsigned g_ptr_page_shift = 12u;
 static uint64_t g_asan_shadow_lo, g_asan_shadow_hi;
 static volatile uint64_t g_execs = 0;
 static _Atomic bool g_in_target_alloc_track = false;
 
 static void init_asan_shadow_bounds(void) {
+  long pg = sysconf(_SC_PAGESIZE);
+  if (pg > 0 && ((size_t)pg & ((size_t)pg - 1u)) == 0) {
+    g_ptr_page_size = (size_t)pg;
+    unsigned sh = 0;
+    size_t t = g_ptr_page_size;
+    while (t > 1u) { t >>= 1; ++sh; }
+    g_ptr_page_shift = sh;
+  }
   typedef void (*asan_shadow_fn)(size_t *, size_t *);
   void *sym = dlsym(RTLD_DEFAULT, "__asan_get_shadow_mapping");
   if (!sym) return;
@@ -502,20 +516,32 @@ static bool ptr_map_contains(uint64_t v) {
   return false;
 }
 
-static bool ptr_map_overlaps(uint64_t lo_addr, uint64_t hi_addr) {
-  if (!g_ptr_count || hi_addr <= g_ptr_map_min || lo_addr >= g_ptr_map_max) return false;
-  size_t lo = 0, hi = g_ptr_count;
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2;
-    if (g_ptr_map[mid].end <= lo_addr) lo = mid + 1;
-    else hi = mid;
+static void append_ptr_excl(struct ptr_range *arr, size_t *cnt, uint64_t start, uint64_t end) {
+  if (start >= end) return;
+  if (*cnt) {
+    struct ptr_range *last = &arr[*cnt - 1];
+    if (start <= last->end) {
+      if (end > last->end) last->end = end;
+      return;
+    }
   }
-  return lo < g_ptr_count && g_ptr_map[lo].start < hi_addr;
+  if (*cnt < PTR_EXCL_LIMIT) {
+    arr[(*cnt)++] = (struct ptr_range){start, end};
+  }
+}
+
+static bool ptr_excl_contains(uint64_t v) {
+  for (size_t i = 0; i < g_ptr_excl_count; ++i) {
+    if (v >= g_ptr_excl[i].start && v < g_ptr_excl[i].end) return true;
+  }
+  return false;
 }
 
 static void init_ptr_map_ranges(void) {
   int saved_errno = errno;
   size_t tmp_count = 0;
+  struct ptr_range excl_tmp[PTR_EXCL_LIMIT];
+  size_t excl_count = 0;
 #ifdef __linux__
   int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
   if (fd >= 0) {
@@ -539,11 +565,13 @@ static void init_ptr_map_ranges(void) {
             line[line_len] = '\0';
             uint64_t start = 0, end = 0;
             char perms[4];
-            if (parse_maps_line(line, &start, &end, perms)) {
-              if (!(perms[0] == '-' && perms[1] == '-' && perms[2] == '-') &&
-                  start < (UINT64_C(1) << 57) &&
-                  !(g_asan_shadow_lo && start >= g_asan_shadow_lo && end <= g_asan_shadow_hi &&
-                    (end - start) >= (UINT64_C(64) << 20))) {
+            if (parse_maps_line(line, &start, &end, perms) && start < (UINT64_C(1) << 57)) {
+              bool is_none = (perms[0] == '-' && perms[1] == '-' && perms[2] == '-');
+              bool is_shadow = (g_asan_shadow_lo && start >= g_asan_shadow_lo && end <= g_asan_shadow_hi &&
+                                (end - start) >= (UINT64_C(64) << 20));
+              if (is_shadow) {
+                append_ptr_excl(excl_tmp, &excl_count, start, end);
+              } else if (!is_none) {
                 append_ptr_range_to(g_ptr_tmp, &tmp_count, start, end);
               }
             }
@@ -564,11 +592,13 @@ static void init_ptr_map_ranges(void) {
       line[line_len] = '\0';
       uint64_t start = 0, end = 0;
       char perms[4];
-      if (parse_maps_line(line, &start, &end, perms)) {
-        if (!(perms[0] == '-' && perms[1] == '-' && perms[2] == '-') &&
-            start < (UINT64_C(1) << 57) &&
-            !(g_asan_shadow_lo && start >= g_asan_shadow_lo && end <= g_asan_shadow_hi &&
-              (end - start) >= (UINT64_C(64) << 20))) {
+      if (parse_maps_line(line, &start, &end, perms) && start < (UINT64_C(1) << 57)) {
+        bool is_none = (perms[0] == '-' && perms[1] == '-' && perms[2] == '-');
+        bool is_shadow = (g_asan_shadow_lo && start >= g_asan_shadow_lo && end <= g_asan_shadow_hi &&
+                          (end - start) >= (UINT64_C(64) << 20));
+        if (is_shadow) {
+          append_ptr_excl(excl_tmp, &excl_count, start, end);
+        } else if (!is_none) {
           append_ptr_range_to(g_ptr_tmp, &tmp_count, start, end);
         }
       }
@@ -591,9 +621,11 @@ static void init_ptr_map_ranges(void) {
       tmp_count = 0;
       break;
     }
-    if (info.protection != VM_PROT_NONE && addr >= UINT64_C(0x10000) &&
-        !(g_asan_shadow_lo && addr >= g_asan_shadow_lo && (addr + size) <= g_asan_shadow_hi &&
-          size >= (UINT64_C(64) << 20))) {
+    bool is_shadow = (g_asan_shadow_lo && addr >= g_asan_shadow_lo && (addr + size) <= g_asan_shadow_hi &&
+                      size >= (UINT64_C(64) << 20));
+    if (is_shadow) {
+      append_ptr_excl(excl_tmp, &excl_count, addr, addr + size);
+    } else if (info.protection != VM_PROT_NONE && addr >= UINT64_C(0x10000)) {
       append_ptr_range_to(g_ptr_tmp, &tmp_count, addr, addr + size);
     }
     addr += size;
@@ -618,48 +650,80 @@ static void init_ptr_map_ranges(void) {
     g_ptr_count = tmp_count;
     g_ptr_map_min = g_ptr_map[0].start;
     g_ptr_map_max = g_ptr_map[g_ptr_count - 1].end;
-    /* Invalidate only negative-cache slots whose 64KiB block overlaps a mapped range. */
-    for (size_t i = 0; i < PTR_NEG_CACHE_SIZE; ++i) {
-      uint64_t blk = g_ptr_neg_cache[i];
-      if (blk != 0 && ptr_map_overlaps(blk << 16, (blk + 1u) << 16)) {
-        g_ptr_neg_cache[i] = 0;
-      }
+    if (excl_count > 0) {
+      memcpy(g_ptr_excl, excl_tmp, excl_count * sizeof g_ptr_excl[0]);
     }
+    g_ptr_excl_count = excl_count;
+    /* Clear dynamic caches on explicit map refresh (e.g. guard buffer resize). */
+    memset(g_ptr_pos_cache, 0, sizeof g_ptr_pos_cache);
+    memset(g_ptr_neg_cache, 0, sizeof g_ptr_neg_cache);
   }
   errno = saved_errno;
+}
+
+static bool probe_mapped_page_o1(uint64_t v) {
+  if (v > (uint64_t)UINTPTR_MAX) return false;
+  int saved_errno = errno;
+  bool prev_trace = g_trace_cmps;
+  g_trace_cmps = false;
+  bool mapped = false;
+#ifdef __linux__
+  unsigned char vec = 0;
+  uintptr_t page = (uintptr_t)(v & ~(uint64_t)(g_ptr_page_size - 1u));
+  if (mincore((void *)page, g_ptr_page_size, &vec) == 0) {
+    /* Distinguish readable mapped pages from PROT_NONE reservations without risking SIGSEGV. */
+    uint8_t byte_tmp = 0;
+    struct iovec liov = {&byte_tmp, 1u};
+    struct iovec riov = {(void *)page, 1u};
+    ssize_t nr = process_vm_readv(getpid(), &liov, 1u, &riov, 1u, 0u);
+    if (nr == 1) {
+      mapped = true;
+    } else if (errno != EFAULT) {
+      /* Fallback if process_vm_readv is blocked by seccomp/yama (EPERM/ENOSYS). */
+      mapped = true;
+    }
+  }
+#elif defined(__APPLE__)
+  mach_vm_address_t q = (mach_vm_address_t)v;
+  mach_vm_size_t sz = 0;
+  vm_region_basic_info_data_64_t info;
+  mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+  mach_port_t obj = MACH_PORT_NULL;
+  kern_return_t rc = mach_vm_region(mach_task_self(), &q, &sz,
+      VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj);
+  if (MACH_PORT_VALID(obj)) mach_port_deallocate(mach_task_self(), obj);
+  if (rc == KERN_SUCCESS && q <= (mach_vm_address_t)v && info.protection != VM_PROT_NONE) {
+    mapped = true;
+  }
+#else
+  (void)v;
+#endif
+  g_trace_cmps = prev_trace;
+  errno = saved_errno;
+  return mapped;
 }
 
 static bool is_likely_mapped_pointer(uint64_t v) {
   if (v < UINT64_C(0x10000) || v >= (UINT64_C(1) << 57)) return false;
   if (g_ptr_guard_lo && v >= g_ptr_guard_lo && v < g_ptr_guard_hi) return true;
   if (ptr_map_contains(v)) return true;
-  /* Periodically refill refresh budget and expire negative cache based on deterministic exec count. */
+  if (ptr_excl_contains(v)) return false;
+  /* Periodically expire OS-page-granular dynamic caches based on deterministic exec count. */
   if (g_execs >= g_ptr_last_refill_execs + 256u) {
     uint64_t ticks = (g_execs - g_ptr_last_refill_execs) / 256u;
     g_ptr_last_refill_execs += ticks * 256u;
+    memset(g_ptr_pos_cache, 0, sizeof g_ptr_pos_cache);
     memset(g_ptr_neg_cache, 0, sizeof g_ptr_neg_cache);
-    if (ticks >= PTR_REFRESH_BUDGET_MAX || g_ptr_refresh_budget + (unsigned)ticks >= PTR_REFRESH_BUDGET_MAX) {
-      g_ptr_refresh_budget = PTR_REFRESH_BUDGET_MAX;
-    } else {
-      g_ptr_refresh_budget += (unsigned)ticks;
-    }
   }
-  uint64_t blk = v >> 16;
-  size_t slot = (size_t)((blk * UINT64_C(0x9e3779b97f4a7c15)) >> 56);
-  if (g_ptr_neg_cache[slot] == blk) return false;
-  if (g_ptr_refresh_budget == 0) return false;
-  {
-    bool prev_trace = g_trace_cmps;
-    bool prev_vp = g_vp_enabled;
-    g_trace_cmps = false;
-    g_vp_enabled = false;
-    --g_ptr_refresh_budget;
-    init_ptr_map_ranges();
-    g_vp_enabled = prev_vp;
-    g_trace_cmps = prev_trace;
-    if (ptr_map_contains(v)) return true;
+  uint64_t pg_key = v >> g_ptr_page_shift;
+  size_t slot = (size_t)(((pg_key * UINT64_C(0x9e3779b97f4a7c15)) >> 55) & (PTR_CACHE_SIZE - 1u));
+  if (g_ptr_pos_cache[slot] == pg_key) return true;
+  if (g_ptr_neg_cache[slot] == pg_key) return false;
+  if (probe_mapped_page_o1(v)) {
+    g_ptr_pos_cache[slot] = pg_key;
+    return true;
   }
-  g_ptr_neg_cache[slot] = blk;
+  g_ptr_neg_cache[slot] = pg_key;
   return false;
 }
 
