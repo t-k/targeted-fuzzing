@@ -203,7 +203,7 @@ static void hex16_of_sha256(const uint8_t *data, size_t size, char out[17]) {
 
 /* ---------- Monotonic clock ---------- */
 
-#define TF_FUZZER_VERSION "0.3.0"
+#define TF_FUZZER_VERSION "0.4.0"
 
 static uint64_t monotonic_ns(void) {
   struct timespec ts;

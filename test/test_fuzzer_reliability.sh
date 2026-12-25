@@ -579,7 +579,8 @@ b = json.load(open(sys.argv[2]))
 assert a["execs"] == 100 and b["execs"] == 100, (a, b)
 assert a["features"] == b["features"], f"ASLR non-determinism: {a} vs {b}"
 PY
-"$W/simple_ok" -version=1 2>&1 | grep -q 'libtf_fuzzer 0.3.0' || { echo "FAIL V3-4 -version=1"; exit 1; }
+tf_ver=$(sed -n 's/^#define TF_FUZZER_VERSION "\([^"]*\)"/\1/p' "$ROOT/engine/tf_fuzzer.c" | head -n 1)
+"$W/simple_ok" -version=1 2>&1 | grep -Fq "libtf_fuzzer $tf_ver" || { echo "FAIL V3-4 -version=1 (expected $tf_ver)"; exit 1; }
 "$W/simple_ok" -h 2>&1 | grep -q 'TF_MAX_RESPAWNS' || { echo "FAIL V3-4 -h"; exit 1; }
 set +e
 "$W/simple_ok" -jobs=2 >/dev/null 2>"$W/v3_jobs.log"

@@ -5,6 +5,28 @@ All notable changes to `targeted-fuzzing` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-26
+
+### Added
+- **libFuzzer compatibility tuning flags & `-strict_flags=0|1`** (`engine/tf_fuzzer.c`): accepts 14 known harmless libFuzzer tuning flags (`-len_control`, `-reduce_inputs`, `-reload`, `-verbosity`, `-entropic`, `-close_fd_mask`, `-shuffle`, `-print_pcs`, `-print_coverage`, `-report_slow_units`, `-create_missing_dirs`, `-malloc_limit_mb`, etc.) with a coalesced single-line warning; pass `-strict_flags=1` (order-independent) to reject them and uninstrumented `counters=0` builds with exit code `2`.
+- **Adaptive Value Profile & sampled slow-unit energy penalty** (`engine/tf_fuzzer.c`): when `-use_value_profile` is unset, starts with VP off for fast edge exploration and auto-enables after 1,024 stalled runs (shared across `-fork` respawns); sampled 1/64 slow-unit timing penalizes inputs >= 5 ms up to 64x (disabled when `-seed=N` is pinned for determinism).
+- **Crash input hex & Base64 dump and `-fork` `SIGKILL` shm input recovery** (`engine/tf_fuzzer.c`): prints an async-signal-safe hex + Base64 dump for crashing inputs <= 256 B across signal, ASan, OOM, `exit()`, and LSan paths, and recovers the exact crashing input (<= 64 KiB) from seqlock-protected per-slot shared memory when a `-fork` worker is killed by `SIGKILL`/OOM killer.
+- **Crash artifact cap in `-ignore_crashes=1` (`TF_MAX_ARTIFACTS`)** (`engine/tf_fuzzer.c`): caps newly created distinct artifacts (default `100`, `0` unlimited; deduplicated repeats and failed writes never consume slots) with an atomic-once warning.
+- **Uninstrumented build diagnostics & one-shot nondeterminism warning** (`engine/tf_fuzzer.c`, `bin/tf-cc`): warns at link time in `tf-cc` and at startup when `counters=0` (and rejects under `-strict_flags=1`), and emits a one-shot diagnostic warning when `-seed=N` is pinned on a nondeterministic target.
+- **Structured crash minimization, LSan leak minimize/cleanse, and `SIGINT` partial save** (`engine/tf_fuzzer.c`, `tla/TfMinimize.tla`): adds bracket/quote/sliding-window structural reduction, supports LSan leaks in `-minimize_crash=1` and `-cleanse_crash=1` via non-blocking pipe tags, speeds up minimize/cleanse by 36x–53x via pre-init `symbolize=0` re-exec, and persists partial verified reductions on `SIGINT`.
+- **Richer `-tf_summary` JSON & log DX** (`engine/tf_fuzzer.c`): adds `"cov"`, `"average_exec_per_sec"`, `"new_units_added"`, and `"seed_str"` to summary JSON; prints `stat::new_units_added`, `stat::slowest_unit_time_sec`, and `stat::average_exec_per_sec` on all exit paths; adds `artifact=` to `FORK-DONE`, `REPLAY-OK`/`REPLAY-STOPPED` and `(replay)`/`(merge)` `max_len` tags, `seeds=`/`bytes=` to `INITED`, pre-banner `-merge=1` argument checks, `(interrupted)` on interrupted `MERGE-OUTER`, and sanitized per-reason corpus skip breakdowns.
+
+### Changed
+- **`-runs=N` counts initial seeds & replay suppresses default CWD artifacts** (`engine/tf_fuzzer.c`): `-runs=N` now counts total executions including initial seeds (and enforces total budget across `-fork -ignore_crashes=1` respawns), and single/multi-file replay no longer writes `./crash-*` into CWD unless `-artifact_prefix` or `-exact_artifact_path` is explicitly set. *Migration*: scripts relying on replay writing `./crash-*` into CWD should pass `-artifact_prefix=./`.
+- **Empty path flags rejected with exit code `2`** (`engine/tf_fuzzer.c`): `-tf_summary=`, `-exact_artifact_path=`, and `-dict=` now fail fast with exit code `2` instead of being silently ignored.
+- **Recursive TOCTOU-free corpus loading & dotfile skip warnings** (`engine/tf_fuzzer.c`): corpus loading, `-merge=1`, and auto-`max_len` scans traverse subdirectories via `openat(O_DIRECTORY|O_NOFOLLOW)` + `fdopendir` (depth cap 32) and report skipped hidden/symlink/non-regular/unreadable/too-deep entries (ignoring `.`, `..`, `.tf.tmp.*`, `.tf-tmp-*`).
+
+### Fixed
+- **ASLR `-seed=N` determinism without refresh-budget exhaustion** (`engine/tf_fuzzer.c`): filters ASLR pointers from 64-bit CMP/VP/I2S hooks using O(1) single-page OS virtual memory probes (`mincore`+`process_vm_readv` on Linux, `mach_vm_region` on macOS), 512-slot page caches, and an ASan shadow exclusion table.
+- **Reliable LSan leak attribution under watchdog & backoff** (`engine/tf_fuzzer.c`): isolates the watchdog thread from global malloc/free hooks via zero-TLS `pthread_equal` + startup synchronization, adds exponential LSan backoff (`TF_LSAN_BACKOFF_MAX=16`) with a 16-entry fallback candidate ring and clean-heap `execve` isolation (`TF_LSAN_IN_PROBE=1`), and fixes `MERGE-OUTER` delta `new features added` + `new_units_added`.
+- **`SIGPIPE` handling & `-fork` signal diagnostics** (`engine/tf_fuzzer.c`): catches `SIGPIPE` only when previously `SIG_DFL` and inside main-thread target execution (`g_in_user_call`), writes `status: "interrupted"` (`exit_code: 141`, `signal: 13`) for non-target `SIGPIPE` (e.g. piped to `head`), and atomically couples `last_artifact_sig` with `last_artifact` in `-fork` summaries.
+- **Atomic artifact publishing & static archive harness linking** (`engine/tf_fuzzer.c`, `bin/tf-cc`): publishes artifacts atomically via temp file + `link()` + `unlink()` (eliminating `errno=17` races in `-fork`), wraps Linux links in `-Wl,--start-group ... -Wl,--end-group` (and orders `$LIB` before `$@` on macOS) for static-archive `LLVMFuzzerTestOneInput` harnesses, and makes OOM log writes and `-exact_artifact_path` fallback warnings single-write async-signal-safe.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added

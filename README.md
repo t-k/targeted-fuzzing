@@ -16,7 +16,7 @@ Prebuilt archives (`linux-x86_64`, `darwin-arm64`) with SHA-256 checksums are pu
 curl -fsSL https://raw.githubusercontent.com/t-k/targeted-fuzzing/main/scripts/install.sh | sh
 ```
 
-By default this verifies `SHA256SUMS.txt` and installs `tf-cc`, `tf-cxx`, `libtf_fuzzer.a`, and `tf_fuzzer.h` into `~/.local` (override with `PREFIX=/usr/local` or pin a release with `VERSION=v0.3.0`). Make sure `~/.local/bin` is in your `PATH`.
+By default this verifies `SHA256SUMS.txt` and installs `tf-cc`, `tf-cxx`, `libtf_fuzzer.a`, and `tf_fuzzer.h` into `~/.local` (override with `PREFIX=/usr/local` or pin a release with `VERSION=v0.4.0`). Make sure `~/.local/bin` is in your `PATH`.
 
 Or download and extract a release tarball manually from [GitHub Releases](https://github.com/t-k/targeted-fuzzing/releases).
 
@@ -33,8 +33,11 @@ tf-cc -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
 tf-cxx -std=c++17 -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
   my_fuzz_target.cpp -o my_fuzz_target
 
-# OSS-Fuzz / GNU Make projects (avoid linking a standalone main() alongside libtf_fuzzer)
-make CC=tf-cc CXX=tf-cxx LIB_FUZZING_ENGINE=-fsanitize=fuzzer
+# OSS-Fuzz / GNU Make projects (pass -fsanitize=fuzzer-no-link in CFLAGS/CXXFLAGS so library objects are instrumented)
+make CC=tf-cc CXX=tf-cxx \
+  CFLAGS="-O1 -g -fsanitize=fuzzer-no-link,address,undefined" \
+  CXXFLAGS="-O1 -g -fsanitize=fuzzer-no-link,address,undefined" \
+  LIB_FUZZING_ENGINE=-fsanitize=fuzzer
 
 # CMake projects with standalone main option (e.g., fmt)
 CXX=tf-cxx cmake -DFMT_FUZZ=ON -DFMT_FUZZ_LINKMAIN=Off -DFMT_FUZZ_LDFLAGS=-fsanitize=fuzzer ..
@@ -76,14 +79,14 @@ tf-cc --pgs-cert=build/pgs.cert.json --pgs-strict -O3 -std=c11 \
 | `-exact_artifact_path=PATH` | Exact output path for crash/timeout/leak/oom artifact (never overwrites existing files; warns and falls back to `<prefix><kind>-<hash>`) |
 | `-only_ascii=0\|1` | Restrict generated inputs to printable ASCII |
 | `-use_value_profile=0\|1` | Enable Value Profile feedback (default adaptive: starts off for fast edge exploration and auto-enables after 1024 stalled runs; CMP/Mem-TORC AutoDict I2S is always active) |
-| `-strict_flags=0\|1` | Reject known harmless libFuzzer tuning flags (`-len_control`, `-reduce_inputs`, `-reload`, `-entropic`, `-close_fd_mask`, `-verbosity`, etc.) instead of ignoring them with a warning |
+| `-strict_flags=0\|1` | Reject known harmless libFuzzer tuning flags (`-len_control`, `-reduce_inputs`, `-reload`, `-entropic`, `-close_fd_mask`, `-verbosity`, etc.) and uninstrumented `counters=0` builds with exit code `2` instead of warning |
 | `-detect_leaks=0\|1` | Enable per-input LeakSanitizer checks when LSan is linked (default `1`) |
 | `-dict=PATH` | Load a libFuzzer-format dictionary file (strict line-numbered validation, dynamic capacity) |
 | `-merge=0\|1` | Merge source corpora into the first directory (recursively walks subdirectories without following symlinks) |
 | `-minimize_crash=0\|1` | Minimize a crashing or leaking input using isolated child runs (reads up to `64 MiB` by default, or explicit `-max_len`; saves partial verified progress on `SIGINT`) |
 | `-cleanse_crash=0\|1` | Neutralize irrelevant bytes in a crashing or leaking input (saves partial verified progress on `SIGINT`) |
 | `-fork=N` | Run `N` parallel workers sharing edge and Value Profile coverage via `mmap` |
-| `-ignore_crashes=0\|1` | Continue fuzzing after crashes (skips crashing seeds across restarts; env `TF_MAX_RESPAWNS`, default `1000`; in CI, inspect `crashes` in `-tf_summary` JSON since exit code is `0`) |
+| `-ignore_crashes=0\|1` | Continue fuzzing after crashes (skips crashing seeds across restarts; env `TF_MAX_RESPAWNS` default `1000`, `TF_MAX_ARTIFACTS` default `100` / `0` unlimited; in CI, inspect `crashes` in `-tf_summary` JSON since exit code is `0`) |
 | `-print_final_stats=0\|1` | Print aggregated final `stat::` lines on exit (including crash/timeout/OOM/leak and `-fork` modes) |
 | `-tf_summary=PATH` | Write structured JSON run summary (`O_EXCL`, preflight-checked at startup, or env `TF_SUMMARY_PATH`; includes `cov`, `average_exec_per_sec`, `new_units_added`, and string `seed_str`) |
 | `-version=1` / `--version` | Print `libtf_fuzzer` version and exit |
