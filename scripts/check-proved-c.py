@@ -67,19 +67,24 @@ def main() -> int:
             print(f"  - {m}", file=sys.stderr)
         return 1
 
-    # 2. Every function defined in engine/tf_policy.h must be listed in verify/verify-pal.sh.
-    if POLICY_HDR.is_file() and PAL_SCRIPT.is_file():
-        policy_src = POLICY_HDR.read_text(encoding="utf-8")
-        pal_src = PAL_SCRIPT.read_text(encoding="utf-8")
-        policy_fns = sorted(set(FUNC_DEF_RE.findall(policy_src)))
-        missing_pal = [fn for fn in policy_fns if fn not in pal_src]
-        if missing_pal:
-            print("ERROR: engine/tf_policy.h function(s) not registered in verify/verify-pal.sh:", file=sys.stderr)
-            for fn in missing_pal:
-                print(f"  - {fn}", file=sys.stderr)
-            return 1
-    else:
-        policy_fns = []
+    # 2. Every function defined in engine/tf_policy.h must be listed by exact token in verify/verify-pal.sh.
+    if not POLICY_HDR.is_file() or not PAL_SCRIPT.is_file():
+        print(f"ERROR: missing required PAL files ({POLICY_HDR} or {PAL_SCRIPT})", file=sys.stderr)
+        return 1
+    policy_src = POLICY_HDR.read_text(encoding="utf-8")
+    pal_src = PAL_SCRIPT.read_text(encoding="utf-8")
+    m = re.search(r"for\s+fn\s+in\s+(.*?);\s*do", pal_src, re.DOTALL)
+    if not m:
+        print(f"ERROR: could not parse 'for fn in ...; do' list in {PAL_SCRIPT}", file=sys.stderr)
+        return 1
+    pal_tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", m.group(1)))
+    policy_fns = sorted(set(FUNC_DEF_RE.findall(policy_src)))
+    missing_pal = [fn for fn in policy_fns if fn not in pal_tokens]
+    if missing_pal:
+        print("ERROR: engine/tf_policy.h function(s) not registered by exact name in verify/verify-pal.sh:", file=sys.stderr)
+        for fn in missing_pal:
+            print(f"  - {fn}", file=sys.stderr)
+        return 1
 
     # 3. Any header in engine/, runtime/, harness/ with inline function definitions (other than
     #    PAL-proved engine/tf_policy.h) must also be registered in verification/unproved-c.tsv.

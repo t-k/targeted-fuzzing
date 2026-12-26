@@ -278,6 +278,7 @@ static uint64_t g_total_edges = 0;
 static uint64_t g_last_rarity_score = 1;
 static uint64_t g_last_shared_gained = 0;
 static bool g_merge_cov_mode = false;
+static bool g_is_respawned_worker = false;
 enum { TF_SEED_RARE_MAX = 16 };
 static uint32_t g_last_rare_edges[TF_SEED_RARE_MAX];
 static uint8_t g_last_rare_count = 0;
@@ -2845,6 +2846,9 @@ static void handle_target_atexit(void) {
   print_crash_input_dump_safe(g_cur_input, g_cur_size);
   if (g_shared_stats) {
     if (g_worker_slot >= 0 && g_worker_slot < 256) {
+        atomic_store_explicit(&g_shared_stats->worker_handled_crash[g_worker_slot], 1u, memory_order_release);
+        atomic_store_explicit(&g_shared_stats->worker_in_target[g_worker_slot], 0u, memory_order_release);
+        atomic_store_explicit(&g_shared_stats->active_input_valid[g_worker_slot], 0u, memory_order_release);
         atomic_store_explicit(&g_shared_stats->worker_flushed[g_worker_slot], 1u, memory_order_release);
       }
       atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
@@ -2934,7 +2938,10 @@ static void teardown_altstack(void) {
 }
 
 static void install_signal_handlers(void) {
-  g_main_thread = pthread_self();
+  if (!atomic_load_explicit(&g_main_thread_set, memory_order_acquire)) {
+    g_main_thread = pthread_self();
+    atomic_store_explicit(&g_main_thread_set, true, memory_order_release);
+  }
   if (!g_atexit_registered) {
     atexit(handle_target_atexit);
     g_atexit_registered = true;
@@ -4450,15 +4457,19 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
       } else if (g_cfg.timeout_sec > 0) {
         alarm(g_cfg.timeout_sec);
       }
-      if (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256 && size <= 65536u) {
-        atomic_store_explicit(&g_shared_stats->active_input_valid[g_worker_slot], 1u, memory_order_release);
+      if (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256) {
+        atomic_store_explicit(&g_shared_stats->worker_in_target[g_worker_slot], 1u, memory_order_release);
+        if (size <= 65536u) {
+          atomic_store_explicit(&g_shared_stats->active_input_valid[g_worker_slot], 1u, memory_order_release);
+        }
       }
-      g_in_user_call = 1;
+      atomic_store_explicit(&g_in_user_call, 1, memory_order_release);
       atomic_signal_fence(memory_order_seq_cst);
       (void)LLVMFuzzerTestOneInput(exact, size);
       atomic_signal_fence(memory_order_seq_cst);
-      g_in_user_call = 0;
+      atomic_store_explicit(&g_in_user_call, 0, memory_order_release);
       if (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256) {
+        atomic_store_explicit(&g_shared_stats->worker_in_target[g_worker_slot], 0u, memory_order_release);
         atomic_store_explicit(&g_shared_stats->active_input_valid[g_worker_slot], 0u, memory_order_release);
       }
       if (g_watchdog_active) {
@@ -5286,6 +5297,10 @@ static bool load_corpus_dir_fd(int dfd, uint64_t deadline_ns, unsigned depth, co
           memcpy(g_shared_stats->active_seed_hash[g_worker_slot], sh, 16u);
           atomic_store_explicit(&g_shared_stats->active_seed_valid[g_worker_slot], 1u, memory_order_release);
         }
+        if (g_is_respawned_worker && g_cfg.runs > 0 && g_execs >= (uint64_t)g_cfg.runs) {
+          free(data);
+          break;
+        }
         uint64_t gained = 0;
         bool ok = execute_one(data, sz, true, &gained);
         if (track_seed) {
@@ -5661,7 +5676,11 @@ static bool run_merge_isolated(const merge_item *items, size_t len, uint8_t *kee
   size_t next_idx = 0;
   bool ok = true;
   while (next_idx < len && !g_interrupted) {
-    if (deadline_ns && monotonic_ns() >= deadline_ns) break;
+    if (deadline_ns && monotonic_ns() >= deadline_ns) {
+      if (out_timed_out) *out_timed_out = true;
+      if (out_unprocessed) *out_unprocessed = len - next_idx;
+      break;
+    }
     atomic_store_explicit(&hdr->cur_idx, next_idx, memory_order_release);
     atomic_store_explicit(&hdr->completed, 0u, memory_order_release);
     atomic_store_explicit(&hdr->infra_error, 0u, memory_order_release);
@@ -6023,11 +6042,15 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
   }
     g_lsan_probe_fd = lpipe[1];
     g_in_target = 1;
-    g_in_user_call = 1;
+    atomic_store_explicit(&g_in_user_call, 1, memory_order_release);
     (void)LLVMFuzzerTestOneInput(exact, size);
-    g_in_user_call = 0;
+    atomic_store_explicit(&g_in_user_call, 0, memory_order_release);
     g_in_target = 0;
     if (g_cfg.timeout_sec > 0) alarm(0);
+    {
+      char done_tag = 'D';
+      (void)write(lpipe[1], &done_tag, 1u);
+    }
     if (g_cfg.rss_limit_mb > 0 && update_rss_kb() > g_cfg.rss_limit_mb * 1024u) {
       char tag = 'O';
       (void)write(lpipe[1], &tag, 1u);
@@ -6094,7 +6117,24 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
   }
 
   if (killed_by_input_timeout) {
-    if (lpipe[0] >= 0) close(lpipe[0]);
+    bool target_finished = false;
+    if (lpipe[0] >= 0) {
+      char tags[8];
+      ssize_t rn;
+      do {
+        rn = read(lpipe[0], tags, sizeof tags);
+      } while (rn < 0 && errno == EINTR);
+      close(lpipe[0]);
+      for (ssize_t k = 0; k < rn; ++k) {
+        if (tags[k] == 'D') target_finished = true;
+      }
+    }
+    if (target_finished) {
+      /* Target already returned; timeout occurred during post-target LSan check, not a target hang. */
+      res.crashed = false;
+      res.infra_error = true;
+      return res;
+    }
     res.crashed = true;
     res.is_signal = true;
     res.code = SIGALRM;
@@ -6106,17 +6146,17 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
   bool saw_oom_tag = false;
   bool saw_exit0_tag = false;
   if (lpipe[0] >= 0) {
-    char tag = 0;
+    char tags[8];
     ssize_t rn;
     do {
-      rn = read(lpipe[0], &tag, 1u);
+      rn = read(lpipe[0], tags, sizeof tags);
     } while (rn < 0 && errno == EINTR);
     close(lpipe[0]);
-    if (rn == 1) {
-      if (tag == 'L') saw_leak_tag = true;
-      else if (tag == 'E') saw_lsan_err_tag = true;
-      else if (tag == 'O') saw_oom_tag = true;
-      else if (tag == 'X') saw_exit0_tag = true;
+    for (ssize_t k = 0; k < rn; ++k) {
+      if (tags[k] == 'L') saw_leak_tag = true;
+      else if (tags[k] == 'E') saw_lsan_err_tag = true;
+      else if (tags[k] == 'O') saw_oom_tag = true;
+      else if (tags[k] == 'X') saw_exit0_tag = true;
     }
   }
 
@@ -7083,36 +7123,6 @@ int main(int argc, char **argv) {
 
     struct timespec nap = {0, 2000000L}; /* 2 ms */
     while (active > 0) {
-      uint64_t now = monotonic_ns();
-      bool is_deadline_only = (!crash_stop && !respawn_exhausted && !infra_error && !g_interrupted &&
-                               deadline_ns && now >= deadline_ns);
-      bool want_stop = crash_stop || respawn_exhausted || infra_error || g_interrupted ||
-                       (deadline_ns && now >= deadline_ns);
-      if (want_stop) {
-        if (is_deadline_only) {
-          atomic_store_explicit(&g_shared_stats->deadline_stop, 1u, memory_order_release);
-        } else {
-          atomic_store_explicit(&g_shared_stats->deadline_stop, 0u, memory_order_release);
-        }
-        uint64_t grace_ns = is_deadline_only ? UINT64_C(5000000000) : UINT64_C(2000000000);
-        if (stop_sent_ns == 0) {
-          stop_sent_ns = now;
-          for (unsigned i = 0; i < nworkers; ++i) {
-            if (pids[i] > 0) {
-              stop_requested[i] = true;
-              kill(pids[i], SIGTERM);
-            }
-          }
-        } else if (now >= stop_sent_ns && (now - stop_sent_ns) >= grace_ns) {
-          /* Grace period elapsed: force-kill any hung workers so supervisor always terminates. */
-          for (unsigned i = 0; i < nworkers; ++i) {
-            if (pids[i] > 0) {
-              stop_requested[i] = true;
-              kill(pids[i], SIGKILL);
-            }
-          }
-        }
-      }
       bool reaped_any = false;
       for (unsigned i = 0; i < nworkers; ++i) {
         if (pids[i] <= 0) continue;
@@ -7134,7 +7144,10 @@ int main(int argc, char **argv) {
               atomic_load_explicit(&g_shared_stats->worker_handled_crash[i], memory_order_acquire) != 0u;
           bool in_target =
               atomic_load_explicit(&g_shared_stats->worker_in_target[i], memory_order_acquire) != 0u;
-          bool died_in_target = in_target && !clean && !handled_crash && !stop_requested[i];
+          bool stopped_by_sup_sig =
+              stop_requested[i] && WIFSIGNALED(wstatus) &&
+              (WTERMSIG(wstatus) == SIGTERM || WTERMSIG(wstatus) == SIGKILL);
+          bool died_in_target = in_target && !clean && !handled_crash && !stopped_by_sup_sig;
           bool config_err = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_CONFIG && !died_in_target;
           bool clean_intr = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_INTERRUPT && clean;
           bool explicit_crash = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_CRASH;
@@ -7210,7 +7223,9 @@ int main(int argc, char **argv) {
                 stalled_respawns = 0;
               }
             }
-            bool slot_runs_done = (orig_worker_runs >= 0 && slot_execs[i] >= (uint64_t)orig_worker_runs);
+            /* For -runs=0 (seeds-only), keep respawning while bad seeds remain so remaining seeds execute. */
+            bool slot_runs_done = (orig_worker_runs > 0 && slot_execs[i] >= (uint64_t)orig_worker_runs) ||
+                                  (orig_worker_runs == 0 && !was_bad_seed);
             bool cur_stop = crash_stop || respawn_exhausted || infra_error || g_interrupted || slot_runs_done ||
                             (deadline_ns && monotonic_ns() >= deadline_ns);
             uint64_t eff_respawns = (total_respawns >= max_total_respawns) ? max_respawns : stalled_respawns;
@@ -7237,6 +7252,7 @@ int main(int argc, char **argv) {
                 if (getppid() != sup_pid) _exit(TF_EXIT_INTERRUPT);
 #endif
                 g_is_child = 1;
+                g_is_respawned_worker = true;
                 g_worker_slot = (int)i;
                 g_saved_artifact[0] = '\0';
                 g_suppress_stack_trace = true;
@@ -7244,7 +7260,7 @@ int main(int argc, char **argv) {
                 g_cfg.ignore_crashes = false;
                 g_cfg.summary_path = NULL;
                 g_cfg.print_final_stats = false;
-                if (orig_worker_runs >= 0) {
+                if (orig_worker_runs > 0) {
                   uint64_t rem = (slot_execs[i] < (uint64_t)orig_worker_runs)
                                    ? ((uint64_t)orig_worker_runs - slot_execs[i])
                                    : 0u;
@@ -7268,6 +7284,37 @@ int main(int argc, char **argv) {
           pids[i] = -1;
           --active;
           infra_error = true;
+        }
+      }
+      if (active == 0) break;
+      uint64_t now = monotonic_ns();
+      bool is_deadline_only = (!crash_stop && !respawn_exhausted && !infra_error && !g_interrupted &&
+                               deadline_ns && now >= deadline_ns);
+      bool want_stop = crash_stop || respawn_exhausted || infra_error || g_interrupted ||
+                       (deadline_ns && now >= deadline_ns);
+      if (want_stop) {
+        if (is_deadline_only) {
+          atomic_store_explicit(&g_shared_stats->deadline_stop, 1u, memory_order_release);
+        } else {
+          atomic_store_explicit(&g_shared_stats->deadline_stop, 0u, memory_order_release);
+        }
+        uint64_t grace_ns = is_deadline_only ? UINT64_C(5000000000) : UINT64_C(2000000000);
+        if (stop_sent_ns == 0) {
+          stop_sent_ns = now;
+          for (unsigned i = 0; i < nworkers; ++i) {
+            if (pids[i] > 0) {
+              stop_requested[i] = true;
+              kill(pids[i], SIGTERM);
+            }
+          }
+        } else if (now >= stop_sent_ns && (now - stop_sent_ns) >= grace_ns) {
+          /* Grace period elapsed: force-kill any hung workers so supervisor always terminates. */
+          for (unsigned i = 0; i < nworkers; ++i) {
+            if (pids[i] > 0) {
+              stop_requested[i] = true;
+              kill(pids[i], SIGKILL);
+            }
+          }
         }
       }
       if (!reaped_any && active > 0) nanosleep(&nap, NULL);
@@ -7542,6 +7589,10 @@ worker_entry:
           }
           memcpy(g_shared_stats->active_seed_hash[g_worker_slot], sh, 16u);
           atomic_store_explicit(&g_shared_stats->active_seed_valid[g_worker_slot], 1u, memory_order_release);
+        }
+        if (g_is_respawned_worker && g_cfg.runs > 0 && g_execs >= (uint64_t)g_cfg.runs) {
+          free(data);
+          break;
         }
         uint64_t gained = 0;
         bool ok = execute_one(data, sz, true, &gained);

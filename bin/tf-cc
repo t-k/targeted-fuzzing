@@ -39,6 +39,7 @@ RSP_IDX=0
 LOCK_OWNED_DIR=""
 cleanup_on_exit() {
   if [ -n "$LOCK_OWNED_DIR" ]; then
+    rm -f "$LOCK_OWNED_DIR/pid" 2>/dev/null || true
     rmdir "$LOCK_OWNED_DIR" 2>/dev/null || true
   fi
   if [ -n "$TMP_RSP_DIR" ]; then
@@ -102,7 +103,22 @@ has_fuzzer = 0
 compile_only = 0
 is_shared = 0
 out = []
+takes_arg = {
+    "-Xlinker", "-o", "--output", "-I", "-isystem", "-iquote", "-idirafter",
+    "-L", "-l", "-D", "-U", "-include", "-imacros", "-MF", "-MT", "-MQ",
+    "-target", "-x", "-arch", "-isysroot", "-framework", "-F",
+    "--pgs-cert", "--pgs-key-file", "--pgs-stats",
+}
+skip_next = False
 for tok in toks:
+    if skip_next:
+        skip_next = False
+        out.append(tok)
+        continue
+    if tok in takes_arg:
+        skip_next = True
+        out.append(tok)
+        continue
     if tok in ("-c", "-S", "-E"):
         compile_only = 1
     elif tok in ("-shared", "-dynamiclib"):
@@ -234,9 +250,24 @@ if [ ! -f "$LIB" ] && [ -f "$ROOT/Makefile" ]; then
     if mkdir "$LOCK_DIR" 2>/dev/null; then
       lock_acquired=1
       LOCK_OWNED_DIR="$LOCK_DIR"
+      printf '%s\n' "$$" >"$LOCK_DIR/pid" 2>/dev/null || true
       break
     fi
     [ -f "$LIB" ] && break
+    # Reclaim stale lock if the owning process died (e.g. SIGKILL) after writing its PID.
+    if [ -f "$LOCK_DIR/pid" ]; then
+      owner_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+      case "$owner_pid" in
+        *[!0-9]*|"") ;;
+        *)
+          if ! kill -0 "$owner_pid" 2>/dev/null; then
+            rm -f "$LOCK_DIR/pid" 2>/dev/null || true
+            rmdir "$LOCK_DIR" 2>/dev/null || true
+            continue
+          fi
+          ;;
+      esac
+    fi
     sleep 0.1
     lock_tries=$((lock_tries + 1))
   done
@@ -244,6 +275,7 @@ if [ ! -f "$LIB" ] && [ -f "$ROOT/Makefile" ]; then
     if [ ! -f "$LIB" ]; then
       make -C "$ROOT" CC="$ENGINE_CC" engine >/dev/null
     fi
+    rm -f "$LOCK_DIR/pid" 2>/dev/null || true
     rmdir "$LOCK_DIR" 2>/dev/null || true
     LOCK_OWNED_DIR=""
   elif [ ! -f "$LIB" ]; then

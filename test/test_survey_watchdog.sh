@@ -9,9 +9,14 @@ trap 'rm -rf "$W"' EXIT
 # The target hooks are weak references; Apple's linker needs them named as allowed undefined.
 weak=""
 [ "$(uname)" = Darwin ] && weak="-Wl,-U,_tf_target_observe -Wl,-U,_tf_target_initialize"
-${CC:-/usr/bin/clang} $weak -D_GNU_SOURCE -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I"$ROOT/harness" -I"$ROOT/runtime" -I"$ROOT/runtime/generated" -I"$RT" \
-  "$ROOT/harness/tf_survey.c" "$ROOT/harness/tf_run.c" "$ROOT/test/hang_target.c" "$ROOT/runtime/tf_rt.c" \
-  "$ROOT/runtime/generated/TfInfect.c" "$RT/tmt_c_rt_core.c" -o "$W/survey"
+if [ "${TF_USE_MOCK_RT:-0}" != "1" ] && [ -f "$RT/tmt_c_rt_core.c" ]; then
+  ${CC:-/usr/bin/clang} $weak -D_GNU_SOURCE -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I"$ROOT/harness" -I"$ROOT/runtime" -I"$ROOT/runtime/generated" -I"$RT" \
+    "$ROOT/harness/tf_survey.c" "$ROOT/harness/tf_run.c" "$ROOT/test/hang_target.c" "$ROOT/runtime/tf_rt.c" \
+    "$ROOT/runtime/generated/TfInfect.c" "$RT/tmt_c_rt_core.c" -o "$W/survey"
+else
+  ${CC:-/usr/bin/clang} $weak -D_GNU_SOURCE -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I"$ROOT/harness" -I"$ROOT/runtime" -I"$ROOT/test/mock_tmt_rt" \
+    "$ROOT/harness/tf_survey.c" "$ROOT/harness/tf_run.c" "$ROOT/test/hang_target.c" "$ROOT/test/mock_tmt_rt/mock_survey_rt.c" -o "$W/survey"
+fi
 printf 'a' >"$W/s0"; printf 'hang' >"$W/s1"; printf 'b' >"$W/s2"
 printf '%s\n' "$W/s0" "$W/s1" "$W/s2" >"$W/seeds"
 printf '0000000000000001\t0\t1\t2\t0\tnot reached\n' >"$W/mutants.tsv"

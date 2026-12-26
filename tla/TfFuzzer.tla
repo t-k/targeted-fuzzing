@@ -69,17 +69,20 @@ LoadSeed(outcome, saveOk) ==
          /\ exitCode' = 77
          /\ UNCHANGED <<origSeedsIntact, corpusCount>>
 
+\* Empty corpus executes one fallback empty input (matches engine/tf_fuzzer.c).
 FinishEmptyLoad ==
     /\ phase = "loading"
     /\ InitSeeds = 0
-    /\ IF runs >= MaxRuns THEN
+    /\ runs' = runs + 1
+    /\ corpusCount' = 1
+    /\ IF runs + 1 >= MaxRuns THEN
          /\ phase' = "done_ok"
          /\ summaryStatus' = "ok"
          /\ exitCode' = 0
        ELSE
          /\ phase' = "fuzzing"
          /\ UNCHANGED <<summaryStatus, exitCode>>
-    /\ UNCHANGED <<origSeedsIntact, corpusCount, runs, artifactSaved>>
+    /\ UNCHANGED <<origSeedsIntact, artifactSaved>>
 
 \* New corpus files are published with O_EXCL (never overwriting existing seeds).
 FuzzStep(outcome, newCov, saveOk) ==
@@ -161,7 +164,7 @@ Next ==
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 
 OriginalSeedsIntact == origSeedsIntact = TRUE
-RunsBounded == runs <= (IF InitSeeds > MaxRuns THEN InitSeeds ELSE MaxRuns)
+RunsBounded == runs <= (IF InitSeeds = 0 THEN (IF MaxRuns < 1 THEN 1 ELSE MaxRuns) ELSE (IF InitSeeds > MaxRuns THEN InitSeeds ELSE MaxRuns))
 ArtifactOnlyOnFailure ==
     /\ artifactSaved \in 0..1
     /\ (artifactSaved = 1 => phase \in FailureTerminal)

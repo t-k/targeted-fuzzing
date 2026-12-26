@@ -72,9 +72,15 @@ def _reproduce(
             stderr=subprocess.PIPE,
             timeout=max(timeout_sec + 5, 10),
         )
-    except subprocess.TimeoutExpired:
-        # 外部タイムアウトは元もタイムアウトのときだけ再現とみなす
-        return expected_kind == "timeout", "timeout" if expected_kind == "timeout" else "none"
+    except subprocess.TimeoutExpired as exc:
+        # 外部タイムアウトは元もタイムアウトかつ期待診断（指定時）に一致するときだけ再現とみなす
+        if expected_kind != "timeout":
+            return False, "none"
+        stderr_raw = exc.stderr or b""
+        stderr_text = stderr_raw.decode("utf-8", errors="replace") if isinstance(stderr_raw, bytes) else str(stderr_raw)
+        if expected_re is not None and not expected_re.search(stderr_text):
+            return False, "timeout"
+        return True, "timeout"
 
     stderr_text = proc.stderr.decode("utf-8", errors="replace")
     if proc.returncode == 0:

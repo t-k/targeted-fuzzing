@@ -1527,15 +1527,38 @@ rc_bex2=$?
 set -e
 [ "$rc_bex2" -eq 77 ] || { echo "FAIL P1-2 >64KiB _exit(2) expected rc=77 got $rc_bex2"; cat "$W/big_ex2.log"; exit 1; }
 
-# P2-7: verify every row of test/fuzzer_reliability.tsv is loaded and checked against supported scenarios
+# P2-7 / P3-4: verify every row of test/fuzzer_reliability.tsv against known PICT domains & implemented scenarios
 python3 - "$ROOT/test/fuzzer_reliability.tsv" <<'PY'
 import csv, sys
 path = sys.argv[1]
+VALID = {
+    "Mode": {"replay", "merge", "fork_ignore", "fuzz"},
+    "Sanitizer": {"none", "asan", "ubsan"},
+    "InputKind": {"normal", "over_max_len", "crash_null", "crash_stack_overflow", "hang", "oom_spike"},
+    "MaxLenFlag": {"default", "explicit_small"},
+    "CorpusArg": {"no_dir", "with_dir"},
+}
 with open(path, "r", encoding="utf-8", newline="") as f:
-    rows = list(csv.DictReader(f, delimiter="\t"))
-assert len(rows) > 0, "empty fuzzer_reliability.tsv"
+    reader = csv.DictReader(f, delimiter="\t")
+    assert set(reader.fieldnames or []) == set(VALID.keys()), f"unexpected columns: {reader.fieldnames}"
+    rows = list(reader)
+assert len(rows) >= 60, f"expected >= 60 PICT rows, got {len(rows)}"
+seen = {k: set() for k in VALID}
 for i, row in enumerate(rows, start=2):
-    assert all(v is not None and v.strip() != "" for v in row.values()), f"row {i} has empty cell: {row}"
+    for col, allowed in VALID.items():
+        val = (row.get(col) or "").strip()
+        assert val in allowed, f"row {i}: unknown {col}={val!r}"
+        seen[col].add(val)
+for col, allowed in VALID.items():
+    assert seen[col] == allowed, f"missing domain values in {col}: {allowed - seen[col]}"
 PY
+
+# Astra-R2 P2-7: @rspfile with -Xlinker -S must NOT be misclassified as compile_only
+printf -- '-fsanitize=fuzzer\n-Xlinker\n-S\n' >"$W/xlinker.rsp"
+if [ "$(uname -s)" = "Darwin" ]; then
+  # macOS ld supports -S (strip debug symbols)
+  "$ROOT/bin/tf-cc" -O1 "@$W/xlinker.rsp" "$W/fork_share.c" -o "$W/xlinker_bin"
+  nm -P "$W/xlinker_bin" | grep -Eq '^_?__tf_fuzzer_engine_present[[:space:]]+[Tt]([[:space:]]|$)' || { echo "FAIL P2-7 -Xlinker -S in rsp broke linking"; exit 1; }
+fi
 
 echo "test_fuzzer_reliability.sh: ALL OK"

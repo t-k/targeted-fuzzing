@@ -55,10 +55,8 @@ jobs:
           sh test/test_fuzzer_advanced.sh
           sh test/test_fuzzer_reliability.sh
           sh test/test_history.sh
-          if [ -f build/eval/tmt-c/src/src/runtime/tmt_c_rt_core.c ]; then
-            sh test/test_survey_watchdog.sh
-            sh test/test_survey_timeout_cap.sh
-          fi
+          sh test/test_survey_watchdog.sh
+          sh test/test_survey_timeout_cap.sh
           if command -v timeout >/dev/null 2>&1; then
             sh test/test_survey_retry.sh
           fi

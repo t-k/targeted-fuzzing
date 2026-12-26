@@ -572,6 +572,7 @@ def _run_target_slice(
     env["TF_OP"] = t.op
     env["TF_PARAM"] = t.param
     env["TF_ORIG_ONLY"] = "0"
+    env["TF_MUT_ONLY"] = "0"
     env.update(env_flags)
 
     with tempfile.TemporaryDirectory(prefix="tf-camp-") as td:
@@ -745,10 +746,14 @@ def _run_target_slice(
                     t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
                     return False
 
-                env_orig = dict(env, TF_ORIG_ONLY="1")
+                env_orig = dict(env, TF_ORIG_ONLY="1", TF_MUT_ONLY="0")
                 orig_summary_name = "repro_orig.json"
                 orig_summary = work / orig_summary_name
-                repro_timeout = max(1, min(engine_timeout, int(max(1.0, rem_orig - 1.0))))
+                repro_timeout = engine_timeout
+                if exp_status == "timeout" and rem_orig < float(repro_timeout) + 0.25:
+                    t.notes.append("repro_orig_budget_exhausted")
+                    t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
+                    return False
                 try:
                     p_orig = subprocess.run(
                         [
@@ -801,10 +806,14 @@ def _run_target_slice(
 
                 mut_summary_name = "repro_mut.json"
                 mut_summary = work / mut_summary_name
-                mut_repro_timeout = max(1, min(engine_timeout, int(max(1.0, rem_mut - 1.0))))
+                mut_repro_timeout = engine_timeout
+                if exp_status == "timeout" and rem_mut < float(mut_repro_timeout) + 0.25:
+                    t.notes.append("repro_mut_budget_exhausted")
+                    t.status = _merge_target_status(t.status, STATUS_INCONCLUSIVE)
+                    return False
                 # For timeout kills, run mutant standalone (TF_MUT_ONLY=1) under the exact same
                 # per-input timeout as TF_ORIG_ONLY=1 so paired (orig + mut) overhead cannot false-trigger.
-                env_mut = dict(env, TF_MUT_ONLY="1") if exp_status == "timeout" else env
+                env_mut = dict(env, TF_ORIG_ONLY="0", TF_MUT_ONLY="1") if exp_status == "timeout" else dict(env, TF_ORIG_ONLY="0", TF_MUT_ONLY="0")
                 try:
                     p_mut = subprocess.run(
                         [
