@@ -38,7 +38,7 @@
 
 static uint32_t g_site, g_rule, g_op;
 static uint64_t g_param;
-static bool g_i2s, g_orig_only, g_prop;
+static bool g_i2s, g_orig_only, g_mut_only, g_prop;
 static uint64_t g_runs, g_reached, g_infected, g_prop_div_events, g_prop_trunc_events, g_prop_checked;
 static uint32_t g_best_prop_div;
 static int g_best = -1; /* best closeness to the infection set seen at the site (0..64, 64: infects) */
@@ -69,6 +69,7 @@ int LLVMFuzzerInitialize(int *argc, char ***argv) {
   g_param = env_u64("TF_PARAM", 0, 16);
   g_i2s = env_u64("TF_I2S", 0, 10) == 1;
   g_orig_only = env_u64("TF_ORIG_ONLY", 0, 10) == 1;
+  g_mut_only = env_u64("TF_MUT_ONLY", 0, 10) == 1;
   g_prop = env_u64("TF_PROP", 0, 10) == 1;
   tf_bandit_init(&g_bandit);
   tf_history_open(getenv("TF_HISTORY_DIR"));
@@ -84,6 +85,14 @@ int LLVMFuzzerInitialize(int *argc, char ***argv) {
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  if (g_mut_only && !g_orig_only) {
+    /* Mutant-only timing/timeout verification mode (no paired original execution). */
+    tf_rt_set_mutant(g_site, g_rule, g_op, g_param);
+    tf_rt_begin_run();
+    (void)tf_run_digest(data, size);
+    g_runs++;
+    return 0;
+  }
   if (g_prop && !g_orig_only) {
     tf_rt_begin_prop_orig(g_site);
   } else {

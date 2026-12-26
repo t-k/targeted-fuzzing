@@ -8,7 +8,7 @@ W=$(mktemp -d "${TMPDIR:-/tmp}/tf-tcap.XXXXXX")
 trap 'rm -rf "$W"' EXIT
 weak=""
 [ "$(uname)" = Darwin ] && weak="-Wl,-U,_tf_target_observe -Wl,-U,_tf_target_initialize"
-${CC:-/usr/bin/clang} $weak -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I"$ROOT/harness" -I"$ROOT/runtime" -I"$ROOT/runtime/generated" -I"$RT" \
+${CC:-/usr/bin/clang} $weak -D_GNU_SOURCE -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I"$ROOT/harness" -I"$ROOT/runtime" -I"$ROOT/runtime/generated" -I"$RT" \
   "$ROOT/harness/tf_survey.c" "$ROOT/harness/tf_run.c" "$ROOT/test/hang_target.c" "$ROOT/runtime/tf_rt.c" \
   "$ROOT/runtime/generated/TfInfect.c" "$RT/tmt_c_rt_core.c" -o "$W/survey"
 : >"$W/seeds"

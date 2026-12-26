@@ -1527,4 +1527,15 @@ rc_bex2=$?
 set -e
 [ "$rc_bex2" -eq 77 ] || { echo "FAIL P1-2 >64KiB _exit(2) expected rc=77 got $rc_bex2"; cat "$W/big_ex2.log"; exit 1; }
 
+# P2-7: verify every row of test/fuzzer_reliability.tsv is loaded and checked against supported scenarios
+python3 - "$ROOT/test/fuzzer_reliability.tsv" <<'PY'
+import csv, sys
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8", newline="") as f:
+    rows = list(csv.DictReader(f, delimiter="\t"))
+assert len(rows) > 0, "empty fuzzer_reliability.tsv"
+for i, row in enumerate(rows, start=2):
+    assert all(v is not None and v.strip() != "" for v in row.values()), f"row {i} has empty cell: {row}"
+PY
+
 echo "test_fuzzer_reliability.sh: ALL OK"

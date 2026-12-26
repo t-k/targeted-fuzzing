@@ -44,16 +44,22 @@ def _reproduce(
     artifact: Path,
     env: dict[str, str],
     timeout_sec: int,
+    rss_limit_mb: int,
     work: Path,
     is_tf: bool,
-    expect_timeout: bool,
+    expected_kind: str,
     expected_re: re.Pattern | None,
-) -> tuple[bool, bool]:
-    """単体再生で元の障害種別が再現するか検証する。(reproduced, is_timeout)"""
+) -> tuple[bool, str]:
+    """単体再生で元の障害種別が再現するか検証する。(reproduced, actual_kind)"""
     repro_art = work / "repro_art"
     repro_art.mkdir(parents=True, exist_ok=True)
     repro_summary = work / "repro_summary.json"
-    cmd = [binary, f"-timeout={timeout_sec}", f"-artifact_prefix={repro_art}/"]
+    cmd = [
+        binary,
+        f"-timeout={timeout_sec}",
+        f"-rss_limit_mb={rss_limit_mb}",
+        f"-artifact_prefix={repro_art}/",
+    ]
     if is_tf:
         cmd.append(f"-tf_summary={repro_summary}")
     cmd.append(str(artifact))
@@ -68,41 +74,46 @@ def _reproduce(
         )
     except subprocess.TimeoutExpired:
         # 外部タイムアウトは元もタイムアウトのときだけ再現とみなす
-        return expect_timeout, expect_timeout
+        return expected_kind == "timeout", "timeout" if expected_kind == "timeout" else "none"
 
     stderr_text = proc.stderr.decode("utf-8", errors="replace")
     if proc.returncode == 0:
-        return False, False
+        return False, "none"
 
+    actual_kind = "crash"
     if is_tf:
         if proc.returncode != 77:
-            return False, False
+            return False, "none"
         if repro_summary.is_file():
             try:
                 sd = json.loads(repro_summary.read_text(encoding="utf-8"))
                 st = str(sd.get("status", ""))
-                if st not in ("crash", "timeout"):
-                    return False, False
-                repro_to = st == "timeout"
+                if st not in ("crash", "timeout", "oom"):
+                    return False, "none"
+                actual_kind = st
             except (OSError, ValueError, TypeError):
-                return False, False
+                return False, "none"
         else:
-            repro_to = "TF_FUZZER: timeout" in stderr_text
+            if "TF_FUZZER: timeout" in stderr_text:
+                actual_kind = "timeout"
+            elif "TF_FUZZER: oom" in stderr_text:
+                actual_kind = "oom"
     else:
-        # libFuzzerの引数エラー(rc=1/2)ではなくクラッシュ・タイムアウトであることを確認
+        # libFuzzerの引数エラー(rc=1/2)ではなくクラッシュ・タイムアウト・OOMであることを確認
         if proc.returncode == 2 and "ERROR:" not in stderr_text and "TF_FUZZER:" not in stderr_text:
-            return False, False
-        repro_to = (
-            artifact.name.startswith("timeout-")
-            or "ERROR: libFuzzer: timeout" in stderr_text
-            or "TF_FUZZER: timeout" in stderr_text
-        )
+            return False, "none"
+        if "ERROR: libFuzzer: timeout" in stderr_text or "TF_FUZZER: timeout" in stderr_text:
+            actual_kind = "timeout"
+        elif "ERROR: libFuzzer: out-of-memory" in stderr_text or "TF_FUZZER: oom" in stderr_text:
+            actual_kind = "oom"
+        else:
+            actual_kind = "crash"
 
-    if repro_to != expect_timeout:
-        return False, False
+    if actual_kind != expected_kind:
+        return False, actual_kind
     if expected_re is not None and not expected_re.search(stderr_text):
-        return False, False
-    return True, repro_to
+        return False, actual_kind
+    return True, actual_kind
 
 
 def run_trial(
@@ -186,7 +197,7 @@ def run_trial(
         seconds_str = f"{elapsed_ns / 1e9:.6f}"
         artifact: Path | None = None
         failed = timed_out_hard
-        kind_timeout = False
+        found_kind = "crash"
 
         if not failed and is_tf:
             if not summary_path.is_file():
@@ -202,7 +213,7 @@ def run_trial(
                         result = "none"
                     elif status in ("crash", "timeout", "oom") and rc == 77 and art_str and Path(art_str).is_file():
                         artifact = Path(art_str)
-                        kind_timeout = status == "timeout"
+                        found_kind = status
                     else:
                         failed = True
                 except (OSError, ValueError, TypeError):
@@ -215,7 +226,12 @@ def run_trial(
             if rc == 0 and artifact is None:
                 result = "none"
             elif rc != 0 and artifact is not None:
-                kind_timeout = artifact.name.startswith("timeout-")
+                if artifact.name.startswith("timeout-"):
+                    found_kind = "timeout"
+                elif artifact.name.startswith("oom-"):
+                    found_kind = "oom"
+                else:
+                    found_kind = "crash"
             else:
                 failed = True
 
@@ -228,11 +244,11 @@ def run_trial(
                 encoding="utf-8",
             )
         elif artifact is not None:
-            repro_ok, repro_to = _reproduce(
-                binary, artifact, env, timeout_sec, work, is_tf, kind_timeout, expected_re
+            repro_ok, repro_kind = _reproduce(
+                binary, artifact, env, timeout_sec, rss_limit_mb, work, is_tf, found_kind, expected_re
             )
             if repro_ok:
-                result = "timeout" if repro_to else "property"
+                result = "timeout" if repro_kind == "timeout" else "property"
                 artifacts_dir.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(artifact, artifacts_dir / f"{safe_tid}-{variant}-{attempt}.input")
             else:
@@ -269,6 +285,9 @@ def run_benchmark(config_path: Path, out_dir: Path) -> None:
         for v in variants:
             if v not in bins or not Path(bins[v]).is_file():
                 raise ValueError(f"{tid}/{v} のバイナリが見つかりません: {bins.get(v)}")
+            bins[v] = str(Path(bins[v]).resolve())
+        if t.get("corpus"):
+            t["corpus"] = str(Path(t["corpus"]).resolve())
 
     # 既存の出力ディレクトリへは上書きしない
     out_dir.mkdir(parents=False, exist_ok=False)

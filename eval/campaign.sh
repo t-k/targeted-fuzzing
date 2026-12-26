@@ -5,7 +5,7 @@
 #   sh eval/campaign.sh survey <target>...
 #       lf build and survey of every harness of each target
 #   sh eval/campaign.sh trials <target> <harness> <set> <max> <run name> [variants]
-#       lf, afl and cmplog builds, eval/select.py over results/<target>/survey-<harness>.tsv, and
+#       lf, afl and cmplog builds, eval/select_targets.py over results/<target>/survey-<harness>.tsv, and
 #       eval/trial.sh (TRIALS, RUNS, SECS, JOBS apply)
 #   sh eval/campaign.sh flips <target> [harness...]
 #       lf build, flip pseudo-mutants (eval/flips.py) at the sites of each harness's survivors,
@@ -51,7 +51,7 @@ case $mode in
     # shellcheck disable=SC2086
     build "$t" $flavors
     mkdir -p "$ROOT/results/$t/$run"
-    python3 "$ROOT/eval/select.py" "$ROOT/results/$t/survey-$h.tsv" "$set" "$max" >"$ROOT/results/$t/$run/selected.tsv"
+    python3 "$ROOT/eval/select_targets.py" "$ROOT/results/$t/survey-$h.tsv" "$set" "$max" >"$ROOT/results/$t/$run/selected.tsv"
     log "trials $t $h $run"
     sh "$ROOT/eval/trial.sh" "$t" "$h" "$ROOT/results/$t/$run/selected.tsv" "$run" "$@"
     python3 "$ROOT/eval/report.py" "$ROOT/results/$t/$run/trials.tsv" lf_plain >"$ROOT/results/$t/$run/report.txt"

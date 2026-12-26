@@ -3,7 +3,7 @@
 #
 #   sh eval/trial.sh <target> <harness> <targets.tsv> <run name> [variants]
 #
-# targets.tsv (eval/select.py): "<id>\t<site>\t<rule>\t<op>\t<param hex>\t<leave>\t<label>", where
+# targets.tsv (eval/select_targets.py): "<id>\t<site>\t<rule>\t<op>\t<param hex>\t<leave>\t<label>", where
 # <leave> lists the seed indexes (into seeds/<harness>.list) left out of the corpus, comma
 # separated or "-".
 #
@@ -137,25 +137,33 @@ PY
     ;;
   lf_*)
     case \$v in lf_plain) fb=0 i2s=0 ;; lf_dist) fb=1 i2s=0 ;; lf_dist_i2s) fb=1 i2s=1 ;; esac
+    rc=0
     TF_HISTORY_DIR="\$d" TF_FEEDBACK=\$fb TF_I2S=\$i2s "$OUT/tf_kill_$H" -seed=\$s -runs=$RUNS -max_total_time=$SECS -max_len=$MAX_LEN \\
       -timeout=10 -rss_limit_mb=2048 -use_value_profile=1 -print_final_stats=1 -seed_inputs=@"$D/seeds.\$t.csv" \\
-      -artifact_prefix="\$d/" >"\$d/log" 2>&1
+      -artifact_prefix="\$d/" >"\$d/log" 2>&1 || rc=\$?
     art=\$(find "\$d" -maxdepth 1 \\( -name 'crash-*' -o -name 'timeout-*' -o -name 'oom-*' \\) | head -n 1)
     execs=\$(sed -n 's/^stat::number_of_executed_units: *//p' "\$d/log" | tail -n 1)
+    if [ -z "\$art" ] && { [ "\$rc" -ne 0 ] || [ -z "\$execs" ]; }; then
+      failed=1
+    fi
     ;;
   afl*)
     cmplog=""
     [ "\$v" = afl_cmplog ] && cmplog="-c $OUT/tf_kill_cmplog_$H"
+    rc=0
     # afl-fuzz refuses ASan settings that do not abort on an error or that symbolize.
     ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1:max_malloc_fill_size=1048576:abort_on_error=1:symbolize=0 \\
       UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:symbolize=0 \\
       AFL_BENCH_UNTIL_CRASH=1 AFL_NO_UI=1 AFL_SKIP_CPUFREQ=1 AFL_NO_AFFINITY=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 \\
       AFL_SKIP_CRASHES=1 AFL_NO_STARTUP_CALIBRATION=1 TF_HISTORY_DIR="\$d" \\
       afl-fuzz -i "$D/corpus.\$t" -o "\$d/afl" -s \$s -V $SECS -E $RUNS -m none -t 10000 -G $MAX_LEN \$cmplog \\
-      -- "$OUT/tf_kill_afl_$H" >"\$d/log" 2>&1
+      -- "$OUT/tf_kill_afl_$H" >"\$d/log" 2>&1 || rc=\$?
     art=\$(find "\$d/afl" -path '*/crashes/id:*' -o -path '*/hangs/id:*' 2>/dev/null | sort | head -n 1)
     execs=\$(echo "\$art" | sed -n 's/.*execs:\\([0-9]*\\).*/\\1/p')
     [ -n "\$execs" ] || execs=\$(sed -n 's/^execs_done *: *//p' "\$d"/afl/*/fuzzer_stats 2>/dev/null | head -n 1)
+    if [ -z "\$art" ] && { [ "\$rc" -ne 0 ] || [ -z "\$execs" ]; }; then
+      failed=1
+    fi
     ;;
 esac
 end=\$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')

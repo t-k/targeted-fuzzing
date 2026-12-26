@@ -67,6 +67,7 @@ enum { KILL_OUTPUT, KILL_CRASH, KILL_TIMEOUT, KILL_SANITIZER, KILL_KINDS };
 /* State shared between the parent and the child of one pass. */
 typedef struct {
   volatile size_t current; /* seed the child is running */
+  volatile bool pass_done; /* set only when child completes the entire seed loop normally */
   size_t reached, infected, killed[KILL_KINDS];
   size_t first_kill[3];
   size_t nkills_listed;
@@ -125,6 +126,7 @@ static int child_original(size_t from) {
       _exit(4);
     }
   }
+  g_pass->pass_done = true;
   return 0;
 }
 
@@ -141,6 +143,7 @@ static int child_mutant(const mutant_line *m, size_t from) {
     if (tf_rt_infected()) g_pass->infected++;
     if (got != g_expected[i]) note_kill(KILL_OUTPUT, i);
   }
+  g_pass->pass_done = true;
   return 0;
 }
 
@@ -190,6 +193,7 @@ static int run_pass(const mutant_line *m) {
   size_t from = 0;
   for (;;) {
     g_pass->current = SIZE_MAX;
+    g_pass->pass_done = false;
     fflush(NULL);
     pid_t parent = getpid();
     pid_t pid = fork();
@@ -208,7 +212,7 @@ static int run_pass(const mutant_line *m) {
     int status = 0;
     bool watchdog = false;
     if (wait_child(pid, &status, &watchdog) < 0) return -1;
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && g_pass->pass_done) return 0;
     size_t at = g_pass->current;
     if (at == SIZE_MAX || (WIFEXITED(status) && (WEXITSTATUS(status) == 3 || WEXITSTATUS(status) == 4))) return -1;
     if (m) {

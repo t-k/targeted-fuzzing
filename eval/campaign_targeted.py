@@ -802,6 +802,9 @@ def _run_target_slice(
                 mut_summary_name = "repro_mut.json"
                 mut_summary = work / mut_summary_name
                 mut_repro_timeout = max(1, min(engine_timeout, int(max(1.0, rem_mut - 1.0))))
+                # For timeout kills, run mutant standalone (TF_MUT_ONLY=1) under the exact same
+                # per-input timeout as TF_ORIG_ONLY=1 so paired (orig + mut) overhead cannot false-trigger.
+                env_mut = dict(env, TF_MUT_ONLY="1") if exp_status == "timeout" else env
                 try:
                     p_mut = subprocess.run(
                         [
@@ -813,7 +816,7 @@ def _run_target_slice(
                             str(repro_input),
                         ],
                         cwd=str(work),
-                        env=env,
+                        env=env_mut,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=rem_mut,

@@ -255,6 +255,10 @@ uint32_t tf_rt_finish_prop(void) {
 
 void tf_rt_begin_run(void) {
   g_run_gen++;
+  if (g_run_gen == 0u) {
+    memset(g_reach_gen, 0, sizeof g_reach_gen);
+    g_run_gen = 1u;
+  }
   g_infected = false;
   memset(g_best_level, -1, sizeof g_best_level);
   memset(g_obs_count, 0, sizeof g_obs_count);

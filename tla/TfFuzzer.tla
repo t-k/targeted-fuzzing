@@ -30,20 +30,24 @@ StartLoad ==
     /\ phase' = "loading"
     /\ UNCHANGED <<origSeedsIntact, corpusCount, runs, artifactSaved, summaryStatus, exitCode>>
 
-\* Seeds count toward -runs=N total (consistent with engine/tf_fuzzer.c).
+\* All initial seeds are executed during loading and count toward -runs=N;
+\* if seed count >= MaxRuns, fuzzing runs 0 times and finishes as done_ok (matches engine/tf_fuzzer.c).
 LoadSeed(outcome, saveOk) ==
     /\ phase = "loading"
     /\ corpusCount < InitSeeds
-    /\ runs < MaxRuns
     /\ runs' = runs + 1
     /\ IF outcome = "ok" THEN
          /\ corpusCount' = corpusCount + 1
-         /\ IF runs + 1 = MaxRuns THEN
-              /\ phase' = "done_ok"
-              /\ summaryStatus' = "ok"
-              /\ exitCode' = 0
+         /\ IF corpusCount + 1 = InitSeeds THEN
+              IF runs + 1 >= MaxRuns THEN
+                /\ phase' = "done_ok"
+                /\ summaryStatus' = "ok"
+                /\ exitCode' = 0
+              ELSE
+                /\ phase' = "fuzzing"
+                /\ UNCHANGED <<summaryStatus, exitCode>>
             ELSE
-              /\ phase' = IF corpusCount + 1 = InitSeeds THEN "fuzzing" ELSE "loading"
+              /\ phase' = "loading"
               /\ UNCHANGED <<summaryStatus, exitCode>>
          /\ UNCHANGED <<origSeedsIntact, artifactSaved>>
        ELSE IF outcome = "crash" THEN
@@ -67,8 +71,8 @@ LoadSeed(outcome, saveOk) ==
 
 FinishEmptyLoad ==
     /\ phase = "loading"
-    /\ (InitSeeds = 0 \/ runs = MaxRuns)
-    /\ IF runs = MaxRuns THEN
+    /\ InitSeeds = 0
+    /\ IF runs >= MaxRuns THEN
          /\ phase' = "done_ok"
          /\ summaryStatus' = "ok"
          /\ exitCode' = 0
@@ -130,7 +134,7 @@ DeadlineStop(sawLeak, saveOk) ==
 
 FuzzZeroBudget ==
     /\ phase = "fuzzing"
-    /\ runs = MaxRuns
+    /\ runs >= MaxRuns
     /\ phase' = "done_ok"
     /\ summaryStatus' = "ok"
     /\ exitCode' = 0
@@ -157,7 +161,7 @@ Next ==
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 
 OriginalSeedsIntact == origSeedsIntact = TRUE
-RunsBounded == runs <= MaxRuns
+RunsBounded == runs <= (IF InitSeeds > MaxRuns THEN InitSeeds ELSE MaxRuns)
 ArtifactOnlyOnFailure ==
     /\ artifactSaved \in 0..1
     /\ (artifactSaved = 1 => phase \in FailureTerminal)
