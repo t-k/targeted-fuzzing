@@ -200,7 +200,7 @@ def run_trial(
                     art_str = str(data.get("artifact_path", ""))
                     if status == "ok" and rc == 0 and not art_str:
                         result = "none"
-                    elif status in ("crash", "timeout") and rc == 77 and art_str and Path(art_str).is_file():
+                    elif status in ("crash", "timeout", "oom") and rc == 77 and art_str and Path(art_str).is_file():
                         artifact = Path(art_str)
                         kind_timeout = status == "timeout"
                     else:

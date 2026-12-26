@@ -18,9 +18,9 @@ PREFIX ?= /usr/local
 PULSE_EQUIV_DIR ?= $(HOME)/work/pulse-equiv
 PGS_DIR ?= $(HOME)/work/proof-guided-sanitizer
 
-.PHONY: test verify-fstar verify-pal verify-pict verify-tla verify-z3 verify-pequiv test-pgs stage-tmtc engine install all
+.PHONY: test verify-fstar verify-pal verify-pict verify-tla verify-z3 verify-pequiv check-proved-c test-pgs stage-tmtc engine install all
 
-all: verify-fstar verify-pal verify-z3 verify-pict verify-tla engine test
+all: verify-fstar verify-pal verify-z3 verify-pict verify-tla check-proved-c engine test
 
 engine: $(LIBFUZZER)
 
@@ -66,6 +66,7 @@ $(POLICY): test/test_policy.c engine/tf_policy.h
 	$(CC) $(SAN) -Iengine test/test_policy.c -o $@
 
 test: $(LIBFUZZER) $(INFECT) $(FLIP) $(BANDIT) $(PROP) $(COV_REGIONS) $(POLICY) | stage-tmtc
+	python3 scripts/check-proved-c.py
 	python3 -B -m unittest discover -s test -p test_report.py
 	python3 -B -m unittest discover -s test -p test_replacement.py
 	python3 -B -m unittest discover -s test -p test_b2.py
@@ -89,9 +90,12 @@ test: $(LIBFUZZER) $(INFECT) $(FLIP) $(BANDIT) $(PROP) $(COV_REGIONS) $(POLICY) 
 verify-pal:
 	sh verify/verify-pal.sh
 
+check-proved-c:
+	python3 scripts/check-proved-c.py
+
 verify-fstar: stage-tmtc
 	sh fstar/verify.sh
-	fstar.exe fstar/TfBandit.fst
+	fstar.exe --report_assumes error fstar/TfBandit.fst
 
 verify-z3:
 	python3 verify/z3_simd_cov.py

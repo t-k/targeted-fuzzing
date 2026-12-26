@@ -162,8 +162,7 @@ end=\$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')
 secs=\$(python3 -c "print(f'{max(0.0, float(\"\$end\") - float(\"\$start\")):.6f}')")
 # A run that ends at once without a finding failed to start: keep its log (build/ does not survive
 # the sandbox).
-fast_fail=\$(python3 -c "print(1 if float(\"\$secs\") < 3.0 else 0)")
-if [ "\$failed" -eq 1 ] || { [ "\$v" != boundary ] && [ -z "\$art" ] && [ "\$fast_fail" -eq 1 ]; }; then
+if [ "\$failed" -eq 1 ]; then
   mkdir -p "$RES/errors"
   tail -n 40 "\$d/log" >"$RES/errors/\$t-\$v-\$s.log"
 fi

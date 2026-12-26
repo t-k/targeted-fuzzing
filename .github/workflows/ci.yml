@@ -55,9 +55,12 @@ jobs:
           sh test/test_fuzzer_advanced.sh
           sh test/test_fuzzer_reliability.sh
           sh test/test_history.sh
+          sh test/test_survey_watchdog.sh
+          sh test/test_survey_timeout_cap.sh
           if command -v timeout >/dev/null 2>&1; then
             sh test/test_survey_retry.sh
           fi
+          python3 scripts/check-proved-c.py
 
       - name: Run policy, bandit, cov_regions & Python unit tests
         env:
@@ -80,3 +83,13 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           python3 verify/z3_simd_cov.py
+
+      - name: Verify TLA+ models and negative mutants (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o /tmp/tla2tools.jar
+          mkdir -p "$HOME/.local/bin"
+          printf '#!/bin/sh\nexec java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC "$@"\n' > "$HOME/.local/bin/tla2tools"
+          chmod +x "$HOME/.local/bin/tla2tools"
+          export PATH="$HOME/.local/bin:$PATH"
+          make verify-tla

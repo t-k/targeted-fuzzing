@@ -6,7 +6,8 @@ VARIABLES phase, origSeedsIntact, corpusCount, runs, artifactSaved, summaryStatu
 
 vars == <<phase, origSeedsIntact, corpusCount, runs, artifactSaved, summaryStatus, exitCode>>
 
-Terminal == {"done_ok", "done_crash", "done_timeout", "done_interrupted", "done_error"}
+Terminal == {"done_ok", "done_crash", "done_timeout", "done_oom", "done_leak", "done_interrupted", "done_error"}
+FailureTerminal == {"done_crash", "done_timeout", "done_oom", "done_leak"}
 
 Init ==
     /\ phase = "init"
@@ -29,41 +30,21 @@ StartLoad ==
     /\ phase' = "loading"
     /\ UNCHANGED <<origSeedsIntact, corpusCount, runs, artifactSaved, summaryStatus, exitCode>>
 
+\* Seeds count toward -runs=N total (consistent with engine/tf_fuzzer.c).
 LoadSeed(outcome, saveOk) ==
     /\ phase = "loading"
     /\ corpusCount < InitSeeds
-    /\ IF outcome = "ok" THEN
-         /\ corpusCount' = corpusCount + 1
-         /\ phase' = IF corpusCount + 1 = InitSeeds THEN "fuzzing" ELSE "loading"
-         /\ UNCHANGED <<origSeedsIntact, runs, artifactSaved, summaryStatus, exitCode>>
-       ELSE IF outcome = "crash" THEN
-         /\ artifactSaved' = IF saveOk THEN 1 ELSE 0
-         /\ phase' = "done_crash"
-         /\ summaryStatus' = "crash"
-         /\ exitCode' = 77
-         /\ UNCHANGED <<origSeedsIntact, corpusCount, runs>>
-       ELSE
-         /\ artifactSaved' = IF saveOk THEN 1 ELSE 0
-         /\ phase' = "done_timeout"
-         /\ summaryStatus' = "timeout"
-         /\ exitCode' = 77
-         /\ UNCHANGED <<origSeedsIntact, corpusCount, runs>>
-
-FinishEmptyLoad ==
-    /\ phase = "loading"
-    /\ InitSeeds = 0
-    /\ phase' = "fuzzing"
-    /\ UNCHANGED <<origSeedsIntact, corpusCount, runs, artifactSaved, summaryStatus, exitCode>>
-
-FuzzStep(outcome, newCov, saveOk) ==
-    /\ phase = "fuzzing"
     /\ runs < MaxRuns
     /\ runs' = runs + 1
     /\ IF outcome = "ok" THEN
-         /\ corpusCount' = IF newCov THEN corpusCount + 1 ELSE corpusCount
-         /\ phase' = IF runs + 1 = MaxRuns THEN "done_ok" ELSE "fuzzing"
-         /\ summaryStatus' = IF runs + 1 = MaxRuns THEN "ok" ELSE "none"
-         /\ exitCode' = IF runs + 1 = MaxRuns THEN 0 ELSE -1
+         /\ corpusCount' = corpusCount + 1
+         /\ IF runs + 1 = MaxRuns THEN
+              /\ phase' = "done_ok"
+              /\ summaryStatus' = "ok"
+              /\ exitCode' = 0
+            ELSE
+              /\ phase' = IF corpusCount + 1 = InitSeeds THEN "fuzzing" ELSE "loading"
+              /\ UNCHANGED <<summaryStatus, exitCode>>
          /\ UNCHANGED <<origSeedsIntact, artifactSaved>>
        ELSE IF outcome = "crash" THEN
          /\ artifactSaved' = IF saveOk THEN 1 ELSE 0
@@ -71,12 +52,81 @@ FuzzStep(outcome, newCov, saveOk) ==
          /\ summaryStatus' = "crash"
          /\ exitCode' = 77
          /\ UNCHANGED <<origSeedsIntact, corpusCount>>
-       ELSE
+       ELSE IF outcome = "timeout" THEN
          /\ artifactSaved' = IF saveOk THEN 1 ELSE 0
          /\ phase' = "done_timeout"
          /\ summaryStatus' = "timeout"
          /\ exitCode' = 77
          /\ UNCHANGED <<origSeedsIntact, corpusCount>>
+       ELSE
+         /\ artifactSaved' = IF saveOk THEN 1 ELSE 0
+         /\ phase' = "done_oom"
+         /\ summaryStatus' = "oom"
+         /\ exitCode' = 77
+         /\ UNCHANGED <<origSeedsIntact, corpusCount>>
+
+FinishEmptyLoad ==
+    /\ phase = "loading"
+    /\ (InitSeeds = 0 \/ runs = MaxRuns)
+    /\ IF runs = MaxRuns THEN
+         /\ phase' = "done_ok"
+         /\ summaryStatus' = "ok"
+         /\ exitCode' = 0
+       ELSE
+         /\ phase' = "fuzzing"
+         /\ UNCHANGED <<summaryStatus, exitCode>>
+    /\ UNCHANGED <<origSeedsIntact, corpusCount, runs, artifactSaved>>
+
+\* New corpus files are published with O_EXCL (never overwriting existing seeds).
+FuzzStep(outcome, newCov, saveOk) ==
+    /\ phase = "fuzzing"
+    /\ runs < MaxRuns
+    /\ runs' = runs + 1
+    /\ IF outcome = "ok" THEN
+         /\ corpusCount' = IF newCov THEN corpusCount + 1 ELSE corpusCount
+         /\ origSeedsIntact' = origSeedsIntact
+         /\ phase' = IF runs + 1 = MaxRuns THEN "done_ok" ELSE "fuzzing"
+         /\ summaryStatus' = IF runs + 1 = MaxRuns THEN "ok" ELSE "none"
+         /\ exitCode' = IF runs + 1 = MaxRuns THEN 0 ELSE -1
+         /\ UNCHANGED artifactSaved
+       ELSE IF outcome = "crash" THEN
+         /\ artifactSaved' = IF saveOk THEN 1 ELSE 0
+         /\ phase' = "done_crash"
+         /\ summaryStatus' = "crash"
+         /\ exitCode' = 77
+         /\ UNCHANGED <<origSeedsIntact, corpusCount>>
+       ELSE IF outcome = "timeout" THEN
+         /\ artifactSaved' = IF saveOk THEN 1 ELSE 0
+         /\ phase' = "done_timeout"
+         /\ summaryStatus' = "timeout"
+         /\ exitCode' = 77
+         /\ UNCHANGED <<origSeedsIntact, corpusCount>>
+       ELSE IF outcome = "oom" THEN
+         /\ artifactSaved' = IF saveOk THEN 1 ELSE 0
+         /\ phase' = "done_oom"
+         /\ summaryStatus' = "oom"
+         /\ exitCode' = 77
+         /\ UNCHANGED <<origSeedsIntact, corpusCount>>
+       ELSE
+         /\ artifactSaved' = IF saveOk THEN 1 ELSE 0
+         /\ phase' = "done_leak"
+         /\ summaryStatus' = "leak"
+         /\ exitCode' = 77
+         /\ UNCHANGED <<origSeedsIntact, corpusCount>>
+
+DeadlineStop(sawLeak, saveOk) ==
+    /\ phase = "fuzzing"
+    /\ IF sawLeak THEN
+         /\ artifactSaved' = IF saveOk THEN 1 ELSE 0
+         /\ phase' = "done_leak"
+         /\ summaryStatus' = "leak"
+         /\ exitCode' = 77
+       ELSE
+         /\ phase' = "done_ok"
+         /\ summaryStatus' = "ok"
+         /\ exitCode' = 0
+         /\ UNCHANGED artifactSaved
+    /\ UNCHANGED <<origSeedsIntact, corpusCount, runs>>
 
 FuzzZeroBudget ==
     /\ phase = "fuzzing"
@@ -96,9 +146,10 @@ Interrupt ==
 Next ==
     \/ ParseFail
     \/ StartLoad
-    \/ (\E o \in {"ok", "crash", "timeout"}, s \in BOOLEAN : LoadSeed(o, s))
+    \/ (\E o \in {"ok", "crash", "timeout", "oom"}, s \in BOOLEAN : LoadSeed(o, s))
     \/ FinishEmptyLoad
-    \/ (\E o \in {"ok", "crash", "timeout"}, c \in BOOLEAN, s \in BOOLEAN : FuzzStep(o, c, s))
+    \/ (\E o \in {"ok", "crash", "timeout", "oom", "leak"}, c \in BOOLEAN, s \in BOOLEAN : FuzzStep(o, c, s))
+    \/ (\E l \in BOOLEAN, s \in BOOLEAN : DeadlineStop(l, s))
     \/ FuzzZeroBudget
     \/ Interrupt
     \/ (phase \in Terminal /\ UNCHANGED vars)
@@ -109,7 +160,7 @@ OriginalSeedsIntact == origSeedsIntact = TRUE
 RunsBounded == runs <= MaxRuns
 ArtifactOnlyOnFailure ==
     /\ artifactSaved \in 0..1
-    /\ (artifactSaved = 1 => phase \in {"done_crash", "done_timeout"})
+    /\ (artifactSaved = 1 => phase \in FailureTerminal)
 SummaryMatchesTerminal ==
     /\ (phase \in Terminal => summaryStatus # "none" /\ exitCode >= 0)
     /\ (phase \notin Terminal => summaryStatus = "none" /\ exitCode = -1)
@@ -117,6 +168,8 @@ SummaryMatchesTerminal ==
     /\ (phase = "done_error" => summaryStatus = "error" /\ exitCode = 2)
     /\ (phase = "done_crash" => summaryStatus = "crash" /\ exitCode = 77)
     /\ (phase = "done_timeout" => summaryStatus = "timeout" /\ exitCode = 77)
+    /\ (phase = "done_oom" => summaryStatus = "oom" /\ exitCode = 77)
+    /\ (phase = "done_leak" => summaryStatus = "leak" /\ exitCode = 77)
     /\ (phase = "done_interrupted" => summaryStatus = "interrupted" /\ exitCode = 130)
 
 EventuallyTerminates == <>(phase \in Terminal)

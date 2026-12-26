@@ -191,10 +191,11 @@ def main() -> int:
             elif p.returncode != 0:
                 abnormal += 1
         lat_sorted = sorted(lat_ns)
+        p95_idx = max(0, min(len(lat_sorted) - 1, (len(lat_sorted) * 95 + 99) // 100 - 1))
         reliab["startup_shutdown_ms"] = {
             "launches": total_launches,
             "median_ms": round(statistics.median(lat_sorted) / 1e6, 3),
-            "p95_ms": round(lat_sorted[int(0.95 * len(lat_sorted))] / 1e6, 3),
+            "p95_ms": round(lat_sorted[p95_idx] / 1e6, 3),
             "max_ms": round(lat_sorted[-1] / 1e6, 3),
         }
         reliab["abnormal_exit_rate"] = {
