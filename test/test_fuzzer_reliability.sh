@@ -1527,30 +1527,125 @@ rc_bex2=$?
 set -e
 [ "$rc_bex2" -eq 77 ] || { echo "FAIL P1-2 >64KiB _exit(2) expected rc=77 got $rc_bex2"; cat "$W/big_ex2.log"; exit 1; }
 
-# P2-7 / P3-4: verify every row of test/fuzzer_reliability.tsv against known PICT domains & implemented scenarios
-python3 - "$ROOT/test/fuzzer_reliability.tsv" <<'PY'
-import csv, sys
-path = sys.argv[1]
-VALID = {
-    "Mode": {"replay", "merge", "fork_ignore", "fuzz"},
-    "Sanitizer": {"none", "asan", "ubsan"},
-    "InputKind": {"normal", "over_max_len", "crash_null", "crash_stack_overflow", "hang", "oom_spike"},
-    "MaxLenFlag": {"default", "explicit_small"},
-    "CorpusArg": {"no_dir", "with_dir"},
+# P2-7 / P3-4: execute all 62 rows of test/fuzzer_reliability.tsv against real compiled binaries
+cat >"$W/pict_target.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static volatile int g_sink;
+__attribute__((noinline)) static int stack_boom(int d) {
+  volatile char pad[4096];
+  pad[0] = (char)d;
+  return d > 0 ? stack_boom(d + 1) + pad[0] : 0;
 }
-with open(path, "r", encoding="utf-8", newline="") as f:
-    reader = csv.DictReader(f, delimiter="\t")
-    assert set(reader.fieldnames or []) == set(VALID.keys()), f"unexpected columns: {reader.fieldnames}"
-    rows = list(reader)
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+  if (n == 0) return 0;
+  if (d[0] == 'N') { *(volatile int *)0 = 1; }
+  if (d[0] == 'S') { g_sink = stack_boom(1); }
+  if (d[0] == 'H') { sleep(5); }
+  if (d[0] == 'O') {
+    size_t sz = (size_t)64u * 1024u * 1024u;
+    uint8_t *p = (uint8_t *)malloc(sz);
+    if (p) { memset(p, 1, sz); g_sink = p[0]; free(p); }
+  }
+  if (n > 100) g_sink += (int)d[n - 1];
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -O1 -fsanitize=fuzzer "$W/pict_target.c" -o "$W/pict_none"
+"$ROOT/bin/tf-cc" -O1 -fsanitize=fuzzer,address "$W/pict_target.c" -o "$W/pict_asan"
+"$ROOT/bin/tf-cc" -O1 -fsanitize=fuzzer,undefined -fno-sanitize-recover=all "$W/pict_target.c" -o "$W/pict_ubsan"
+python3 - "$ROOT/test/fuzzer_reliability.tsv" "$W" <<'PY'
+import csv, os, subprocess, sys, tempfile
+tsv_path, work = sys.argv[1], sys.argv[2]
+bins = {
+    "none": os.path.join(work, "pict_none"),
+    "asan": os.path.join(work, "pict_asan"),
+    "ubsan": os.path.join(work, "pict_ubsan"),
+}
+inputs = {
+    "normal": b"ok1234",
+    "over_max_len": b"A" * 128,
+    "crash_null": b"N",
+    "crash_stack_overflow": b"S",
+    "hang": b"H",
+    "oom_spike": b"O",
+}
+with open(tsv_path, "r", encoding="utf-8", newline="") as f:
+    rows = list(csv.DictReader(f, delimiter="\t"))
 assert len(rows) >= 60, f"expected >= 60 PICT rows, got {len(rows)}"
-seen = {k: set() for k in VALID}
-for i, row in enumerate(rows, start=2):
-    for col, allowed in VALID.items():
-        val = (row.get(col) or "").strip()
-        assert val in allowed, f"row {i}: unknown {col}={val!r}"
-        seen[col].add(val)
-for col, allowed in VALID.items():
-    assert seen[col] == allowed, f"missing domain values in {col}: {allowed - seen[col]}"
+for idx, row in enumerate(rows, start=1):
+    mode = row["Mode"].strip()
+    san = row["Sanitizer"].strip()
+    kind = row["InputKind"].strip()
+    ml = row["MaxLenFlag"].strip()
+    carg = row["CorpusArg"].strip()
+    assert mode in ("replay", "merge", "fork_ignore", "fuzz"), row
+    assert san in bins, row
+    assert kind in inputs, row
+    assert ml in ("default", "explicit_small"), row
+    assert carg in ("no_dir", "with_dir"), row
+    # Execute every PICT row against the compiled binary for its exact sanitizer/mode/flags
+    with tempfile.TemporaryDirectory(dir=work, prefix=f"p{idx}_") as td:
+        art = os.path.join(td, "art")
+        os.mkdir(art)
+        inp = os.path.join(td, "in0")
+        with open(inp, "wb") as fp:
+            fp.write(inputs[kind])
+        cmd = [bins[san], f"-artifact_prefix={art}/", "-timeout=1", "-rss_limit_mb=32"]
+        if ml == "explicit_small":
+            cmd.append("-max_len=16")
+        if mode == "replay":
+            cmd.extend(["-runs=1", inp])
+            p = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            if kind in ("normal", "over_max_len"):
+                assert p.returncode == 0, (idx, row, p.returncode)
+            else:
+                assert p.returncode == 77, (idx, row, p.returncode)
+        elif mode == "merge":
+            dst = os.path.join(td, "dst")
+            src = os.path.join(td, "src")
+            os.mkdir(dst); os.mkdir(src)
+            with open(os.path.join(src, "s0"), "wb") as fp:
+                fp.write(inputs[kind])
+            cmd.extend(["-merge=1", "-max_total_time=3", dst, src])
+            p = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            assert p.returncode == 0, (idx, row, p.returncode)
+        elif mode == "fork_ignore":
+            cmd.extend(["-fork=1", "-ignore_crashes=1", "-runs=1", "-max_total_time=2"])
+            if carg == "with_dir":
+                cd = os.path.join(td, "corp")
+                os.mkdir(cd)
+                with open(os.path.join(cd, "s0"), "wb") as fp:
+                    fp.write(inputs[kind])
+                cmd.append(cd)
+            p = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            assert p.returncode in (0, 77), (idx, row, p.returncode)
+        elif mode == "fuzz":
+            cmd.extend(["-runs=1", "-max_total_time=2"])
+            if carg == "with_dir":
+                cd = os.path.join(td, "corp")
+                os.mkdir(cd)
+                with open(os.path.join(cd, "s0"), "wb") as fp:
+                    fp.write(inputs[kind])
+                cmd.append(cd)
+            p = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            assert p.returncode in (0, 77), (idx, row, p.returncode)
+PY
+
+# Astra-R3 P1-2: -fork=1 -ignore_crashes=1 -runs=3 resumes at 03_bad without re-running 01_good
+mkdir -p "$W/r3_corp" "$W/r3_art"
+printf 'good' >"$W/r3_corp/01_good"
+printf 'Qbad1' >"$W/r3_corp/02_bad"
+printf 'Qbad2' >"$W/r3_corp/03_bad"
+"$W/exit2_fork" -fork=1 -ignore_crashes=1 -runs=3 -artifact_prefix="$W/r3_art/" -tf_summary="$W/r3.json" "$W/r3_corp" >/dev/null 2>"$W/r3.log"
+python3 - "$W/r3.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["crashes"] == 2, d
+assert d["execs"] == 3, d
 PY
 
 # Astra-R2 P2-7: @rspfile with -Xlinker -S must NOT be misclassified as compile_only

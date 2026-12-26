@@ -262,6 +262,7 @@ typedef struct {
   _Atomic uint32_t active_input_valid[256];
   _Atomic uint32_t worker_in_target[256];
   _Atomic uint32_t worker_handled_crash[256];
+  _Atomic uint64_t slot_seed_cursor[256];
   _Atomic uint64_t corpus_save_errors;
   _Atomic uint64_t active_input_seq[256];
   uint32_t active_input_len[256];
@@ -279,6 +280,7 @@ static uint64_t g_last_rarity_score = 1;
 static uint64_t g_last_shared_gained = 0;
 static bool g_merge_cov_mode = false;
 static bool g_is_respawned_worker = false;
+static uint64_t g_seed_walk_idx = 0;
 enum { TF_SEED_RARE_MAX = 16 };
 static uint32_t g_last_rare_edges[TF_SEED_RARE_MAX];
 static uint8_t g_last_rare_count = 0;
@@ -2727,7 +2729,13 @@ static void handle_interrupt_signal(int sig) {
   int prev = atomic_exchange_explicit(&g_interrupted, 1, memory_order_acq_rel);
   if (atomic_load_explicit(&g_crash_in_progress, memory_order_acquire)) return;
   if (prev != 0) {
-    /* Second SIGINT/SIGTERM: exit immediately even if stuck in a custom mutator. */
+    /* Second SIGINT/SIGTERM: mark clean interrupt in shared stats before immediate exit so supervisor
+     * never misclassifies Ctrl+C (SIGINT + supervisor SIGTERM) as a crash. */
+    if (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256) {
+      atomic_store_explicit(&g_shared_stats->worker_in_target[g_worker_slot], 0u, memory_order_release);
+      atomic_store_explicit(&g_shared_stats->active_input_valid[g_worker_slot], 0u, memory_order_release);
+      atomic_store_explicit(&g_shared_stats->worker_clean_exit[g_worker_slot], 1u, memory_order_release);
+    }
     _exit(TF_EXIT_INTERRUPT);
   }
   if ((g_in_target || atomic_load_explicit(&g_in_mutator_atomic, memory_order_acquire)) &&
@@ -5248,6 +5256,7 @@ static bool load_corpus_dir_fd(int dfd, uint64_t deadline_ns, unsigned depth, co
   if (count > 1) qsort(names, count, sizeof *names, cmp_str_ptr);
 
   for (size_t i = 0; i < count && !g_interrupted; ++i) {
+    if (g_is_respawned_worker && g_cfg.runs > 0 && g_execs >= (uint64_t)g_cfg.runs) break;
     if (deadline_ns && monotonic_ns() >= deadline_ns) break;
     struct stat st;
     if (fstatat(dfd, names[i], &st, AT_SYMLINK_NOFOLLOW) != 0) {
@@ -5277,6 +5286,12 @@ static bool load_corpus_dir_fd(int dfd, uint64_t deadline_ns, unsigned depth, co
       record_corpus_skip(sk, &sk->nonreg, names[i]);
       continue;
     }
+    uint64_t this_seed_idx = g_seed_walk_idx++;
+    bool track_seed = (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256);
+    if (g_is_respawned_worker && track_seed &&
+        this_seed_idx < atomic_load_explicit(&g_shared_stats->slot_seed_cursor[g_worker_slot], memory_order_acquire)) {
+      continue;
+    }
     int fd = openat(dfd, names[i], O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd >= 0) {
       uint8_t *data = NULL;
@@ -5285,21 +5300,20 @@ static bool load_corpus_dir_fd(int dfd, uint64_t deadline_ns, unsigned depth, co
       if (read_fd_with_policy(fd, TF_LEN_MODE_CORPUS, &data, &sz, &action)) {
         if (action == TF_LEN_CLAMP) ++g_seeds_clamped;
         uint8_t sh[16];
-        bool track_seed = (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256);
         if (track_seed) {
           compute_seed_hash16(data, sz, sh);
           if (is_bad_seed_hash(sh)) {
             ++g_seeds_bad_skipped;
+            atomic_store_explicit(&g_shared_stats->slot_seed_cursor[g_worker_slot], this_seed_idx + 1u,
+                                  memory_order_release);
             free(data);
             close(fd);
             continue;
           }
+          atomic_store_explicit(&g_shared_stats->slot_seed_cursor[g_worker_slot], this_seed_idx + 1u,
+                                memory_order_release);
           memcpy(g_shared_stats->active_seed_hash[g_worker_slot], sh, 16u);
           atomic_store_explicit(&g_shared_stats->active_seed_valid[g_worker_slot], 1u, memory_order_release);
-        }
-        if (g_is_respawned_worker && g_cfg.runs > 0 && g_execs >= (uint64_t)g_cfg.runs) {
-          free(data);
-          break;
         }
         uint64_t gained = 0;
         bool ok = execute_one(data, sz, true, &gained);
@@ -5644,6 +5658,7 @@ static bool collect_dir_items(const char *dir, uint64_t deadline_ns, merge_item 
 
 typedef struct {
   _Atomic size_t cur_idx;
+  _Atomic size_t processed_count;
   _Atomic uint64_t execs;
   _Atomic uint64_t features;
   _Atomic uint32_t completed;
@@ -5682,6 +5697,7 @@ static bool run_merge_isolated(const merge_item *items, size_t len, uint8_t *kee
       break;
     }
     atomic_store_explicit(&hdr->cur_idx, next_idx, memory_order_release);
+    atomic_store_explicit(&hdr->processed_count, 0u, memory_order_release);
     atomic_store_explicit(&hdr->completed, 0u, memory_order_release);
     atomic_store_explicit(&hdr->infra_error, 0u, memory_order_release);
     fflush(NULL);
@@ -5708,6 +5724,7 @@ static bool run_merge_isolated(const merge_item *items, size_t len, uint8_t *kee
             sanitize_log_path(items[i].path, spath, sizeof spath);
             fprintf(stderr, "MERGE: warning: skipping unreadable input: %s\n", spath);
           }
+          atomic_fetch_add_explicit(&hdr->processed_count, 1u, memory_order_release);
           continue;
         }
         uint64_t gained = 0;
@@ -5717,6 +5734,7 @@ static bool run_merge_isolated(const merge_item *items, size_t len, uint8_t *kee
           _exit(TF_EXIT_CONFIG);
         }
         atomic_fetch_add_explicit(&hdr->execs, 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&hdr->processed_count, 1u, memory_order_release);
         if (gained > 0) {
           atomic_fetch_add_explicit(&hdr->features, gained, memory_order_relaxed);
           if (shm_keep) shm_keep[i] = 1u;
@@ -5761,12 +5779,10 @@ static bool run_merge_isolated(const merge_item *items, size_t len, uint8_t *kee
     }
     bool child_completed = atomic_load_explicit(&hdr->completed, memory_order_acquire) != 0u;
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && child_completed) {
-      if (!g_interrupted && deadline_ns && monotonic_ns() >= deadline_ns) {
-        size_t cur = atomic_load_explicit(&hdr->cur_idx, memory_order_acquire);
-        if (cur + 1u < len) {
-          if (out_timed_out) *out_timed_out = true;
-          if (out_unprocessed) *out_unprocessed = len - (cur + 1u);
-        }
+      size_t proc = atomic_load_explicit(&hdr->processed_count, memory_order_acquire);
+      if (!g_interrupted && next_idx + proc < len) {
+        if (out_timed_out) *out_timed_out = true;
+        if (out_unprocessed) *out_unprocessed = len - (next_idx + proc);
       }
       break;
     }
@@ -7051,9 +7067,14 @@ int main(int argc, char **argv) {
 
     pid_t pids[256];
     bool stop_requested[256];
+    bool sigterm_sent[256];
+    bool sigkill_sent[256];
     for (unsigned i = 0; i < nworkers; ++i) {
       pids[i] = -1;
       stop_requested[i] = false;
+      sigterm_sent[i] = false;
+      sigkill_sent[i] = false;
+      atomic_store_explicit(&g_shared_stats->slot_seed_cursor[i], 0u, memory_order_relaxed);
       atomic_store_explicit(&g_shared_stats->worker_clean_exit[i], 0u, memory_order_relaxed);
       atomic_store_explicit(&g_shared_stats->worker_execs[i], 0u, memory_order_relaxed);
       atomic_store_explicit(&g_shared_stats->worker_flushed[i], 0u, memory_order_relaxed);
@@ -7145,19 +7166,21 @@ int main(int argc, char **argv) {
           bool in_target =
               atomic_load_explicit(&g_shared_stats->worker_in_target[i], memory_order_acquire) != 0u;
           bool stopped_by_sup_sig =
-              stop_requested[i] && WIFSIGNALED(wstatus) &&
-              (WTERMSIG(wstatus) == SIGTERM || WTERMSIG(wstatus) == SIGKILL);
+              (sigterm_sent[i] && WIFSIGNALED(wstatus) && WTERMSIG(wstatus) == SIGTERM) ||
+              (sigkill_sent[i] && WIFSIGNALED(wstatus) && WTERMSIG(wstatus) == SIGKILL);
           bool died_in_target = in_target && !clean && !handled_crash && !stopped_by_sup_sig;
           bool config_err = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_CONFIG && !died_in_target;
           bool clean_intr = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_INTERRUPT && clean;
           bool explicit_crash = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_CRASH;
           bool crashed = explicit_crash || handled_crash || died_in_target;
-          if (!crashed && !stop_requested[i] && !clean_intr) {
+          if (!crashed && !stopped_by_sup_sig && !clean_intr) {
             crashed = WIFSIGNALED(wstatus) || (!config_err && !clean);
           }
+          bool crashed_in_seed = false;
           bool was_bad_seed = false;
           if (crashed && atomic_load_explicit(&g_shared_stats->active_seed_valid[i], memory_order_acquire) != 0u) {
             /* Worker crashed while loading a seed: record it so respawned workers skip it instead of looping. */
+            crashed_in_seed = true;
             was_bad_seed = record_bad_seed_hash(g_shared_stats->active_seed_hash[i]);
             atomic_store_explicit(&g_shared_stats->active_seed_valid[i], 0u, memory_order_release);
           }
@@ -7223,9 +7246,10 @@ int main(int argc, char **argv) {
                 stalled_respawns = 0;
               }
             }
-            /* For -runs=0 (seeds-only), keep respawning while bad seeds remain so remaining seeds execute. */
+            /* For -runs=0 (seeds-only), keep respawning while seed loading crashed so remaining seeds execute
+             * (slot_seed_cursor advances even if bad_seed_hashes reaches its 4096-entry cap). */
             bool slot_runs_done = (orig_worker_runs > 0 && slot_execs[i] >= (uint64_t)orig_worker_runs) ||
-                                  (orig_worker_runs == 0 && !was_bad_seed);
+                                  (orig_worker_runs == 0 && !crashed_in_seed);
             bool cur_stop = crash_stop || respawn_exhausted || infra_error || g_interrupted || slot_runs_done ||
                             (deadline_ns && monotonic_ns() >= deadline_ns);
             uint64_t eff_respawns = (total_respawns >= max_total_respawns) ? max_respawns : stalled_respawns;
@@ -7243,6 +7267,8 @@ int main(int argc, char **argv) {
               atomic_store_explicit(&g_shared_stats->worker_handled_crash[i], 0u, memory_order_relaxed);
               atomic_store_explicit(&g_shared_stats->active_input_seq[i], 0u, memory_order_relaxed);
               stop_requested[i] = false;
+              sigterm_sent[i] = false;
+              sigkill_sent[i] = false;
               fflush(NULL);
               pid_t npid = fork();
               if (npid == 0) {
@@ -7304,6 +7330,7 @@ int main(int argc, char **argv) {
           for (unsigned i = 0; i < nworkers; ++i) {
             if (pids[i] > 0) {
               stop_requested[i] = true;
+              sigterm_sent[i] = true;
               kill(pids[i], SIGTERM);
             }
           }
@@ -7312,6 +7339,7 @@ int main(int argc, char **argv) {
           for (unsigned i = 0; i < nworkers; ++i) {
             if (pids[i] > 0) {
               stop_requested[i] = true;
+              sigkill_sent[i] = true;
               kill(pids[i], SIGKILL);
             }
           }
@@ -7557,6 +7585,7 @@ worker_entry:
   g_seeds_clamped = 0;
   g_seeds_skipped = 0;
   g_seeds_bad_skipped = 0;
+  g_seed_walk_idx = 0;
   if (using_auto_corpus && out_corpus_dir && !g_interrupted) {
     if (!load_corpus_dir(out_corpus_dir, deadline_ns)) {
       write_summary_safe("error", TF_EXIT_CONFIG, 0);
@@ -7565,6 +7594,7 @@ worker_entry:
     }
   }
   for (size_t i = 0; i < g_cfg.num_positionals && !g_interrupted; ++i) {
+    if (g_is_respawned_worker && g_cfg.runs > 0 && g_execs >= (uint64_t)g_cfg.runs) break;
     if (deadline_ns && monotonic_ns() >= deadline_ns) break;
     if (is_dir_path(g_cfg.positionals[i])) {
       if (!load_corpus_dir(g_cfg.positionals[i], deadline_ns)) {
@@ -7573,26 +7603,31 @@ worker_entry:
         return TF_EXIT_CONFIG;
       }
     } else {
+      uint64_t this_seed_idx = g_seed_walk_idx++;
+      bool track_seed = (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256);
+      if (g_is_respawned_worker && track_seed &&
+          this_seed_idx < atomic_load_explicit(&g_shared_stats->slot_seed_cursor[g_worker_slot], memory_order_acquire)) {
+        continue;
+      }
       uint8_t *data = NULL;
       size_t sz = 0;
       int action = 0;
       if (read_file_with_policy(g_cfg.positionals[i], TF_LEN_MODE_CORPUS, &data, &sz, &action)) {
         if (action == TF_LEN_CLAMP) ++g_seeds_clamped;
         uint8_t sh[16];
-        bool track_seed = (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256);
         if (track_seed) {
           compute_seed_hash16(data, sz, sh);
           if (is_bad_seed_hash(sh)) {
             ++g_seeds_bad_skipped;
+            atomic_store_explicit(&g_shared_stats->slot_seed_cursor[g_worker_slot], this_seed_idx + 1u,
+                                  memory_order_release);
             free(data);
             continue;
           }
+          atomic_store_explicit(&g_shared_stats->slot_seed_cursor[g_worker_slot], this_seed_idx + 1u,
+                                memory_order_release);
           memcpy(g_shared_stats->active_seed_hash[g_worker_slot], sh, 16u);
           atomic_store_explicit(&g_shared_stats->active_seed_valid[g_worker_slot], 1u, memory_order_release);
-        }
-        if (g_is_respawned_worker && g_cfg.runs > 0 && g_execs >= (uint64_t)g_cfg.runs) {
-          free(data);
-          break;
         }
         uint64_t gained = 0;
         bool ok = execute_one(data, sz, true, &gained);
@@ -7632,8 +7667,16 @@ worker_entry:
             g_seeds_total_loaded);
   }
 
-  /* If corpus is empty and we are allowed to run, seed with a minimal unit (respecting bad_seed_hashes). */
-  if (g_corpus_len == 0 && !g_interrupted && (!deadline_ns || monotonic_ns() < deadline_ns)) {
+  /* If corpus is truly empty (not a -runs=0 respawn after all seeds were already processed/bad),
+   * seed with a minimal unit (respecting bad_seed_hashes). */
+  bool had_seed_inputs = (g_seed_walk_idx > 0u) ||
+                         (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256 &&
+                          atomic_load_explicit(&g_shared_stats->slot_seed_cursor[g_worker_slot],
+                                               memory_order_acquire) > 0u);
+  bool allow_empty_fallback = !(g_cfg.runs == 0 && had_seed_inputs) &&
+                              !(g_is_respawned_worker && g_cfg.runs > 0 && g_execs >= (uint64_t)g_cfg.runs);
+  if (g_corpus_len == 0 && allow_empty_fallback && !g_interrupted &&
+      (!deadline_ns || monotonic_ns() < deadline_ns)) {
     uint8_t cand_seeds[3][1] = {{'\n'}, {'A'}, {'0'}};
     size_t cand_lens[3] = {g_cfg.only_ascii ? 1u : 0u, 1u, 1u};
     bool track_seed = (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256);

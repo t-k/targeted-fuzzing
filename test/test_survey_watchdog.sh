@@ -21,7 +21,17 @@ printf 'a' >"$W/s0"; printf 'hang' >"$W/s1"; printf 'b' >"$W/s2"
 printf '%s\n' "$W/s0" "$W/s1" "$W/s2" >"$W/seeds"
 printf '0000000000000001\t0\t1\t2\t0\tnot reached\n' >"$W/mutants.tsv"
 start=$(date +%s)
-rc=0; timeout 60 "$W/survey" -t 1 "$W/mutants.tsv" "$W/seeds" >"$W/out" 2>"$W/err" || rc=$?
+rc=0
+python3 - "$W/survey" "$W/mutants.tsv" "$W/seeds" "$W/out" "$W/err" <<'PY' || rc=$?
+import subprocess, sys
+survey, mutants, seeds, out_p, err_p = sys.argv[1:6]
+with open(out_p, "wb") as fout, open(err_p, "wb") as ferr:
+    try:
+        p = subprocess.run([survey, "-t", "1", mutants, seeds], stdout=fout, stderr=ferr, timeout=60)
+        raise SystemExit(p.returncode)
+    except subprocess.TimeoutExpired:
+        raise SystemExit(124)
+PY
 [ "$rc" -eq 0 ] || { echo "FAIL: tf_survey exited $rc (124: did not finish in 60 s)"; exit 1; }
 secs=$(( $(date +%s) - start ))
 grep -q 'watchdog: seed 1' "$W/err" || { echo "FAIL: no watchdog message"; cat "$W/err"; exit 1; }

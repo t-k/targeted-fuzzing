@@ -36,12 +36,8 @@ skip_postcheck=0
 out_path="a.out"
 TMP_RSP_DIR=""
 RSP_IDX=0
-LOCK_OWNED_DIR=""
+skip_next_arg=0
 cleanup_on_exit() {
-  if [ -n "$LOCK_OWNED_DIR" ]; then
-    rm -f "$LOCK_OWNED_DIR/pid" 2>/dev/null || true
-    rmdir "$LOCK_OWNED_DIR" 2>/dev/null || true
-  fi
   if [ -n "$TMP_RSP_DIR" ]; then
     rm -rf "$TMP_RSP_DIR"
   fi
@@ -53,6 +49,11 @@ while [ "$i" -lt "$n" ]; do
   arg=$1
   shift
   i=$((i + 1))
+  if [ "$skip_next_arg" -eq 1 ]; then
+    skip_next_arg=0
+    set -- "$@" "$arg"
+    continue
+  fi
   case "$arg" in
     -o|--output)
       set -- "$@" "$arg"
@@ -134,14 +135,16 @@ if has_fuzzer:
     with open(dst, "w", encoding="utf-8", errors="surrogateescape") as f:
         for t in out:
             f.write(shlex.quote(t) + "\n")
-print(f"{has_fuzzer} {compile_only} {is_shared}")
+print(f"{has_fuzzer} {compile_only} {is_shared} {1 if skip_next else 0}")
 PY
         )
         rsp_hf=$(printf '%s' "$rsp_flags" | awk '{print $1}')
         rsp_co=$(printf '%s' "$rsp_flags" | awk '{print $2}')
         rsp_sh=$(printf '%s' "$rsp_flags" | awk '{print $3}')
+        rsp_sn=$(printf '%s' "$rsp_flags" | awk '{print $4}')
         [ "$rsp_co" = "1" ] && compile_only=1
         [ "$rsp_sh" = "1" ] && is_shared=1
+        [ "$rsp_sn" = "1" ] && skip_next_arg=1
         if [ "$rsp_hf" = "1" ]; then
           has_fuzzer=1
           set -- "$@" "@$tmp_rsp"
@@ -233,7 +236,7 @@ if [ "$has_pgs" -eq 1 ]; then
 fi
 
 # Never build libtf_fuzzer.a with pgs-cc/pgs-cxx (which injects ASan+UBSan by default).
-# Serialize concurrent auto-builds with an atomic mkdir lock to avoid parallel .o/.a clobbering.
+# Serialize concurrent auto-builds with OS-managed fcntl.flock() (auto-released on SIGKILL).
 if [ ! -f "$LIB" ] && [ -f "$ROOT/Makefile" ]; then
   ENGINE_CC="${TF_ENGINE_CC:-}"
   if [ -z "$ENGINE_CC" ]; then
@@ -243,45 +246,15 @@ if [ ! -f "$LIB" ] && [ -f "$ROOT/Makefile" ]; then
     esac
   fi
   mkdir -p "$ROOT/build"
-  LOCK_DIR="$ROOT/build/.tf-cc-engine.lock"
-  lock_acquired=0
-  lock_tries=0
-  while [ "$lock_tries" -lt 300 ]; do
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-      lock_acquired=1
-      LOCK_OWNED_DIR="$LOCK_DIR"
-      printf '%s\n' "$$" >"$LOCK_DIR/pid" 2>/dev/null || true
-      break
-    fi
-    [ -f "$LIB" ] && break
-    # Reclaim stale lock if the owning process died (e.g. SIGKILL) after writing its PID.
-    if [ -f "$LOCK_DIR/pid" ]; then
-      owner_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
-      case "$owner_pid" in
-        *[!0-9]*|"") ;;
-        *)
-          if ! kill -0 "$owner_pid" 2>/dev/null; then
-            rm -f "$LOCK_DIR/pid" 2>/dev/null || true
-            rmdir "$LOCK_DIR" 2>/dev/null || true
-            continue
-          fi
-          ;;
-      esac
-    fi
-    sleep 0.1
-    lock_tries=$((lock_tries + 1))
-  done
-  if [ "$lock_acquired" -eq 1 ]; then
-    if [ ! -f "$LIB" ]; then
-      make -C "$ROOT" CC="$ENGINE_CC" engine >/dev/null
-    fi
-    rm -f "$LOCK_DIR/pid" 2>/dev/null || true
-    rmdir "$LOCK_DIR" 2>/dev/null || true
-    LOCK_OWNED_DIR=""
-  elif [ ! -f "$LIB" ]; then
-    echo "$(basename "$0"): error: timed out waiting for engine build lock '$LOCK_DIR' and '$LIB' was not created" >&2
-    exit 1
-  fi
+  python3 - "$ROOT" "$LIB" "$ENGINE_CC" <<'PY'
+import fcntl, os, subprocess, sys
+root, lib, engine_cc = sys.argv[1], sys.argv[2], sys.argv[3]
+lock_path = os.path.join(root, "build", ".tf-cc-engine.flock")
+with open(lock_path, "a+") as lf:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    if not os.path.isfile(lib):
+        subprocess.run(["make", "-C", root, f"CC={engine_cc}", "engine"], stdout=subprocess.DEVNULL, check=True)
+PY
 fi
 
 if [ "$has_fuzzer" -eq 1 ] && [ "$compile_only" -eq 0 ] && [ "$is_shared" -eq 0 ]; then

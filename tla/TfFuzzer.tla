@@ -164,6 +164,7 @@ Next ==
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 
 OriginalSeedsIntact == origSeedsIntact = TRUE
+EmptyCorpusRunsAtLeastOne == (InitSeeds = 0 /\ phase = "done_ok") => runs >= 1
 RunsBounded == runs <= (IF InitSeeds = 0 THEN (IF MaxRuns < 1 THEN 1 ELSE MaxRuns) ELSE (IF InitSeeds > MaxRuns THEN InitSeeds ELSE MaxRuns))
 ArtifactOnlyOnFailure ==
     /\ artifactSaved \in 0..1

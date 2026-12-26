@@ -57,6 +57,20 @@ check_model TfBoundary publish-while-running 's/phase\x27 = IF hit THEN "done" E
 check_model TfFuzzer overwrite-original-seed 's/origSeedsIntact\x27 = origSeedsIntact/origSeedsIntact\x27 = IF newCov THEN FALSE ELSE origSeedsIntact/'
 # OOM exits 0 instead of 77.
 check_model TfFuzzer oom-exits-ok 's/phase\x27 = "done_oom"\n         \/\\ summaryStatus\x27 = "oom"\n         \/\\ exitCode\x27 = 77/phase\x27 = "done_oom"\n         \/\\ summaryStatus\x27 = "oom"\n         \/\\ exitCode\x27 = 0/'
+# Empty corpus skips fallback execution (runs=0 on done_ok).
+mkdir -p "$W/TfFuzzerEmpty-skip-fallback"
+perl -0pe 's/runs\x27 = runs \+ 1\n    \/\\ corpusCount\x27 = 1\n    \/\\ IF runs \+ 1 >= MaxRuns/runs\x27 = runs\n    \/\\ corpusCount\x27 = 0\n    \/\\ IF runs >= MaxRuns/' TfFuzzer.tla >"$W/TfFuzzerEmpty-skip-fallback/TfFuzzer.tla"
+cp TfFuzzerEmpty.cfg "$W/TfFuzzerEmpty-skip-fallback/"
+if (cd "$W/TfFuzzerEmpty-skip-fallback" && tla2tools -workers 2 -metadir "$W/TfFuzzerEmpty-skip-fallback/states" TfFuzzer.tla -config TfFuzzerEmpty.cfg >log 2>&1); then
+  echo "NOT CAUGHT TfFuzzerEmpty/skip-fallback"
+  fail=1
+elif grep -qE 'is violated(\.| by the initial state:)|Temporal properties were violated\.' "$W/TfFuzzerEmpty-skip-fallback/log"; then
+  echo "caught TfFuzzerEmpty/skip-fallback: $(grep -m1 -E 'is violated(\.| by the initial state:)|Temporal properties were violated\.' "$W/TfFuzzerEmpty-skip-fallback/log" | cut -c1-110)"
+else
+  echo "TLC ERROR TfFuzzerEmpty/skip-fallback:"
+  tail -n 20 "$W/TfFuzzerEmpty-skip-fallback/log"
+  fail=1
+fi
 
 # --- TfMinimize broken variants ---
 # Saving without O_EXCL clobbers existing destination file.

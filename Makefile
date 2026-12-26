@@ -141,6 +141,7 @@ verify-tla:
 	cd tla && tla2tools -workers 4 -metadir $(CURDIR)/build/tla-states TfCampaign.tla -config TfCampaign.cfg | grep -q 'No error has been found'
 	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-boundary-states TfBoundary.tla -config TfBoundary.cfg | grep -q 'No error has been found'
 	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-fuzzer-states TfFuzzer.tla -config TfFuzzer.cfg | grep -q 'No error has been found'
+	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-fuzzer-empty-states TfFuzzer.tla -config TfFuzzerEmpty.cfg | grep -q 'No error has been found'
 	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-minimize-states TfMinimize.tla -config TfMinimize.cfg | grep -q 'No error has been found'
 	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-fork-states TfFork.tla -config TfFork.cfg | grep -q 'No error has been found'
 	cd tla && tla2tools -workers 2 -metadir $(CURDIR)/build/tla-campaign-status-states TfCampaignStatus.tla -config TfCampaignStatus.cfg | grep -q 'No error has been found'
