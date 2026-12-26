@@ -1332,4 +1332,103 @@ grep -q "TF_FUZZER: oom (malloc_bytes=" "$W/mlim1.log" || { echo "FAIL P1-2 miss
 "$W/malloc_lim" -rss_limit_mb=32 -malloc_limit_mb=128 -runs=1 -tf_summary="$W/mlim2.json" "$W/mlim_corp" >/dev/null 2>"$W/mlim2.log"
 "$W/malloc_lim" -rss_limit_mb=32 -malloc_limit_mb=0 -runs=1 -tf_summary="$W/mlim3.json" "$W/mlim_corp" >/dev/null 2>"$W/mlim3.log"
 
+# P2-2: minimize reproduces exit(0) and malloc_limit_mb OOM
+cat >"$W/min_exit0.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+  if (n >= 2 && d[0] == 'E' && d[1] == 'X') exit(0);
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -O1 -fsanitize=fuzzer "$W/min_exit0.c" -o "$W/min_exit0"
+printf 'EXzzzzzz' >"$W/ex0.in"
+"$W/min_exit0" -minimize_crash=1 -runs=50 -exact_artifact_path="$W/ex0.min" "$W/ex0.in" >/dev/null 2>"$W/ex0_min.log"
+[ -f "$W/ex0.min" ] && [ "$(wc -c <"$W/ex0.min" | tr -d ' ')" -eq 2 ] || { echo "FAIL P2-2 minimize exit(0)"; cat "$W/ex0_min.log"; exit 1; }
+
+printf 'ABCD' >"$W/mlim.in"
+"$W/malloc_lim" -minimize_crash=1 -rss_limit_mb=32 -runs=20 -exact_artifact_path="$W/mlim.min" "$W/mlim.in" >/dev/null 2>"$W/mlim_min.log"
+[ -f "$W/mlim.min" ] && [ "$(wc -c <"$W/mlim.min" | tr -d ' ')" -eq 0 ] || { echo "FAIL P2-2 minimize oom"; cat "$W/mlim_min.log"; exit 1; }
+
+# P2-3: timed-out merge reports MERGE-INCOMPLETE and incomplete summary
+mkdir -p "$W/m_inc_dst" "$W/m_inc_src"
+printf 'F' >"$W/m_inc_src/01_s"
+printf 'S1' >"$W/m_inc_src/02_s"
+printf 'S2' >"$W/m_inc_src/03_s"
+printf 'S3' >"$W/m_inc_src/04_s"
+"$W/merge_slow" -merge=1 -max_total_time=1 -tf_summary="$W/m_inc.json" "$W/m_inc_dst" "$W/m_inc_src" >/dev/null 2>"$W/m_inc.log"
+grep -q "MERGE-INCOMPLETE: unprocessed=" "$W/m_inc.log" || { echo "FAIL P2-3 missing MERGE-INCOMPLETE"; cat "$W/m_inc.log"; exit 1; }
+python3 - "$W/m_inc.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["status"] == "incomplete", d
+assert d["merge_complete"] is False, d
+assert d["merge_unprocessed"] > 0, d
+PY
+
+# P2-5: fork workers exit when supervisor is SIGKILLed
+mkdir -p "$W/orphan_corp"
+printf 'x' >"$W/orphan_corp/s0"
+"$W/simple_ok" -fork=2 -max_total_time=30 "$W/orphan_corp" >/dev/null 2>"$W/orphan.log" &
+sup_pid=$!
+sleep 0.4
+children=$(pgrep -P "$sup_pid" || true)
+kill -9 "$sup_pid" 2>/dev/null || true
+wait "$sup_pid" 2>/dev/null || true
+sleep 1.2
+for cpid in $children; do
+  if kill -0 "$cpid" 2>/dev/null; then
+    kill -9 "$cpid" 2>/dev/null || true
+    echo "FAIL P2-5 orphan fork worker $cpid still alive after supervisor SIGKILL"
+    exit 1
+  fi
+done
+
+# P2-6: fork worker calling _exit(2) recovers input and continues under -ignore_crashes=1
+cat >"$W/exit2_fork.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <unistd.h>
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+  if (n >= 1 && d[0] == 'Q') _exit(2);
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -O1 -fsanitize=fuzzer "$W/exit2_fork.c" -o "$W/exit2_fork"
+mkdir -p "$W/ex2_corp" "$W/ex2_art"
+printf 'Q123' >"$W/ex2_corp/s0"
+set +e
+"$W/exit2_fork" -fork=1 -runs=5 -artifact_prefix="$W/ex2_art/" -tf_summary="$W/ex2.json" "$W/ex2_corp" >/dev/null 2>"$W/ex2.log"
+rc_ex2=$?
+set -e
+[ "$rc_ex2" -eq 77 ] || { echo "FAIL P2-6 _exit(2) in fork expected rc=77 got $rc_ex2"; cat "$W/ex2.log"; exit 1; }
+ex2_art=$(find "$W/ex2_art" -maxdepth 1 -type f -name 'crash-*' | head -n 1)
+[ -n "$ex2_art" ] && [ "$(cat "$ex2_art")" = "Q123" ] || { echo "FAIL P2-6 _exit(2) artifact not recovered"; cat "$W/ex2.log"; exit 1; }
+
+# P2-7: custom mutator infinite loop interrupted by SIGINT exits 130
+cat >"$W/hang_mut.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+static volatile uint64_t g_mspin;
+size_t LLVMFuzzerCustomMutator(uint8_t *d, size_t n, size_t max_n, unsigned int seed) {
+  (void)d; (void)n; (void)max_n; (void)seed;
+  for (;;) g_mspin++;
+  return n;
+}
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) { (void)d; (void)n; return 0; }
+EOF
+"$ROOT/bin/tf-cc" -O1 -fsanitize=fuzzer "$W/hang_mut.c" -o "$W/hang_mut"
+mkdir -p "$W/hmut_corp"
+printf 'a' >"$W/hmut_corp/s0"
+"$W/hang_mut" -runs=10 "$W/hmut_corp" >/dev/null 2>"$W/hmut.log" &
+hmut_pid=$!
+sleep 0.3
+kill -INT "$hmut_pid" 2>/dev/null || true
+set +e
+wait "$hmut_pid"
+rc_hmut=$?
+set -e
+[ "$rc_hmut" -eq 130 ] || { echo "FAIL P2-7 custom mutator SIGINT expected 130 got $rc_hmut"; cat "$W/hmut.log"; exit 1; }
+
 echo "test_fuzzer_reliability.sh: ALL OK"

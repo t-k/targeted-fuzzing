@@ -42,6 +42,9 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -241,6 +244,7 @@ typedef struct {
   _Atomic uint32_t bad_seed_count;
   uint8_t bad_seed_hashes[TF_BAD_SEED_MAX][16];
   _Atomic uint32_t saw_leak;
+  _Atomic uint32_t deadline_stop;
   _Atomic int last_crash_sig;
   _Atomic uint32_t warn_len_limits_emitted;
   _Atomic uint32_t warn_bad_seeds_emitted;
@@ -1542,9 +1546,15 @@ static _Atomic uint64_t g_exec_id = 0;
 static _Atomic uint64_t g_watchdog_timed_out_id = 0;
 static _Atomic uint64_t g_watchdog_oom_id = 0;
 static _Atomic bool g_in_target_atomic = false;
+static _Atomic bool g_in_mutator_atomic = false;
 static _Atomic bool g_crash_in_progress = false;
+static _Atomic uintptr_t g_crash_owner_tid = 0;
 static _Atomic bool g_progress_due = false;
 static uint64_t g_watchdog_deadline_ns = 0;
+static pid_t g_parent_pid = 0;
+static bool g_merge_has_stats = false;
+static bool g_merge_complete = true;
+static uint64_t g_merge_unprocessed = 0;
 
 static uint64_t update_rss_kb(void);
 
@@ -1568,16 +1578,26 @@ static void *watchdog_loop(void *arg) {
       atomic_store_explicit(&g_progress_due, true, memory_order_relaxed);
       next_progress_ns = now + UINT64_C(2000000000);
     }
+    if (g_parent_pid > 1 && getppid() != g_parent_pid) {
+      atomic_store_explicit(&g_interrupted, 1, memory_order_release);
+      g_interrupt_sig = SIGTERM;
+      pthread_kill(g_main_thread, SIGTERM);
+    }
     if (g_watchdog_deadline_ns && now >= g_watchdog_deadline_ns) {
       atomic_store_explicit(&g_time_expired, true, memory_order_relaxed);
+      if (atomic_load_explicit(&g_in_mutator_atomic, memory_order_acquire) &&
+          !atomic_load_explicit(&g_crash_in_progress, memory_order_acquire)) {
+        pthread_kill(g_main_thread, SIGALRM);
+      }
     }
     if (atomic_load_explicit(&g_interrupted, memory_order_acquire) &&
         !atomic_load_explicit(&g_crash_in_progress, memory_order_acquire)) {
-      if (atomic_load_explicit(&g_in_target_atomic, memory_order_acquire)) {
+      if (atomic_load_explicit(&g_in_target_atomic, memory_order_acquire) ||
+          atomic_load_explicit(&g_in_mutator_atomic, memory_order_acquire)) {
         if (intr_since_ns == 0) {
           intr_since_ns = now;
         } else if (now >= intr_since_ns && (now - intr_since_ns) >= UINT64_C(200000000)) {
-          /* Target still hung 200 ms after SIGINT/SIGTERM: deliver SIGALRM to interrupt cleanly. */
+          /* Target or custom mutator still hung 200 ms after SIGINT/SIGTERM: deliver SIGALRM to interrupt cleanly. */
           pthread_kill(g_main_thread, SIGALRM);
           intr_since_ns = now;
         }
@@ -1800,6 +1820,12 @@ static bool write_summary_impl(const char *status, int exit_code, int sig, bool 
   ok = ok && append_u64_checked(buf, &p, sizeof buf, g_cfg.seed);
   ok = ok && append_str_checked(buf, &p, sizeof buf, "\",\"max_rss_kb\":");
   ok = ok && append_u64_checked(buf, &p, sizeof buf, atomic_load_explicit(&g_cached_rss_kb, memory_order_relaxed));
+  if (g_merge_has_stats) {
+    ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"merge_complete\":");
+    ok = ok && append_str_checked(buf, &p, sizeof buf, g_merge_complete ? "true" : "false");
+    ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"merge_unprocessed\":");
+    ok = ok && append_u64_checked(buf, &p, sizeof buf, g_merge_unprocessed);
+  }
   ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"artifact_path\":\"");
   ok = ok && append_json_escaped_checked(buf, &p, sizeof buf, g_saved_artifact);
   ok = ok && append_str_checked(buf, &p, sizeof buf, "\"}\n");
@@ -2478,7 +2504,9 @@ static void handle_crash_signal(int sig) {
     }
   }
   bool is_intr_alarm = (sig == SIGALRM) &&
-                       (atomic_load_explicit(&g_interrupted, memory_order_acquire) != 0);
+                       (atomic_load_explicit(&g_interrupted, memory_order_acquire) != 0 ||
+                        (atomic_load_explicit(&g_time_expired, memory_order_acquire) &&
+                         atomic_load_explicit(&g_in_mutator_atomic, memory_order_acquire)));
   bool is_oom = (sig == SIGALRM) && !is_intr_alarm &&
                 atomic_load_explicit(&g_oom_triggered, memory_order_acquire);
   if (sig == SIGALRM && !is_intr_alarm) {
@@ -2493,9 +2521,11 @@ static void handle_crash_signal(int sig) {
     }
   }
   if (is_intr_alarm) {
-    if (!g_in_target) return;
+    if (!g_in_target && !atomic_load_explicit(&g_in_mutator_atomic, memory_order_acquire)) return;
     if (atomic_exchange_explicit(&g_crash_in_progress, true, memory_order_acq_rel)) return;
     alarm(0);
+    bool was_deadline = (atomic_load_explicit(&g_interrupted, memory_order_acquire) == 0 &&
+                         atomic_load_explicit(&g_time_expired, memory_order_acquire));
     if (g_shared_stats) {
       if (g_worker_slot >= 0 && g_worker_slot < 256) {
         atomic_store_explicit(&g_shared_stats->worker_flushed[g_worker_slot], 1u, memory_order_release);
@@ -2507,16 +2537,29 @@ static void handle_crash_signal(int sig) {
       }
     }
     if (!g_suppress_child_io) {
-      write_summary_safe("interrupted", TF_EXIT_INTERRUPT, g_interrupt_sig ? (int)g_interrupt_sig : SIGINT);
+      if (was_deadline) {
+        write_summary_safe("ok", TF_EXIT_OK, 0);
+      } else {
+        write_summary_safe("interrupted", TF_EXIT_INTERRUPT, g_interrupt_sig ? (int)g_interrupt_sig : SIGINT);
+      }
       write_final_stats_safe();
     }
-    _exit(TF_EXIT_INTERRUPT);
+    _exit(was_deadline ? TF_EXIT_OK : TF_EXIT_INTERRUPT);
   }
   if (g_suppress_child_io) _exit(TF_EXIT_CRASH);
+  uintptr_t self_tid = (uintptr_t)pthread_self();
   if (atomic_exchange_explicit(&g_crash_in_progress, true, memory_order_acq_rel)) {
     if (sig == SIGALRM) return;
-    _exit(TF_EXIT_CRASH);
+    if (atomic_load_explicit(&g_crash_owner_tid, memory_order_acquire) == self_tid) {
+      _exit(TF_EXIT_CRASH);
+    }
+    /* Another thread is currently writing the artifact and summary; pause until it calls _exit(). */
+    for (;;) {
+      struct timespec wait_ts = {1, 0};
+      nanosleep(&wait_ts, NULL);
+    }
   }
+  atomic_store_explicit(&g_crash_owner_tid, self_tid, memory_order_release);
   g_crash_handled = 1;
   g_crash_count = 1;
   alarm(0);
@@ -2538,6 +2581,7 @@ static void handle_crash_signal(int sig) {
     append_u64_checked(msg, &p, sizeof msg, g_cfg.rss_limit_mb);
     append_str_checked(msg, &p, sizeof msg, ", execs=");
     append_u64_checked(msg, &p, sizeof msg, g_execs);
+    append_str_checked(msg, &p, sizeof msg, ", source=rss_polling");
   } else {
     append_str_checked(msg, &p, sizeof msg, " (signal=");
     append_u64_checked(msg, &p, sizeof msg, (uint64_t)sig);
@@ -2576,8 +2620,18 @@ static void handle_crash_signal(int sig) {
   _exit(TF_EXIT_CRASH);
 }
 
+static volatile sig_atomic_t g_in_lsan_probe = 0;
+static volatile sig_atomic_t g_lsan_probe_fd = -1;
+
 static void handle_malloc_oom_safe(size_t alloc_size) {
-  if (g_suppress_child_io) _exit(TF_EXIT_CRASH);
+  if (g_suppress_child_io) {
+    int fd = (int)g_lsan_probe_fd;
+    if (fd >= 0) {
+      char tag = 'O';
+      (void)write(fd, &tag, 1u);
+    }
+    _exit(TF_EXIT_CRASH);
+  }
   if (atomic_exchange_explicit(&g_crash_in_progress, true, memory_order_acq_rel)) {
     return;
   }
@@ -2622,18 +2676,26 @@ static void handle_malloc_oom_safe(size_t alloc_size) {
 }
 
 static void handle_interrupt_signal(int sig) {
+  if (sig == SIGTERM && g_shared_stats &&
+      atomic_load_explicit(&g_shared_stats->deadline_stop, memory_order_acquire) != 0u) {
+    /* Fork supervisor signaled a normal -max_total_time deadline stop: exit loop cleanly so LSan runs. */
+    atomic_store_explicit(&g_time_expired, true, memory_order_release);
+    return;
+  }
   g_interrupt_sig = sig;
-  atomic_store_explicit(&g_interrupted, 1, memory_order_release);
+  int prev = atomic_exchange_explicit(&g_interrupted, 1, memory_order_acq_rel);
   if (atomic_load_explicit(&g_crash_in_progress, memory_order_acquire)) return;
-  if (g_in_target && !g_watchdog_active && !g_intr_alarm_armed) {
+  if (prev != 0) {
+    /* Second SIGINT/SIGTERM: exit immediately even if stuck in a custom mutator. */
+    _exit(TF_EXIT_INTERRUPT);
+  }
+  if ((g_in_target || atomic_load_explicit(&g_in_mutator_atomic, memory_order_acquire)) &&
+      !g_watchdog_active && !g_intr_alarm_armed) {
     /* Give fast targets a 1s grace period to return and flush stats cleanly; hung targets exit via SIGALRM. */
     g_intr_alarm_armed = 1;
     alarm(1);
   }
 }
-
-static volatile sig_atomic_t g_in_lsan_probe = 0;
-static volatile sig_atomic_t g_lsan_probe_fd = -1;
 
 static void handle_asan_death(void) {
   if (g_suppress_child_io) {
@@ -2701,7 +2763,14 @@ static void handle_asan_death(void) {
 
 static void handle_target_atexit(void) {
   if (!g_in_target) return;
-  if (g_suppress_child_io) _exit(TF_EXIT_CRASH);
+  if (g_suppress_child_io) {
+    int fd = (int)g_lsan_probe_fd;
+    if (fd >= 0) {
+      char tag = 'X';
+      (void)write(fd, &tag, 1u);
+    }
+    _exit(TF_EXIT_CRASH);
+  }
   if (atomic_exchange_explicit(&g_crash_in_progress, true, memory_order_acq_rel)) return;
   g_crash_handled = 1;
   g_crash_count = 1;
@@ -3373,6 +3442,7 @@ static size_t tf_default_mutate(uint8_t *data, size_t size, size_t max_size, uin
             if (tmp) {
               size_t n = LLVMFuzzerCustomCrossOver(data, size, other->data, other->size, tmp, max_size,
                                                    (unsigned int)rng_next(s));
+              clear_counters();
               if (n > 0 && n <= max_size) {
                 memcpy(data, tmp, n);
                 size = n;
@@ -4187,6 +4257,7 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
           (void)append_u64_checked(obuf, &op, sizeof obuf - 3u, g_cfg.rss_limit_mb);
           (void)append_str_checked(obuf, &op, sizeof obuf - 3u, ", execs=");
           (void)append_u64_checked(obuf, &op, sizeof obuf - 3u, g_execs);
+          (void)append_str_checked(obuf, &op, sizeof obuf - 3u, ", source=rss_polling");
           if (saved) {
             (void)append_str_checked(obuf, &op, sizeof obuf - 3u, ", artifact=");
             (void)append_str_checked(obuf, &op, sizeof obuf - 3u, g_saved_artifact);
@@ -5212,8 +5283,39 @@ static bool save_file_excl(const char *path, const uint8_t *data, size_t size, i
   }
   if (ok) {
     if (link(tmp, path) != 0) {
-      ok = false;
-      if (out_errno) *out_errno = errno;
+      int lerr = errno;
+      if (lerr == EXDEV || lerr == EPERM || lerr == EOPNOTSUPP || lerr == ENOSYS || lerr == EMLINK) {
+        int dfd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, umask_file_mode());
+        if (dfd >= 0) {
+          size_t r2 = size;
+          const uint8_t *s2 = data;
+          bool ok2 = true;
+          while (r2 > 0) {
+            ssize_t w = write(dfd, s2, r2);
+            if (w <= 0) {
+              ok2 = false;
+              if (out_errno) *out_errno = errno;
+              break;
+            }
+            s2 += (size_t)w;
+            r2 -= (size_t)w;
+          }
+          if (close(dfd) != 0) {
+            ok2 = false;
+            if (out_errno) *out_errno = errno;
+          }
+          if (!ok2) {
+            unlink(path);
+            ok = false;
+          }
+        } else {
+          ok = false;
+          if (out_errno) *out_errno = errno;
+        }
+      } else {
+        ok = false;
+        if (out_errno) *out_errno = lerr;
+      }
     }
   }
   unlink(tmp);
@@ -5351,7 +5453,10 @@ typedef struct {
 } merge_shared_hdr;
 
 static bool run_merge_isolated(const merge_item *items, size_t len, uint8_t *keep_flags,
-                               bool record_keep, uint64_t deadline_ns, size_t *out_skipped_crashes) {
+                               bool record_keep, uint64_t deadline_ns, size_t *out_skipped_crashes,
+                               size_t *out_unprocessed, bool *out_timed_out) {
+  if (out_unprocessed) *out_unprocessed = 0;
+  if (out_timed_out) *out_timed_out = false;
   if (len == 0) return true;
   size_t shm_sz = sizeof(merge_shared_hdr) + (record_keep ? len : 0u);
   void *shm = mmap(NULL, shm_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -5429,13 +5534,28 @@ static bool run_merge_isolated(const merge_item *items, size_t len, uint8_t *kee
       }
       nanosleep(&nap, NULL);
     }
-    if (!ok || killed_for_stop) break;
+    if (!ok || killed_for_stop) {
+      if (killed_for_stop && !g_interrupted && deadline_ns && monotonic_ns() >= deadline_ns) {
+        if (out_timed_out) *out_timed_out = true;
+      }
+      size_t cur = atomic_load_explicit(&hdr->cur_idx, memory_order_acquire);
+      if (cur < next_idx) cur = next_idx;
+      if (out_unprocessed && cur < len) *out_unprocessed = len - cur;
+      break;
+    }
     if (atomic_load_explicit(&hdr->infra_error, memory_order_acquire) != 0u) {
       ok = false;
       break;
     }
     bool child_completed = atomic_load_explicit(&hdr->completed, memory_order_acquire) != 0u;
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && child_completed) {
+      if (!g_interrupted && deadline_ns && monotonic_ns() >= deadline_ns) {
+        size_t cur = atomic_load_explicit(&hdr->cur_idx, memory_order_acquire);
+        if (cur + 1u < len) {
+          if (out_timed_out) *out_timed_out = true;
+          if (out_unprocessed) *out_unprocessed = len - (cur + 1u);
+        }
+      }
       break;
     }
     size_t failed_idx = atomic_load_explicit(&hdr->cur_idx, memory_order_acquire);
@@ -5493,7 +5613,10 @@ static int run_merge_mode(uint64_t deadline_ns) {
     return TF_EXIT_CONFIG;
   }
   size_t skipped_crashes = 0;
-  if (!run_merge_isolated(dest_items, dest_len, NULL, false, deadline_ns, &skipped_crashes)) {
+  size_t dest_unprocessed = 0;
+  bool dest_timed_out = false;
+  if (!run_merge_isolated(dest_items, dest_len, NULL, false, deadline_ns, &skipped_crashes,
+                          &dest_unprocessed, &dest_timed_out)) {
     for (size_t j = 0; j < dest_len; ++j) free(dest_items[j].path);
     free(dest_items);
     munmap(scov, cov_sz);
@@ -5533,7 +5656,10 @@ static int run_merge_mode(uint64_t deadline_ns) {
 
   uint64_t dest_edges = 0, dest_ft = 0;
   count_shared_cov_and_ft(&dest_edges, &dest_ft);
-  bool iso_ok = run_merge_isolated(items, len, keep_flags, true, deadline_ns, &skipped_crashes);
+  size_t src_unprocessed = 0;
+  bool src_timed_out = false;
+  bool iso_ok = run_merge_isolated(items, len, keep_flags, true, deadline_ns, &skipped_crashes,
+                                   &src_unprocessed, &src_timed_out);
   size_t merged = 0;
   bool save_failed = !iso_ok;
   /* Always flush already-selected inputs even if the evaluation phase hit deadline or SIGINT. */
@@ -5602,10 +5728,21 @@ static int run_merge_mode(uint64_t deadline_ns) {
     write_summary_safe("error", TF_EXIT_CONFIG, 0);
     return TF_EXIT_CONFIG;
   }
+  size_t total_unprocessed = dest_unprocessed + src_unprocessed;
+  bool merge_timed_out = dest_timed_out || src_timed_out || (total_unprocessed > 0 && !g_interrupted);
+  g_merge_has_stats = true;
+  g_merge_unprocessed = (uint64_t)total_unprocessed;
+  g_merge_complete = (!g_interrupted && !merge_timed_out && total_unprocessed == 0);
   fprintf(stderr, "MERGE-OUTER: %zu new files with %" PRIu64 " new features added to %s (skipped_crashes=%zu)%s\n",
-          merged, added_ft, dest_dir, skipped_crashes, g_interrupted ? " (interrupted)" : "");
+          merged, added_ft, dest_dir, skipped_crashes,
+          g_interrupted ? " (interrupted)" : (merge_timed_out ? " (incomplete: max_total_time)" : ""));
+  if (merge_timed_out && !g_interrupted) {
+    fprintf(stderr, "MERGE-INCOMPLETE: unprocessed=%zu (stopped early due to -max_total_time)\n",
+            total_unprocessed);
+  }
   int rc = g_interrupted ? TF_EXIT_INTERRUPT : TF_EXIT_OK;
-  if (!write_summary_safe(g_interrupted ? "interrupted" : "ok", rc, g_interrupted ? g_interrupt_sig : 0)) {
+  const char *mstatus = g_interrupted ? "interrupted" : (merge_timed_out ? "incomplete" : "ok");
+  if (!write_summary_safe(mstatus, rc, g_interrupted ? g_interrupt_sig : 0)) {
     fprintf(stderr, "TF_FUZZER: failed to write summary: %s\n", g_cfg.summary_path);
     return TF_EXIT_CONFIG;
   }
@@ -5616,33 +5753,33 @@ typedef struct {
   bool crashed;
   bool is_signal;
   bool is_leak;
+  bool is_oom;
+  bool is_exit0;
   int code;
   bool infra_error;
 } crash_outcome;
 
 static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uint64_t deadline_ns, bool check_leaks) {
-  crash_outcome res = {false, false, false, 0, false};
+  crash_outcome res = {false, false, false, false, false, 0, false};
   if (g_interrupted || (deadline_ns && monotonic_ns() >= deadline_ns)) {
     res.infra_error = true;
     return res;
   }
   int lpipe[2] = {-1, -1};
   bool use_lsan = check_leaks && g_cfg.detect_leaks && (g_lsan_check != NULL);
-  if (use_lsan) {
-    if (pipe(lpipe) != 0) {
-      res.infra_error = true;
-      return res;
-    }
-    int rfl = fcntl(lpipe[0], F_GETFL, 0);
-    if (rfl >= 0) (void)fcntl(lpipe[0], F_SETFL, rfl | O_NONBLOCK);
-    (void)fcntl(lpipe[0], F_SETFD, FD_CLOEXEC);
-    (void)fcntl(lpipe[1], F_SETFD, FD_CLOEXEC);
-    if (lpipe[1] <= STDERR_FILENO) {
-      int nfd = fcntl(lpipe[1], F_DUPFD_CLOEXEC, 3);
-      if (nfd >= 0) {
-        close(lpipe[1]);
-        lpipe[1] = nfd;
-      }
+  if (pipe(lpipe) != 0) {
+    res.infra_error = true;
+    return res;
+  }
+  int rfl = fcntl(lpipe[0], F_GETFL, 0);
+  if (rfl >= 0) (void)fcntl(lpipe[0], F_SETFL, rfl | O_NONBLOCK);
+  (void)fcntl(lpipe[0], F_SETFD, FD_CLOEXEC);
+  (void)fcntl(lpipe[1], F_SETFD, FD_CLOEXEC);
+  if (lpipe[1] <= STDERR_FILENO) {
+    int nfd = fcntl(lpipe[1], F_DUPFD_CLOEXEC, 3);
+    if (nfd >= 0) {
+      close(lpipe[1]);
+      lpipe[1] = nfd;
     }
   }
   fflush(NULL);
@@ -5683,12 +5820,22 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
       used_malloc = true;
     }
     if (size) memcpy(exact, data, size);
+    g_lsan_probe_fd = lpipe[1];
+    g_in_target = 1;
+    g_in_user_call = 1;
     (void)LLVMFuzzerTestOneInput(exact, size);
+    g_in_user_call = 0;
+    g_in_target = 0;
     if (g_cfg.timeout_sec > 0) alarm(0);
+    if (g_cfg.rss_limit_mb > 0 && update_rss_kb() > g_cfg.rss_limit_mb * 1024u) {
+      char tag = 'O';
+      (void)write(lpipe[1], &tag, 1u);
+      close(lpipe[1]);
+      _exit(TF_EXIT_CRASH);
+    }
     if (used_malloc) free(exact);
     exact = NULL;
     if (use_lsan) {
-      g_lsan_probe_fd = lpipe[1];
       g_in_lsan_probe = 1;
       int leaked = (g_lsan_check() != 0);
       g_in_lsan_probe = 0;
@@ -5699,8 +5846,9 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
         close(lpipe[1]);
         _exit(TF_EXIT_CRASH);
       }
-      close(lpipe[1]);
     }
+    g_lsan_probe_fd = -1;
+    close(lpipe[1]);
     _exit(0);
   }
   if (lpipe[1] >= 0) close(lpipe[1]);
@@ -5732,6 +5880,8 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
 
   bool saw_leak_tag = false;
   bool saw_lsan_err_tag = false;
+  bool saw_oom_tag = false;
+  bool saw_exit0_tag = false;
   if (lpipe[0] >= 0) {
     char tag = 0;
     ssize_t rn;
@@ -5742,6 +5892,8 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
     if (rn == 1) {
       if (tag == 'L') saw_leak_tag = true;
       else if (tag == 'E') saw_lsan_err_tag = true;
+      else if (tag == 'O') saw_oom_tag = true;
+      else if (tag == 'X') saw_exit0_tag = true;
     }
   }
 
@@ -5758,6 +5910,8 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
       res.crashed = true;
       res.is_signal = false;
       res.is_leak = saw_leak_tag;
+      res.is_oom = saw_oom_tag;
+      res.is_exit0 = saw_exit0_tag;
       res.code = code;
     }
   }
@@ -5768,6 +5922,8 @@ static bool same_crash_kind(crash_outcome orig, crash_outcome cand) {
   if (!cand.crashed || cand.infra_error) return false;
   if (orig.is_signal != cand.is_signal) return false;
   if (orig.is_leak != cand.is_leak) return false;
+  if (orig.is_oom != cand.is_oom) return false;
+  if (orig.is_exit0 != cand.is_exit0) return false;
   return orig.code == cand.code;
 }
 
@@ -6589,6 +6745,7 @@ int main(int argc, char **argv) {
     uint64_t last_shared_ft = 0;
     uint64_t stop_sent_ns = 0;
 
+    pid_t sup_pid = getpid();
     for (unsigned i = 0; i < nworkers && !g_interrupted; ++i) {
       atomic_store_explicit(&g_shared_stats->worker_clean_exit[i], 0u, memory_order_relaxed);
       atomic_store_explicit(&g_shared_stats->active_seed_valid[i], 0u, memory_order_relaxed);
@@ -6596,6 +6753,11 @@ int main(int argc, char **argv) {
       fflush(NULL);
       pid_t pid = fork();
       if (pid == 0) {
+        g_parent_pid = sup_pid;
+#ifdef __linux__
+        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (getppid() != sup_pid) _exit(TF_EXIT_INTERRUPT);
+#endif
         g_is_child = 1;
         g_worker_slot = (int)i;
         g_suppress_stack_trace = g_cfg.ignore_crashes;
@@ -6624,9 +6786,17 @@ int main(int argc, char **argv) {
     struct timespec nap = {0, 2000000L}; /* 2 ms */
     while (active > 0) {
       uint64_t now = monotonic_ns();
+      bool is_deadline_only = (!crash_stop && !respawn_exhausted && !infra_error && !g_interrupted &&
+                               deadline_ns && now >= deadline_ns);
       bool want_stop = crash_stop || respawn_exhausted || infra_error || g_interrupted ||
                        (deadline_ns && now >= deadline_ns);
       if (want_stop) {
+        if (is_deadline_only) {
+          atomic_store_explicit(&g_shared_stats->deadline_stop, 1u, memory_order_release);
+        } else {
+          atomic_store_explicit(&g_shared_stats->deadline_stop, 0u, memory_order_release);
+        }
+        uint64_t grace_ns = is_deadline_only ? UINT64_C(5000000000) : UINT64_C(2000000000);
         if (stop_sent_ns == 0) {
           stop_sent_ns = now;
           for (unsigned i = 0; i < nworkers; ++i) {
@@ -6635,7 +6805,7 @@ int main(int argc, char **argv) {
               kill(pids[i], SIGTERM);
             }
           }
-        } else if (now >= stop_sent_ns && (now - stop_sent_ns) >= UINT64_C(2000000000)) {
+        } else if (now >= stop_sent_ns && (now - stop_sent_ns) >= grace_ns) {
           /* Grace period elapsed: force-kill any hung workers so supervisor always terminates. */
           for (unsigned i = 0; i < nworkers; ++i) {
             if (pids[i] > 0) {
@@ -6663,10 +6833,12 @@ int main(int argc, char **argv) {
             atomic_store_explicit(&g_shared_stats->worker_execs[i], 0u, memory_order_relaxed);
           }
           bool clean = atomic_load_explicit(&g_shared_stats->worker_clean_exit[i], memory_order_acquire) != 0u;
-          bool config_err = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_CONFIG;
-          bool clean_intr = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_INTERRUPT && clean;
+          bool died_in_target =
+              atomic_load_explicit(&g_shared_stats->active_input_valid[i], memory_order_acquire) != 0u;
+          bool config_err = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_CONFIG && !died_in_target;
+          bool clean_intr = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_INTERRUPT && clean && !died_in_target;
           bool explicit_crash = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_CRASH;
-          bool crashed = explicit_crash;
+          bool crashed = explicit_crash || died_in_target;
           if (!crashed && !stop_requested[i] && !clean_intr) {
             crashed = WIFSIGNALED(wstatus) || (!config_err && !clean);
           }
@@ -6681,11 +6853,13 @@ int main(int argc, char **argv) {
           } else if (crashed) {
             ++crash_count;
             atomic_fetch_add_explicit(&g_shared_stats->total_crashes, 1u, memory_order_relaxed);
-            if (WIFSIGNALED(wstatus)) {
-              int wsig = WTERMSIG(wstatus);
-              int expected_sig = 0;
-              (void)atomic_compare_exchange_strong_explicit(&g_shared_stats->last_crash_sig, &expected_sig, wsig,
-                                                            memory_order_release, memory_order_relaxed);
+            if (WIFSIGNALED(wstatus) || died_in_target) {
+              int wsig = WIFSIGNALED(wstatus) ? WTERMSIG(wstatus) : 0;
+              if (wsig > 0) {
+                int expected_sig = 0;
+                (void)atomic_compare_exchange_strong_explicit(&g_shared_stats->last_crash_sig, &expected_sig, wsig,
+                                                              memory_order_release, memory_order_relaxed);
+              }
               bool recovered_art = false;
               uint32_t in_valid = atomic_load_explicit(&g_shared_stats->active_input_valid[i], memory_order_acquire);
               uint64_t in_seq = atomic_load_explicit(&g_shared_stats->active_input_seq[i], memory_order_acquire);
@@ -6702,8 +6876,13 @@ int main(int argc, char **argv) {
                 g_in_supervisor_recovery = 0;
                 g_cur_input = NULL;
                 if (recovered_art) {
-                  fprintf(stderr, "TF_FUZZER: fork worker %u (pid=%ld) terminated by signal %d, artifact=%s\n",
-                          i, (long)done, wsig, g_saved_artifact);
+                  if (wsig > 0) {
+                    fprintf(stderr, "TF_FUZZER: fork worker %u (pid=%ld) terminated by signal %d, artifact=%s\n",
+                            i, (long)done, wsig, g_saved_artifact);
+                  } else {
+                    fprintf(stderr, "TF_FUZZER: fork worker %u (pid=%ld) exited inside target (code=%d), artifact=%s\n",
+                            i, (long)done, WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1, g_saved_artifact);
+                  }
                 } else if (save_err != 0) {
                   report_artifact_save_error_safe("crash", failed_path, save_err);
                 }
@@ -6712,8 +6891,13 @@ int main(int argc, char **argv) {
               }
               atomic_store_explicit(&g_shared_stats->active_input_valid[i], 0u, memory_order_relaxed);
               if (!recovered_art) {
-                fprintf(stderr, "TF_FUZZER: fork worker %u (pid=%ld) terminated by signal %d (no artifact saved by this worker)\n",
-                        i, (long)done, wsig);
+                if (wsig > 0) {
+                  fprintf(stderr, "TF_FUZZER: fork worker %u (pid=%ld) terminated by signal %d (no artifact saved by this worker)\n",
+                          i, (long)done, wsig);
+                } else {
+                  fprintf(stderr, "TF_FUZZER: fork worker %u (pid=%ld) exited inside target (code=%d, no artifact saved)\n",
+                          i, (long)done, WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1);
+                }
               }
             }
             /* When timed and TF_MAX_RESPAWNS is not explicitly pinned, reset stall budget on coverage progress. */
@@ -6750,6 +6934,11 @@ int main(int argc, char **argv) {
               fflush(NULL);
               pid_t npid = fork();
               if (npid == 0) {
+                g_parent_pid = sup_pid;
+#ifdef __linux__
+                (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+                if (getppid() != sup_pid) _exit(TF_EXIT_INTERRUPT);
+#endif
                 g_is_child = 1;
                 g_worker_slot = (int)i;
                 g_saved_artifact[0] = '\0';
@@ -7240,7 +7429,9 @@ worker_entry:
 
     unsigned int mseed = (unsigned int)rng_next(&g_rng);
     g_default_mutator_used = false;
+    atomic_store_explicit(&g_in_mutator_atomic, true, memory_order_release);
     size_t nsz = LLVMFuzzerCustomMutator(work, sz, g_cfg.max_len, mseed);
+    atomic_store_explicit(&g_in_mutator_atomic, false, memory_order_release);
     /* If a target-supplied instrumented custom mutator ran, clear its counters before executing target. */
     if (!g_default_mutator_used) clear_counters();
     if (nsz > g_cfg.max_len) nsz = g_cfg.max_len;
