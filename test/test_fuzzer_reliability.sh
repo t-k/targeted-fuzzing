@@ -1527,7 +1527,7 @@ rc_bex2=$?
 set -e
 [ "$rc_bex2" -eq 77 ] || { echo "FAIL P1-2 >64KiB _exit(2) expected rc=77 got $rc_bex2"; cat "$W/big_ex2.log"; exit 1; }
 
-# P2-7 / P3-4: execute all 62 rows of test/fuzzer_reliability.tsv against real compiled binaries
+# P2-4 / P3-2 / P3-3: execute all 62 rows of test/fuzzer_reliability.tsv with strict assertions & seed.tsv inclusion check
 cat >"$W/pict_target.c" <<'EOF'
 #include <stddef.h>
 #include <stdint.h>
@@ -1540,26 +1540,43 @@ __attribute__((noinline)) static int stack_boom(int d) {
   pad[0] = (char)d;
   return d > 0 ? stack_boom(d + 1) + pad[0] : 0;
 }
-int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
-  if (n == 0) return 0;
-  if (d[0] == 'N') { *(volatile int *)0 = 1; }
-  if (d[0] == 'S') { g_sink = stack_boom(1); }
-  if (d[0] == 'H') { sleep(5); }
-  if (d[0] == 'O') {
+static void trigger_kind(const char *k) {
+  if (!k || !k[0]) return;
+  if (strcmp(k, "crash_null") == 0) { *(volatile int *)0 = 1; }
+  if (strcmp(k, "crash_stack_overflow") == 0) { g_sink = stack_boom(1); }
+  if (strcmp(k, "hang") == 0) { sleep(5); }
+  if (strcmp(k, "oom_spike") == 0) {
     size_t sz = (size_t)64u * 1024u * 1024u;
     uint8_t *p = (uint8_t *)malloc(sz);
-    if (p) { memset(p, 1, sz); g_sink = p[0]; free(p); }
+    if (p) {
+      for (size_t i = 0; i < sz; i += 4096u) {
+        p[i] = (uint8_t)((i >> 12) ^ 0xA5u);
+      }
+      g_sink = p[0] ^ p[sz - 4096u];
+    }
   }
-  if (n > 100) g_sink += (int)d[n - 1];
+}
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+  const char *env_kind = getenv("TF_PICT_KIND");
+  if (env_kind && env_kind[0]) {
+    trigger_kind(env_kind);
+    return 0;
+  }
+  if (n == 0) return 0;
+  if (d[0] == 'N') trigger_kind("crash_null");
+  if (d[0] == 'S') trigger_kind("crash_stack_overflow");
+  if (d[0] == 'H') trigger_kind("hang");
+  if (d[0] == 'O') trigger_kind("oom_spike");
+  if (n > 4096) g_sink += (int)d[n - 1];
   return 0;
 }
 EOF
 "$ROOT/bin/tf-cc" -O1 -fsanitize=fuzzer "$W/pict_target.c" -o "$W/pict_none"
 "$ROOT/bin/tf-cc" -O1 -fsanitize=fuzzer,address "$W/pict_target.c" -o "$W/pict_asan"
 "$ROOT/bin/tf-cc" -O1 -fsanitize=fuzzer,undefined -fno-sanitize-recover=all "$W/pict_target.c" -o "$W/pict_ubsan"
-python3 - "$ROOT/test/fuzzer_reliability.tsv" "$W" <<'PY'
-import csv, os, subprocess, sys, tempfile
-tsv_path, work = sys.argv[1], sys.argv[2]
+python3 - "$ROOT/test/fuzzer_reliability.tsv" "$ROOT/test/fuzzer_reliability.seed.tsv" "$W" <<'PY'
+import csv, json, os, subprocess, sys, tempfile
+tsv_path, seed_path, work = sys.argv[1], sys.argv[2], sys.argv[3]
 bins = {
     "none": os.path.join(work, "pict_none"),
     "asan": os.path.join(work, "pict_asan"),
@@ -1567,43 +1584,53 @@ bins = {
 }
 inputs = {
     "normal": b"ok1234",
-    "over_max_len": b"A" * 128,
+    "over_max_len": b"A" * 5000,
     "crash_null": b"N",
     "crash_stack_overflow": b"S",
     "hang": b"H",
     "oom_spike": b"O",
 }
+COLS = ("Mode", "Sanitizer", "InputKind", "MaxLenFlag", "CorpusArg")
 with open(tsv_path, "r", encoding="utf-8", newline="") as f:
     rows = list(csv.DictReader(f, delimiter="\t"))
-assert len(rows) >= 60, f"expected >= 60 PICT rows, got {len(rows)}"
+with open(seed_path, "r", encoding="utf-8", newline="") as f:
+    seed_rows = list(csv.DictReader(f, delimiter="\t"))
+row_tuples = {tuple(r[c].strip() for c in COLS) for r in rows}
+for sr in seed_rows:
+    st = tuple(sr[c].strip() for c in COLS)
+    assert st in row_tuples, f"required seed row missing from fuzzer_reliability.tsv: {st}"
+
+crash_kinds = {"crash_null", "crash_stack_overflow", "hang", "oom_spike"}
 for idx, row in enumerate(rows, start=1):
     mode = row["Mode"].strip()
     san = row["Sanitizer"].strip()
     kind = row["InputKind"].strip()
     ml = row["MaxLenFlag"].strip()
     carg = row["CorpusArg"].strip()
-    assert mode in ("replay", "merge", "fork_ignore", "fuzz"), row
-    assert san in bins, row
-    assert kind in inputs, row
-    assert ml in ("default", "explicit_small"), row
-    assert carg in ("no_dir", "with_dir"), row
-    # Execute every PICT row against the compiled binary for its exact sanitizer/mode/flags
+    is_crash = kind in crash_kinds
     with tempfile.TemporaryDirectory(dir=work, prefix=f"p{idx}_") as td:
         art = os.path.join(td, "art")
         os.mkdir(art)
+        sjson = os.path.join(td, "summary.json")
         inp = os.path.join(td, "in0")
         with open(inp, "wb") as fp:
             fp.write(inputs[kind])
-        cmd = [bins[san], f"-artifact_prefix={art}/", "-timeout=1", "-rss_limit_mb=32"]
+        env = os.environ.copy()
+        if carg == "no_dir" and mode in ("fork_ignore", "fuzz"):
+            env["TF_PICT_KIND"] = kind
+        else:
+            env.pop("TF_PICT_KIND", None)
+        cmd = [bins[san], f"-artifact_prefix={art}/", f"-tf_summary={sjson}", "-timeout=1", "-rss_limit_mb=32"]
         if ml == "explicit_small":
             cmd.append("-max_len=16")
         if mode == "replay":
             cmd.extend(["-runs=1", inp])
-            p = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-            if kind in ("normal", "over_max_len"):
-                assert p.returncode == 0, (idx, row, p.returncode)
+            p = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            sd = json.load(open(sjson))
+            if not is_crash:
+                assert p.returncode == 0 and sd["status"] == "ok", (idx, row, p.returncode, sd)
             else:
-                assert p.returncode == 77, (idx, row, p.returncode)
+                assert p.returncode == 77 and sd["status"] in ("crash", "timeout", "oom"), (idx, row, p.returncode, sd)
         elif mode == "merge":
             dst = os.path.join(td, "dst")
             src = os.path.join(td, "src")
@@ -1611,29 +1638,46 @@ for idx, row in enumerate(rows, start=1):
             with open(os.path.join(src, "s0"), "wb") as fp:
                 fp.write(inputs[kind])
             cmd.extend(["-merge=1", "-max_total_time=3", dst, src])
-            p = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-            assert p.returncode == 0, (idx, row, p.returncode)
+            p = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            sd = json.load(open(sjson))
+            assert p.returncode == 0 and sd["status"] == "ok", (idx, row, p.returncode, sd)
+            if is_crash:
+                assert len(os.listdir(dst)) == 0, (idx, row, os.listdir(dst))
         elif mode == "fork_ignore":
-            cmd.extend(["-fork=1", "-ignore_crashes=1", "-runs=1", "-max_total_time=2"])
+            cmd.extend(["-fork=1", "-ignore_crashes=1", "-runs=1", "-max_total_time=3"])
             if carg == "with_dir":
                 cd = os.path.join(td, "corp")
                 os.mkdir(cd)
                 with open(os.path.join(cd, "s0"), "wb") as fp:
                     fp.write(inputs[kind])
                 cmd.append(cd)
-            p = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-            assert p.returncode in (0, 77), (idx, row, p.returncode)
+            p = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            sd = json.load(open(sjson))
+            if not is_crash:
+                assert p.returncode == 0 and sd["crashes"] == 0, (idx, row, p.returncode, sd)
+            else:
+                assert p.returncode == 0 and sd["crashes"] >= 1, (idx, row, p.returncode, sd)
         elif mode == "fuzz":
-            cmd.extend(["-runs=1", "-max_total_time=2"])
+            cmd.extend(["-runs=1", "-max_total_time=3"])
             if carg == "with_dir":
                 cd = os.path.join(td, "corp")
                 os.mkdir(cd)
                 with open(os.path.join(cd, "s0"), "wb") as fp:
                     fp.write(inputs[kind])
                 cmd.append(cd)
-            p = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-            assert p.returncode in (0, 77), (idx, row, p.returncode)
+            p = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            sd = json.load(open(sjson))
+            if not is_crash:
+                assert p.returncode == 0 and sd["status"] == "ok", (idx, row, p.returncode, sd)
+            else:
+                assert p.returncode == 77 and sd["status"] in ("crash", "timeout", "oom"), (idx, row, p.returncode, sd)
 PY
+
+# Astra-R4 P2-2: consecutive @a.rsp @b.rsp where a.rsp ends with -I
+printf -- '-I\n' >"$W/a_inc.rsp"
+printf -- '%s\n-fsanitize=fuzzer\n' "$W" >"$W/b_inc.rsp"
+"$ROOT/bin/tf-cc" -O1 "@$W/a_inc.rsp" "@$W/b_inc.rsp" "$W/fork_share.c" -o "$W/ab_rsp_bin"
+nm -P "$W/ab_rsp_bin" | grep -Eq '^_?__tf_fuzzer_engine_present[[:space:]]+[Tt]([[:space:]]|$)' || { echo "FAIL P2-2 consecutive rsp did not link libtf_fuzzer"; exit 1; }
 
 # Astra-R3 P1-2: -fork=1 -ignore_crashes=1 -runs=3 resumes at 03_bad without re-running 01_good
 mkdir -p "$W/r3_corp" "$W/r3_art"

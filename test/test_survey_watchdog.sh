@@ -23,13 +23,18 @@ printf '0000000000000001\t0\t1\t2\t0\tnot reached\n' >"$W/mutants.tsv"
 start=$(date +%s)
 rc=0
 python3 - "$W/survey" "$W/mutants.tsv" "$W/seeds" "$W/out" "$W/err" <<'PY' || rc=$?
-import subprocess, sys
+import os, signal, subprocess, sys
 survey, mutants, seeds, out_p, err_p = sys.argv[1:6]
 with open(out_p, "wb") as fout, open(err_p, "wb") as ferr:
+    proc = subprocess.Popen([survey, "-t", "1", mutants, seeds], stdout=fout, stderr=ferr, start_new_session=True)
     try:
-        p = subprocess.run([survey, "-t", "1", mutants, seeds], stdout=fout, stderr=ferr, timeout=60)
-        raise SystemExit(p.returncode)
+        raise SystemExit(proc.wait(timeout=60))
     except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
         raise SystemExit(124)
 PY
 [ "$rc" -eq 0 ] || { echo "FAIL: tf_survey exited $rc (124: did not finish in 60 s)"; exit 1; }

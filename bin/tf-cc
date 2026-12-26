@@ -50,9 +50,14 @@ while [ "$i" -lt "$n" ]; do
   shift
   i=$((i + 1))
   if [ "$skip_next_arg" -eq 1 ]; then
-    skip_next_arg=0
-    set -- "$@" "$arg"
-    continue
+    case "$arg" in
+      @*) ;;
+      *)
+        skip_next_arg=0
+        set -- "$@" "$arg"
+        continue
+        ;;
+    esac
   fi
   case "$arg" in
     -o|--output)
@@ -92,9 +97,9 @@ while [ "$i" -lt "$n" ]; do
         fi
         RSP_IDX=$((RSP_IDX + 1))
         tmp_rsp="$TMP_RSP_DIR/rsp.$RSP_IDX"
-        rsp_flags=$(python3 - "$rsp_in" "$tmp_rsp" <<'PY'
+        rsp_flags=$(python3 - "$rsp_in" "$tmp_rsp" "$skip_next_arg" <<'PY'
 import shlex, sys
-src, dst = sys.argv[1], sys.argv[2]
+src, dst, init_skip = sys.argv[1], sys.argv[2], (sys.argv[3] == "1")
 text = open(src, "r", encoding="utf-8", errors="surrogateescape").read()
 try:
     toks = shlex.split(text, posix=True)
@@ -110,7 +115,7 @@ takes_arg = {
     "-target", "-x", "-arch", "-isysroot", "-framework", "-F",
     "--pgs-cert", "--pgs-key-file", "--pgs-stats",
 }
-skip_next = False
+skip_next = init_skip
 for tok in toks:
     if skip_next:
         skip_next = False
@@ -144,7 +149,7 @@ PY
         rsp_sn=$(printf '%s' "$rsp_flags" | awk '{print $4}')
         [ "$rsp_co" = "1" ] && compile_only=1
         [ "$rsp_sh" = "1" ] && is_shared=1
-        [ "$rsp_sn" = "1" ] && skip_next_arg=1
+        if [ "$rsp_sn" = "1" ]; then skip_next_arg=1; else skip_next_arg=0; fi
         if [ "$rsp_hf" = "1" ]; then
           has_fuzzer=1
           set -- "$@" "@$tmp_rsp"
@@ -247,13 +252,33 @@ if [ ! -f "$LIB" ] && [ -f "$ROOT/Makefile" ]; then
   fi
   mkdir -p "$ROOT/build"
   python3 - "$ROOT" "$LIB" "$ENGINE_CC" <<'PY'
-import fcntl, os, subprocess, sys
+import errno, fcntl, os, subprocess, sys, time
 root, lib, engine_cc = sys.argv[1], sys.argv[2], sys.argv[3]
 lock_path = os.path.join(root, "build", ".tf-cc-engine.flock")
+deadline = time.monotonic() + 30.0
 with open(lock_path, "a+") as lf:
-    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    fd = lf.fileno()
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError as e:
+            if e.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                raise
+            if os.path.isfile(lib):
+                sys.exit(0)
+            if time.monotonic() >= deadline:
+                print(f"tf-cc: error: timed out waiting for engine build lock '{lock_path}'", file=sys.stderr)
+                sys.exit(1)
+            time.sleep(0.05)
     if not os.path.isfile(lib):
-        subprocess.run(["make", "-C", root, f"CC={engine_cc}", "engine"], stdout=subprocess.DEVNULL, check=True)
+        # Pass the locked FD to make so the lock remains held even if this wrapper is SIGKILLed.
+        subprocess.run(
+            ["make", "-C", root, f"CC={engine_cc}", "engine"],
+            stdout=subprocess.DEVNULL,
+            pass_fds=(fd,),
+            check=True,
+        )
 PY
 fi
 
