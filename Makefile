@@ -32,8 +32,7 @@ install: $(LIBFUZZER)
 
 $(LIBFUZZER): engine/tf_fuzzer.c engine/tf_fuzzer.h engine/tf_policy.h engine/tf_simd_cov.h
 	@mkdir -p build/$(PLAT)
-	$(CC) -std=c11 -O3 -g -pthread -Wall -Wextra -Werror -Iengine -c engine/tf_fuzzer.c -o build/$(PLAT)/tf_fuzzer.o
-	ar rcs $@ build/$(PLAT)/tf_fuzzer.o
+	pid=$$$$; $(CC) -std=c11 -O3 -g -pthread -Wall -Wextra -Werror -Iengine -c engine/tf_fuzzer.c -o build/$(PLAT)/tf_fuzzer.o.tmp.$$pid && ar rcs $@.tmp.$$pid build/$(PLAT)/tf_fuzzer.o.tmp.$$pid && mv -f build/$(PLAT)/tf_fuzzer.o.tmp.$$pid build/$(PLAT)/tf_fuzzer.o && mv -f $@.tmp.$$pid $@
 
 stage-tmtc:
 	@test -f $(RT)/tmt_c_rt.h || sh eval/stage.sh

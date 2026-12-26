@@ -260,6 +260,9 @@ typedef struct {
   char last_artifact[4096];
   uint8_t shared_vp[TF_VP_BYTES];
   _Atomic uint32_t active_input_valid[256];
+  _Atomic uint32_t worker_in_target[256];
+  _Atomic uint32_t worker_handled_crash[256];
+  _Atomic uint64_t corpus_save_errors;
   _Atomic uint64_t active_input_seq[256];
   uint32_t active_input_len[256];
   uint8_t active_input_buf[256][65536];
@@ -288,7 +291,9 @@ typedef struct {
 static cmp_entry g_cmp_ring[TF_CMP_RING];
 static size_t g_cmp_head = 0;
 static size_t g_cmp_count = 0;
-static bool g_trace_cmps = false;
+static _Atomic bool g_trace_cmps = false;
+static pthread_t g_main_thread;
+static _Atomic bool g_main_thread_set = false;
 
 typedef struct {
   uint8_t s1[TF_MEM_MAX];
@@ -409,9 +414,15 @@ static void autodict_add(const uint8_t *bytes, size_t len) {
   g_autodict[slot].len = (uint8_t)len;
 }
 
+static inline bool is_main_thread_for_trace(void) {
+  return !atomic_load_explicit(&g_main_thread_set, memory_order_acquire) ||
+         pthread_equal(pthread_self(), g_main_thread) != 0;
+}
+
 static void record_mem_cmp(uintptr_t pc, const void *p1, const void *p2, size_t n) {
-  if (!g_trace_cmps || !p1 || !p2 || n == 0) return;
-  g_trace_cmps = false;
+  if (!atomic_load_explicit(&g_trace_cmps, memory_order_relaxed) || !is_main_thread_for_trace() ||
+      !p1 || !p2 || n == 0) return;
+  atomic_store_explicit(&g_trace_cmps, false, memory_order_relaxed);
   if (n > TF_MEM_MAX) n = TF_MEM_MAX;
   const uint8_t *b1 = (const uint8_t *)p1;
   const uint8_t *b2 = (const uint8_t *)p2;
@@ -756,7 +767,11 @@ static bool is_likely_mapped_pointer(uint64_t v) {
 
 /* Single-threaded fuzz target assumption: CmpTrace ring is updated without locks. */
 static void record_cmp_ex(uintptr_t pc, uint64_t a, uint64_t b, uint8_t width, bool b_is_const) {
-  if (!g_trace_cmps || a == b) return;
+  if (!atomic_load_explicit(&g_trace_cmps, memory_order_relaxed) || a == b) return;
+  if (atomic_load_explicit(&g_main_thread_set, memory_order_acquire) &&
+      !pthread_equal(pthread_self(), g_main_thread)) {
+    return;
+  }
   if (width == 8) {
     if (b_is_const) {
       if (is_likely_mapped_pointer(a)) return;
@@ -765,11 +780,11 @@ static void record_cmp_ex(uintptr_t pc, uint64_t a, uint64_t b, uint8_t width, b
     }
   }
   if (g_vp_enabled) {
-    g_trace_cmps = false;
+    atomic_store_explicit(&g_trace_cmps, false, memory_order_relaxed);
     uint64_t diff = a ^ b;
     uint32_t match_bits = (uint32_t)(64 - __builtin_popcountll(diff));
     vp_mark(pc, match_bits);
-    g_trace_cmps = true;
+    atomic_store_explicit(&g_trace_cmps, true, memory_order_relaxed);
   }
   g_cmp_ring[g_cmp_head].a = a;
   g_cmp_ring[g_cmp_head].b = b;
@@ -907,12 +922,16 @@ void __sanitizer_cov_trace_const_cmp8(uint64_t Arg1, uint64_t Arg2) {
 }
 
 void __sanitizer_cov_trace_switch(uint64_t Val, uint64_t *Cases) {
-  if (!g_trace_cmps || !Cases) return;
+  if (!atomic_load_explicit(&g_trace_cmps, memory_order_relaxed) || !Cases) return;
+  if (atomic_load_explicit(&g_main_thread_set, memory_order_acquire) &&
+      !pthread_equal(pthread_self(), g_main_thread)) {
+    return;
+  }
   uint64_t n = Cases[0];
   uint64_t bits = Cases[1];
   uint8_t w = (bits <= 8) ? 1 : (bits <= 16) ? 2 : (bits <= 32) ? 4 : 8;
   if (w == 8 && is_likely_mapped_pointer(Val)) return;
-  g_trace_cmps = false;
+  atomic_store_explicit(&g_trace_cmps, false, memory_order_relaxed);
   uintptr_t pc = (uintptr_t)__builtin_return_address(0);
   uintptr_t rel_pc = g_vp_enabled ? vp_normalize_pc(pc) : 0;
   uint64_t limit = n < 16 ? n : 16;
@@ -947,8 +966,9 @@ void __sanitizer_weak_hook_memcmp(void *caller_pc, const void *s1, const void *s
 }
 
 void __sanitizer_weak_hook_strncmp(void *caller_pc, const char *s1, const char *s2, size_t n, int result) {
-  if (!g_trace_cmps || result == 0 || !s1 || !s2 || n == 0) return;
-  g_trace_cmps = false;
+  if (!atomic_load_explicit(&g_trace_cmps, memory_order_relaxed) || !is_main_thread_for_trace() ||
+      result == 0 || !s1 || !s2 || n == 0) return;
+  atomic_store_explicit(&g_trace_cmps, false, memory_order_relaxed);
   /* Never read past the first mismatching byte or NUL terminator of either operand. */
   size_t lim = n < TF_MEM_MAX ? n : TF_MEM_MAX;
   size_t common = 0;
@@ -974,8 +994,9 @@ void __sanitizer_weak_hook_strncmp(void *caller_pc, const char *s1, const char *
 }
 
 void __sanitizer_weak_hook_strcmp(void *caller_pc, const char *s1, const char *s2, int result) {
-  if (!g_trace_cmps || result == 0 || !s1 || !s2) return;
-  g_trace_cmps = false;
+  if (!atomic_load_explicit(&g_trace_cmps, memory_order_relaxed) || !is_main_thread_for_trace() ||
+      result == 0 || !s1 || !s2) return;
+  atomic_store_explicit(&g_trace_cmps, false, memory_order_relaxed);
   /* Each operand is NUL-terminated; measure each independently to avoid OOB reads past shorter NUL. */
   size_t l1 = bounded_strlen(s1, TF_MEM_MAX);
   size_t l2 = bounded_strlen(s2, TF_MEM_MAX);
@@ -1000,8 +1021,9 @@ void __sanitizer_weak_hook_strcmp(void *caller_pc, const char *s1, const char *s
 
 void __sanitizer_weak_hook_strstr(void *caller_pc, const char *s1, const char *s2, char *result) {
   (void)s1;
-  if (!g_trace_cmps || result || !s2) return;
-  g_trace_cmps = false;
+  if (!atomic_load_explicit(&g_trace_cmps, memory_order_relaxed) || !is_main_thread_for_trace() ||
+      result || !s2) return;
+  atomic_store_explicit(&g_trace_cmps, false, memory_order_relaxed);
   size_t l2 = bounded_strlen(s2, TF_MEM_MAX);
   if (l2 >= 2) {
     autodict_add((const uint8_t *)s2, l2);
@@ -1014,8 +1036,9 @@ void __sanitizer_weak_hook_memmem(void *caller_pc, const void *s1, size_t len1, 
                                   void *result) {
   (void)s1;
   (void)len1;
-  if (!g_trace_cmps || result || !s2 || len2 < 2) return;
-  g_trace_cmps = false;
+  if (!atomic_load_explicit(&g_trace_cmps, memory_order_relaxed) || !is_main_thread_for_trace() ||
+      result || !s2 || len2 < 2) return;
+  atomic_store_explicit(&g_trace_cmps, false, memory_order_relaxed);
   autodict_add((const uint8_t *)s2, len2 > TF_MEM_MAX ? TF_MEM_MAX : len2);
   vp_mark((uintptr_t)caller_pc, 0);
   g_trace_cmps = true;
@@ -1307,7 +1330,7 @@ static _Atomic uint64_t g_target_frees = 0;
 
 static pthread_t g_watchdog_tid;
 static _Atomic bool g_watchdog_ready = false;
-static volatile sig_atomic_t g_in_user_call;
+static _Atomic int g_in_user_call = 0;
 static void handle_malloc_oom_safe(size_t alloc_size);
 
 static void tf_malloc_hook(const volatile void *ptr, size_t size) {
@@ -1316,7 +1339,7 @@ static void tf_malloc_hook(const volatile void *ptr, size_t size) {
       pthread_equal(pthread_self(), g_watchdog_tid)) {
     return;
   }
-  if (g_cfg.malloc_limit_mb > 0 && g_in_user_call) {
+  if (g_cfg.malloc_limit_mb > 0 && atomic_load_explicit(&g_in_user_call, memory_order_acquire) != 0) {
     uint64_t limit_bytes = g_cfg.malloc_limit_mb * UINT64_C(1048576);
     if ((uint64_t)size > limit_bytes) {
       handle_malloc_oom_safe(size);
@@ -1469,7 +1492,6 @@ static void publish_shared_artifact_safe(const char *path) {
 /* Signal-safe execution state: points directly to the caller's untouched input buffer during target run. */
 static const uint8_t * volatile g_cur_input = NULL;
 static volatile size_t g_cur_size = 0;
-static volatile sig_atomic_t g_in_user_call = 0;
 static uint8_t *g_splice_buf = NULL;
 static size_t g_splice_cap = 0;
 
@@ -1543,7 +1565,6 @@ static bool g_has_prev_altstack = false;
 
 /* Lock-free watchdog thread state (eliminates per-exec alarm() & clock_gettime() syscalls). */
 static pthread_t g_watchdog_thread;
-static pthread_t g_main_thread;
 static bool g_watchdog_active = false;
 static _Atomic bool g_watchdog_stop = false;
 static _Atomic bool g_time_expired = false;
@@ -2537,16 +2558,18 @@ static void handle_crash_signal(int sig) {
     alarm(0);
     bool was_deadline = (atomic_load_explicit(&g_interrupted, memory_order_acquire) == 0 &&
                          atomic_load_explicit(&g_time_expired, memory_order_acquire));
-    if (g_shared_stats) {
-      if (g_worker_slot >= 0 && g_worker_slot < 256) {
-        atomic_store_explicit(&g_shared_stats->worker_flushed[g_worker_slot], 1u, memory_order_release);
-      }
-      atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
-      atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
-      if (g_worker_slot >= 0) {
-        atomic_store_explicit(&g_shared_stats->worker_clean_exit[g_worker_slot], 1u, memory_order_release);
-      }
+  if (g_shared_stats) {
+    if (g_worker_slot >= 0 && g_worker_slot < 256) {
+      atomic_store_explicit(&g_shared_stats->worker_in_target[g_worker_slot], 0u, memory_order_release);
+      atomic_store_explicit(&g_shared_stats->active_input_valid[g_worker_slot], 0u, memory_order_release);
+      atomic_store_explicit(&g_shared_stats->worker_flushed[g_worker_slot], 1u, memory_order_release);
     }
+    atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
+    if (g_worker_slot >= 0) {
+      atomic_store_explicit(&g_shared_stats->worker_clean_exit[g_worker_slot], 1u, memory_order_release);
+    }
+  }
     if (!g_suppress_child_io) {
       if (was_deadline) {
         write_summary_safe("ok", TF_EXIT_OK, 0);
@@ -2617,6 +2640,9 @@ static void handle_crash_signal(int sig) {
   }
   if (g_shared_stats && !g_shared_stats_flushed) {
     if (g_worker_slot >= 0 && g_worker_slot < 256) {
+        atomic_store_explicit(&g_shared_stats->worker_handled_crash[g_worker_slot], 1u, memory_order_release);
+        atomic_store_explicit(&g_shared_stats->worker_in_target[g_worker_slot], 0u, memory_order_release);
+        atomic_store_explicit(&g_shared_stats->active_input_valid[g_worker_slot], 0u, memory_order_release);
         atomic_store_explicit(&g_shared_stats->worker_flushed[g_worker_slot], 1u, memory_order_release);
       }
       atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
@@ -2675,6 +2701,9 @@ static void handle_malloc_oom_safe(size_t alloc_size) {
   if (g_in_target) print_crash_input_dump_safe(g_cur_input, g_cur_size);
   if (g_shared_stats && !g_shared_stats_flushed) {
     if (g_worker_slot >= 0 && g_worker_slot < 256) {
+      atomic_store_explicit(&g_shared_stats->worker_handled_crash[g_worker_slot], 1u, memory_order_release);
+      atomic_store_explicit(&g_shared_stats->worker_in_target[g_worker_slot], 0u, memory_order_release);
+      atomic_store_explicit(&g_shared_stats->active_input_valid[g_worker_slot], 0u, memory_order_release);
       atomic_store_explicit(&g_shared_stats->worker_flushed[g_worker_slot], 1u, memory_order_release);
     }
     atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
@@ -2754,6 +2783,9 @@ static void handle_asan_death(void) {
   if (g_in_target) print_crash_input_dump_safe(g_cur_input, g_cur_size);
   if (g_shared_stats && !g_shared_stats_flushed) {
     if (g_worker_slot >= 0 && g_worker_slot < 256) {
+        atomic_store_explicit(&g_shared_stats->worker_handled_crash[g_worker_slot], 1u, memory_order_release);
+        atomic_store_explicit(&g_shared_stats->worker_in_target[g_worker_slot], 0u, memory_order_release);
+        atomic_store_explicit(&g_shared_stats->active_input_valid[g_worker_slot], 0u, memory_order_release);
         atomic_store_explicit(&g_shared_stats->worker_flushed[g_worker_slot], 1u, memory_order_release);
       }
       atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
@@ -2960,6 +2992,12 @@ static void install_signal_handlers(void) {
       if (install_fn(tf_malloc_hook, tf_free_hook)) {
         g_lsan_hooks_installed = true;
       }
+    }
+    if (!g_lsan_hooks_installed && g_cfg.malloc_limit_mb_set && g_cfg.malloc_limit_mb > 0 && !g_is_child) {
+      fprintf(stderr,
+              "WARNING: libtf_fuzzer: -malloc_limit_mb=%" PRIu64
+              " requested, but sanitizer malloc hooks are unavailable in this build; only -rss_limit_mb polling is active\n",
+              g_cfg.malloc_limit_mb);
     }
   }
 
@@ -3796,6 +3834,9 @@ static bool corpus_add_mem(const uint8_t *data, size_t size, uint64_t weight) {
 
 static void record_corpus_save_error(const char *dir, int err) {
   ++g_corpus_save_errors;
+  if (g_shared_stats) {
+    atomic_fetch_add_explicit(&g_shared_stats->corpus_save_errors, 1u, memory_order_relaxed);
+  }
   if (!g_corpus_save_warned) {
     g_corpus_save_warned = true;
     fprintf(stderr, "WARNING: libtf_fuzzer: failed to save new corpus unit in '%s' (errno=%d: %s)\n",
@@ -4283,6 +4324,7 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
   }
   uint64_t unit_start = g_track_unit_time ? monotonic_ns() : 0u;
   if (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256) {
+    atomic_store_explicit(&g_shared_stats->worker_in_target[g_worker_slot], 1u, memory_order_release);
     if (size <= 65536u) {
       uint64_t s = atomic_load_explicit(&g_shared_stats->active_input_seq[g_worker_slot], memory_order_relaxed);
       atomic_store_explicit(&g_shared_stats->active_input_seq[g_worker_slot], s + 1u, memory_order_release);
@@ -4295,12 +4337,13 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
       atomic_store_explicit(&g_shared_stats->active_input_seq[g_worker_slot], 0u, memory_order_release);
     }
   }
-  g_in_user_call = 1;
+  atomic_store_explicit(&g_in_user_call, 1, memory_order_release);
   atomic_signal_fence(memory_order_seq_cst);
   int ret = LLVMFuzzerTestOneInput(exact, size);
   atomic_signal_fence(memory_order_seq_cst);
-  g_in_user_call = 0;
+  atomic_store_explicit(&g_in_user_call, 0, memory_order_release);
   if (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256) {
+    atomic_store_explicit(&g_shared_stats->worker_in_target[g_worker_slot], 0u, memory_order_release);
     atomic_store_explicit(&g_shared_stats->active_input_valid[g_worker_slot], 0u, memory_order_release);
   }
   if (g_track_unit_time) {
@@ -5312,9 +5355,12 @@ static void reload_corpus_dir(const char *dir, uint64_t deadline_ns,
   }
   struct dirent *de;
   while (!g_interrupted && (de = readdir(dp)) != NULL) {
+    if (g_cfg.runs >= 0 && g_execs >= (uint64_t)g_cfg.runs) break;
     if (deadline_ns && monotonic_ns() >= deadline_ns) break;
     if (de->d_name[0] == '.') continue;
-    int fd = openat(dfd, de->d_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat est;
+    if (fstatat(dfd, de->d_name, &est, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(est.st_mode)) continue;
+    int fd = openat(dfd, de->d_name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) continue;
     uint8_t *data = NULL;
     size_t sz = 0;
@@ -5469,7 +5515,13 @@ static int cmp_merge_item(const void *a, const void *b) {
 }
 
 static bool collect_dir_items_fd(int dfd, const char *dir, uint64_t deadline_ns, unsigned depth,
-                                 merge_item **items, size_t *len, size_t *cap, corpus_skip_stats *sk) {
+                                 merge_item **items, size_t *len, size_t *cap, corpus_skip_stats *sk,
+                                 bool *out_timed_out) {
+  if (deadline_ns && monotonic_ns() >= deadline_ns) {
+    close(dfd);
+    if (out_timed_out) *out_timed_out = true;
+    return true;
+  }
   if (depth >= TF_MAX_CORPUS_DEPTH) {
     close(dfd);
     record_corpus_skip(sk, &sk->too_deep, "<max-depth>");
@@ -5483,7 +5535,10 @@ static bool collect_dir_items_fd(int dfd, const char *dir, uint64_t deadline_ns,
   }
   struct dirent *de;
   while ((de = readdir(dp)) != NULL && !g_interrupted) {
-    if (deadline_ns && monotonic_ns() >= deadline_ns) break;
+    if (deadline_ns && monotonic_ns() >= deadline_ns) {
+      if (out_timed_out) *out_timed_out = true;
+      break;
+    }
     if (de->d_name[0] == '.') {
       if (strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0 &&
           strncmp(de->d_name, ".tf.tmp.", 8u) != 0 &&
@@ -5515,7 +5570,7 @@ static bool collect_dir_items_fd(int dfd, const char *dir, uint64_t deadline_ns,
         return false;
       }
       snprintf(sub, slen, "%s/%s", dir, de->d_name);
-      bool rok = collect_dir_items_fd(subfd, sub, deadline_ns, depth + 1u, items, len, cap, sk);
+      bool rok = collect_dir_items_fd(subfd, sub, deadline_ns, depth + 1u, items, len, cap, sk, out_timed_out);
       free(sub);
       if (!rok) {
         closedir(dp);
@@ -5552,7 +5607,12 @@ static bool collect_dir_items_fd(int dfd, const char *dir, uint64_t deadline_ns,
   return true;
 }
 
-static bool collect_dir_items(const char *dir, uint64_t deadline_ns, merge_item **items, size_t *len, size_t *cap) {
+static bool collect_dir_items(const char *dir, uint64_t deadline_ns, merge_item **items, size_t *len, size_t *cap,
+                              bool *out_timed_out) {
+  if (deadline_ns && monotonic_ns() >= deadline_ns) {
+    if (out_timed_out) *out_timed_out = true;
+    return true;
+  }
   int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (dfd < 0) {
     fprintf(stderr, "TF_FUZZER: cannot open merge dir: %s\n", dir);
@@ -5560,7 +5620,7 @@ static bool collect_dir_items(const char *dir, uint64_t deadline_ns, merge_item 
   }
   corpus_skip_stats sk;
   memset(&sk, 0, sizeof sk);
-  bool ok = collect_dir_items_fd(dfd, dir, deadline_ns, 0u, items, len, cap, &sk);
+  bool ok = collect_dir_items_fd(dfd, dir, deadline_ns, 0u, items, len, cap, &sk, out_timed_out);
   if (ok && sk.total > 0) {
     emit_corpus_skip_warning(dir, &sk);
   }
@@ -5581,6 +5641,11 @@ static bool run_merge_isolated(const merge_item *items, size_t len, uint8_t *kee
   if (out_unprocessed) *out_unprocessed = 0;
   if (out_timed_out) *out_timed_out = false;
   if (len == 0) return true;
+  if (deadline_ns && monotonic_ns() >= deadline_ns) {
+    if (out_timed_out) *out_timed_out = true;
+    if (out_unprocessed) *out_unprocessed = len;
+    return true;
+  }
   size_t shm_sz = sizeof(merge_shared_hdr) + (record_keep ? len : 0u);
   void *shm = mmap(NULL, shm_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (shm == MAP_FAILED) return false;
@@ -5735,7 +5800,8 @@ static int run_merge_mode(uint64_t deadline_ns) {
 
   merge_item *dest_items = NULL;
   size_t dest_len = 0, dest_cap = 0;
-  if (!collect_dir_items(dest_dir, deadline_ns, &dest_items, &dest_len, &dest_cap)) {
+  bool collect_timed_out = false;
+  if (!collect_dir_items(dest_dir, deadline_ns, &dest_items, &dest_len, &dest_cap, &collect_timed_out)) {
     munmap(scov, cov_sz);
     g_shared_cov = NULL;
     g_shared_cov_len = 0;
@@ -5761,7 +5827,7 @@ static int run_merge_mode(uint64_t deadline_ns) {
   merge_item *items = NULL;
   size_t len = 0, cap = 0;
   for (size_t i = 1; i < g_cfg.num_positionals && !g_interrupted; ++i) {
-    if (!collect_dir_items(g_cfg.positionals[i], deadline_ns, &items, &len, &cap)) {
+    if (!collect_dir_items(g_cfg.positionals[i], deadline_ns, &items, &len, &cap, &collect_timed_out)) {
       for (size_t j = 0; j < len; ++j) free(items[j].path);
       free(items);
       munmap(scov, cov_sz);
@@ -5861,7 +5927,7 @@ static int run_merge_mode(uint64_t deadline_ns) {
     return TF_EXIT_CONFIG;
   }
   size_t total_unprocessed = dest_unprocessed + src_unprocessed;
-  bool merge_timed_out = dest_timed_out || src_timed_out || (total_unprocessed > 0 && !g_interrupted);
+  bool merge_timed_out = collect_timed_out || dest_timed_out || src_timed_out || (total_unprocessed > 0 && !g_interrupted);
   g_merge_has_stats = true;
   g_merge_unprocessed = (uint64_t)total_unprocessed;
   g_merge_complete = (!g_interrupted && !merge_timed_out && total_unprocessed == 0);
@@ -5994,6 +6060,12 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
 
   int status = 0;
   struct timespec nap = {0, 1000000L}; /* 1 ms */
+  uint64_t input_deadline_ns = 0;
+  if (g_cfg.timeout_sec > 0) {
+    uint64_t t_now = monotonic_ns();
+    input_deadline_ns = t_now + (uint64_t)g_cfg.timeout_sec * UINT64_C(1000000000) + UINT64_C(200000000);
+  }
+  bool killed_by_input_timeout = false;
   for (;;) {
     pid_t r = waitpid(pid, &status, WNOHANG);
     if (r == pid) break;
@@ -6003,14 +6075,30 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
       res.infra_error = true;
       return res;
     }
-    if (g_interrupted || (deadline_ns && monotonic_ns() >= deadline_ns)) {
+    uint64_t now_wait = monotonic_ns();
+    if (g_interrupted || (deadline_ns && now_wait >= deadline_ns)) {
       kill(pid, SIGKILL);
       while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
       if (lpipe[0] >= 0) close(lpipe[0]);
       res.infra_error = true;
       return res;
     }
+    if (input_deadline_ns && now_wait >= input_deadline_ns) {
+      /* Parent-enforced per-input timeout even if target blocked SIGALRM. */
+      kill(pid, SIGKILL);
+      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      killed_by_input_timeout = true;
+      break;
+    }
     nanosleep(&nap, NULL);
+  }
+
+  if (killed_by_input_timeout) {
+    if (lpipe[0] >= 0) close(lpipe[0]);
+    res.crashed = true;
+    res.is_signal = true;
+    res.code = SIGALRM;
+    return res;
   }
 
   bool saw_leak_tag = false;
@@ -6670,6 +6758,8 @@ static bool mkdir_p_path(const char *path) {
 
 int main(int argc, char **argv) {
   __tf_fuzzer_engine_present();
+  g_main_thread = pthread_self();
+  atomic_store_explicit(&g_main_thread_set, true, memory_order_release);
   if (argc > 0 && argv && argv[0]) g_orig_argv0 = argv[0];
   maybe_reexec_without_symbolizer(argc, argv);
   {
@@ -6987,11 +7077,9 @@ int main(int argc, char **argv) {
       }
     }
 
-    uint64_t total_runs_budget = 0;
-    if (g_cfg.runs > 0) {
-      uint64_t r = (uint64_t)g_cfg.runs;
-      total_runs_budget = (r <= UINT64_MAX / (uint64_t)nworkers) ? (r * (uint64_t)nworkers) : UINT64_MAX;
-    }
+    uint64_t slot_execs[256];
+    memset(slot_execs, 0, sizeof slot_execs);
+    int64_t orig_worker_runs = g_cfg.runs;
 
     struct timespec nap = {0, 2000000L}; /* 2 ms */
     while (active > 0) {
@@ -7034,21 +7122,23 @@ int main(int argc, char **argv) {
           reaped_any = true;
           pids[i] = -1;
           --active;
+          uint64_t wex = atomic_exchange_explicit(&g_shared_stats->worker_execs[i], 0u, memory_order_relaxed);
+          slot_execs[i] += wex;
           if (atomic_exchange_explicit(&g_shared_stats->worker_flushed[i], 1u, memory_order_acq_rel) == 0u) {
-            uint64_t wex = atomic_exchange_explicit(&g_shared_stats->worker_execs[i], 0u, memory_order_relaxed);
             if (wex > 0) {
               atomic_fetch_add_explicit(&g_shared_stats->total_execs, wex, memory_order_relaxed);
             }
-          } else {
-            atomic_store_explicit(&g_shared_stats->worker_execs[i], 0u, memory_order_relaxed);
           }
           bool clean = atomic_load_explicit(&g_shared_stats->worker_clean_exit[i], memory_order_acquire) != 0u;
-          bool died_in_target =
-              atomic_load_explicit(&g_shared_stats->active_input_valid[i], memory_order_acquire) != 0u;
+          bool handled_crash =
+              atomic_load_explicit(&g_shared_stats->worker_handled_crash[i], memory_order_acquire) != 0u;
+          bool in_target =
+              atomic_load_explicit(&g_shared_stats->worker_in_target[i], memory_order_acquire) != 0u;
+          bool died_in_target = in_target && !clean && !handled_crash && !stop_requested[i];
           bool config_err = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_CONFIG && !died_in_target;
-          bool clean_intr = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_INTERRUPT && clean && !died_in_target;
+          bool clean_intr = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_INTERRUPT && clean;
           bool explicit_crash = WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == TF_EXIT_CRASH;
-          bool crashed = explicit_crash || died_in_target;
+          bool crashed = explicit_crash || handled_crash || died_in_target;
           if (!crashed && !stop_requested[i] && !clean_intr) {
             crashed = WIFSIGNALED(wstatus) || (!config_err && !clean);
           }
@@ -7063,7 +7153,7 @@ int main(int argc, char **argv) {
           } else if (crashed) {
             ++crash_count;
             atomic_fetch_add_explicit(&g_shared_stats->total_crashes, 1u, memory_order_relaxed);
-            if (WIFSIGNALED(wstatus) || died_in_target) {
+            if (!handled_crash && (WIFSIGNALED(wstatus) || died_in_target)) {
               int wsig = WIFSIGNALED(wstatus) ? WTERMSIG(wstatus) : 0;
               if (wsig > 0) {
                 int expected_sig = 0;
@@ -7100,6 +7190,7 @@ int main(int argc, char **argv) {
                 g_saved_artifact[0] = '\0';
               }
               atomic_store_explicit(&g_shared_stats->active_input_valid[i], 0u, memory_order_relaxed);
+              atomic_store_explicit(&g_shared_stats->worker_in_target[i], 0u, memory_order_relaxed);
               if (!recovered_art) {
                 if (wsig > 0) {
                   fprintf(stderr, "TF_FUZZER: fork worker %u (pid=%ld) terminated by signal %d (no artifact saved by this worker)\n",
@@ -7119,14 +7210,8 @@ int main(int argc, char **argv) {
                 stalled_respawns = 0;
               }
             }
-            uint64_t done_execs = atomic_load_explicit(&g_shared_stats->total_execs, memory_order_relaxed);
-            for (unsigned j = 0; j < nworkers; ++j) {
-              if (pids[j] > 0) {
-                done_execs += atomic_load_explicit(&g_shared_stats->worker_execs[j], memory_order_relaxed);
-              }
-            }
-            bool cur_runs_done = (total_runs_budget > 0 && done_execs >= total_runs_budget);
-            bool cur_stop = crash_stop || respawn_exhausted || infra_error || g_interrupted || cur_runs_done ||
+            bool slot_runs_done = (orig_worker_runs >= 0 && slot_execs[i] >= (uint64_t)orig_worker_runs);
+            bool cur_stop = crash_stop || respawn_exhausted || infra_error || g_interrupted || slot_runs_done ||
                             (deadline_ns && monotonic_ns() >= deadline_ns);
             uint64_t eff_respawns = (total_respawns >= max_total_respawns) ? max_respawns : stalled_respawns;
             if (!g_cfg.ignore_crashes) {
@@ -7139,6 +7224,8 @@ int main(int argc, char **argv) {
               atomic_store_explicit(&g_shared_stats->worker_flushed[i], 0u, memory_order_relaxed);
               atomic_store_explicit(&g_shared_stats->active_seed_valid[i], 0u, memory_order_relaxed);
               atomic_store_explicit(&g_shared_stats->active_input_valid[i], 0u, memory_order_relaxed);
+              atomic_store_explicit(&g_shared_stats->worker_in_target[i], 0u, memory_order_relaxed);
+              atomic_store_explicit(&g_shared_stats->worker_handled_crash[i], 0u, memory_order_relaxed);
               atomic_store_explicit(&g_shared_stats->active_input_seq[i], 0u, memory_order_relaxed);
               stop_requested[i] = false;
               fflush(NULL);
@@ -7157,9 +7244,11 @@ int main(int argc, char **argv) {
                 g_cfg.ignore_crashes = false;
                 g_cfg.summary_path = NULL;
                 g_cfg.print_final_stats = false;
-                if (total_runs_budget > 0) {
-                  uint64_t rem = (done_execs < total_runs_budget) ? (total_runs_budget - done_execs) : 1u;
-                  if (rem < (uint64_t)g_cfg.runs) g_cfg.runs = (int64_t)rem;
+                if (orig_worker_runs >= 0) {
+                  uint64_t rem = (slot_execs[i] < (uint64_t)orig_worker_runs)
+                                   ? ((uint64_t)orig_worker_runs - slot_execs[i])
+                                   : 0u;
+                  g_cfg.runs = (int64_t)rem;
                 }
                 g_cfg.seed = g_cfg.seed + (++spawn_seq) * UINT64_C(1000003);
                 g_rng = g_cfg.seed;
@@ -7188,6 +7277,7 @@ int main(int argc, char **argv) {
     g_corpus_len = count_corpus_dir_files(out_corpus_dir);
     if (using_auto_corpus) cleanup_temp_dir(auto_corpus_dir);
     g_execs = atomic_load_explicit(&g_shared_stats->total_execs, memory_order_relaxed);
+    g_corpus_save_errors += atomic_load_explicit(&g_shared_stats->corpus_save_errors, memory_order_relaxed);
     uint64_t fork_edges = 0, fork_ft = 0;
     count_shared_cov_and_ft(&fork_edges, &fork_ft);
     g_total_edges = fork_edges;
@@ -7574,13 +7664,14 @@ worker_entry:
   bool oom_hit = false;
 
   while (can_fuzz && !g_interrupted) {
-    if (g_cfg.runs >= 0 && fuzz_runs >= (uint64_t)g_cfg.runs) break;
+    if (g_cfg.runs >= 0 && g_execs >= (uint64_t)g_cfg.runs) break;
     if (g_cfg.reload_sec > 0 && out_corpus_dir && (fuzz_runs & 63u) == 0u) {
       uint64_t now_rl = monotonic_ns();
       if (now_rl >= last_reload_ns &&
           (now_rl - last_reload_ns) >= (uint64_t)g_cfg.reload_sec * UINT64_C(1000000000)) {
         last_reload_ns = now_rl;
         reload_corpus_dir(out_corpus_dir, deadline_ns, &reload_mtime_sec, &reload_mtime_nsec, &reload_has_mtime);
+        if (g_cfg.runs >= 0 && g_execs >= (uint64_t)g_cfg.runs) break;
       }
     }
     if (g_total_counters > 0 && !g_cfg.use_value_profile_set && !g_cfg.use_value_profile && execs_since_edge >= 1024u) {
@@ -7688,6 +7779,8 @@ worker_entry:
   free(work);
   if (g_shared_stats && !g_shared_stats_flushed) {
     if (g_worker_slot >= 0 && g_worker_slot < 256) {
+        atomic_store_explicit(&g_shared_stats->worker_in_target[g_worker_slot], 0u, memory_order_release);
+        atomic_store_explicit(&g_shared_stats->active_input_valid[g_worker_slot], 0u, memory_order_release);
         atomic_store_explicit(&g_shared_stats->worker_flushed[g_worker_slot], 1u, memory_order_release);
       }
       atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);

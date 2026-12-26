@@ -34,13 +34,18 @@ has_fuzzer=0
 has_pgs=0
 skip_postcheck=0
 out_path="a.out"
-TMP_RSPS=""
-cleanup_tmp_rsps() {
-  for f in $TMP_RSPS; do
-    [ -n "$f" ] && rm -f "$f"
-  done
+TMP_RSP_DIR=""
+RSP_IDX=0
+LOCK_OWNED_DIR=""
+cleanup_on_exit() {
+  if [ -n "$LOCK_OWNED_DIR" ]; then
+    rmdir "$LOCK_OWNED_DIR" 2>/dev/null || true
+  fi
+  if [ -n "$TMP_RSP_DIR" ]; then
+    rm -rf "$TMP_RSP_DIR"
+  fi
 }
-trap cleanup_tmp_rsps EXIT
+trap cleanup_on_exit EXIT
 n=$#
 i=0
 while [ "$i" -lt "$n" ]; do
@@ -79,13 +84,54 @@ while [ "$i" -lt "$n" ]; do
     @*)
       rsp_in="${arg#@}"
       skip_postcheck=1
-      if [ -f "$rsp_in" ] && grep -Eq -- '-fsanitize=([^[:space:]]*,)?fuzzer(,|[[:space:]]|$)' "$rsp_in" 2>/dev/null; then
-        has_fuzzer=1
-        tmp_rsp=$(mktemp "${TMPDIR:-/tmp}/tf-cc-rsp.XXXXXX")
-        TMP_RSPS="${TMP_RSPS:-} $tmp_rsp"
-        # Rewrite -fsanitize=fuzzer or -fsanitize=...,fuzzer,... (not fuzzer-no-link) inside the response file.
-        sed -E 's/(-fsanitize=([^[:space:]]*,)?)fuzzer([,[:space:]]|$)/\1fuzzer-no-link\3/g; s/(-fsanitize=([^[:space:]]*,)?)fuzzer([,[:space:]]|$)/\1fuzzer-no-link\3/g' "$rsp_in" >"$tmp_rsp"
-        set -- "$@" "@$tmp_rsp"
+      if [ -f "$rsp_in" ]; then
+        if [ -z "$TMP_RSP_DIR" ]; then
+          TMP_RSP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/tf-cc-rsp.XXXXXX")
+        fi
+        RSP_IDX=$((RSP_IDX + 1))
+        tmp_rsp="$TMP_RSP_DIR/rsp.$RSP_IDX"
+        rsp_flags=$(python3 - "$rsp_in" "$tmp_rsp" <<'PY'
+import shlex, sys
+src, dst = sys.argv[1], sys.argv[2]
+text = open(src, "r", encoding="utf-8", errors="surrogateescape").read()
+try:
+    toks = shlex.split(text, posix=True)
+except ValueError:
+    toks = text.split()
+has_fuzzer = 0
+compile_only = 0
+is_shared = 0
+out = []
+for tok in toks:
+    if tok in ("-c", "-S", "-E"):
+        compile_only = 1
+    elif tok in ("-shared", "-dynamiclib"):
+        is_shared = 1
+    elif tok.startswith("-fsanitize="):
+        parts = tok[len("-fsanitize="):].split(",")
+        if "fuzzer" in parts:
+            has_fuzzer = 1
+            parts = ["fuzzer-no-link" if p == "fuzzer" else p for p in parts]
+            tok = "-fsanitize=" + ",".join(parts)
+    out.append(tok)
+if has_fuzzer:
+    with open(dst, "w", encoding="utf-8", errors="surrogateescape") as f:
+        for t in out:
+            f.write(shlex.quote(t) + "\n")
+print(f"{has_fuzzer} {compile_only} {is_shared}")
+PY
+        )
+        rsp_hf=$(printf '%s' "$rsp_flags" | awk '{print $1}')
+        rsp_co=$(printf '%s' "$rsp_flags" | awk '{print $2}')
+        rsp_sh=$(printf '%s' "$rsp_flags" | awk '{print $3}')
+        [ "$rsp_co" = "1" ] && compile_only=1
+        [ "$rsp_sh" = "1" ] && is_shared=1
+        if [ "$rsp_hf" = "1" ]; then
+          has_fuzzer=1
+          set -- "$@" "@$tmp_rsp"
+        else
+          set -- "$@" "$arg"
+        fi
       else
         set -- "$@" "$arg"
       fi
@@ -187,6 +233,7 @@ if [ ! -f "$LIB" ] && [ -f "$ROOT/Makefile" ]; then
   while [ "$lock_tries" -lt 300 ]; do
     if mkdir "$LOCK_DIR" 2>/dev/null; then
       lock_acquired=1
+      LOCK_OWNED_DIR="$LOCK_DIR"
       break
     fi
     [ -f "$LIB" ] && break
@@ -195,9 +242,13 @@ if [ ! -f "$LIB" ] && [ -f "$ROOT/Makefile" ]; then
   done
   if [ "$lock_acquired" -eq 1 ]; then
     if [ ! -f "$LIB" ]; then
-      make -C "$ROOT" CC="$ENGINE_CC" engine >/dev/null || { rmdir "$LOCK_DIR" 2>/dev/null || true; exit 1; }
+      make -C "$ROOT" CC="$ENGINE_CC" engine >/dev/null
     fi
     rmdir "$LOCK_DIR" 2>/dev/null || true
+    LOCK_OWNED_DIR=""
+  elif [ ! -f "$LIB" ]; then
+    echo "$(basename "$0"): error: timed out waiting for engine build lock '$LOCK_DIR' and '$LIB' was not created" >&2
+    exit 1
   fi
 fi
 
@@ -258,7 +309,7 @@ if [ "$has_fuzzer" -eq 1 ] && [ "$compile_only" -eq 0 ] && [ "$is_shared" -eq 0 
     fi
   fi
 else
-  if [ -n "$TMP_RSPS" ]; then
+  if [ -n "$TMP_RSP_DIR" ]; then
     "$REAL_CC" "$@"
     rc=$?
     exit "$rc"

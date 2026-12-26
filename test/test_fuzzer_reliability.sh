@@ -1479,4 +1479,52 @@ PY
 ! grep -Fxq "INJECTED" "$W/nl_merge.log" || { echo "FAIL P3-9 unsanitized newline in merge log"; cat "$W/nl_merge.log"; exit 1; }
 grep -q "bad?INJECTED" "$W/nl_merge.log" || { echo "FAIL P3-9 sanitized filename missing"; cat "$W/nl_merge.log"; exit 1; }
 
+# Astra-R1 P0-1 & P1-8: space in TMPDIR + quoted "-fsanitize=fuzzer" in @rspfile
+mkdir -p "$W/space tmp"
+printf 'KEEP' >"$W/space"
+printf '"-fsanitize=fuzzer"\n' >"$W/quoted.rsp"
+TMPDIR="$W/space tmp" "$ROOT/bin/tf-cc" -O1 "@$W/quoted.rsp" "$W/fork_share.c" -o "$W/qrsp_bin"
+[ -f "$W/space" ] && [ "$(cat "$W/space")" = "KEEP" ] || { echo "FAIL P0-1 TMPDIR with space deleted unrelated file"; exit 1; }
+nm -P "$W/qrsp_bin" | grep -Eq '^_?__tf_fuzzer_engine_present[[:space:]]+[Tt]([[:space:]]|$)' || { echo "FAIL P1-8 quoted rsp did not link libtf_fuzzer"; exit 1; }
+
+# Astra-R1 P0-2: -reload skips FIFO without hanging
+mkdir -p "$W/fifo_corp"
+printf 'a' >"$W/fifo_corp/s0"
+mkfifo "$W/fifo_corp/p0"
+"$W/simple_ok" -reload=1 -max_total_time=2 -runs=1000000 "$W/fifo_corp" >/dev/null 2>"$W/fifo_rl.log"
+
+# Astra-R1 P0-3: minimize enforces parent-side per-input timeout even when SIGALRM is blocked
+cat >"$W/blk_alrm.c" <<'EOF'
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <unistd.h>
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+  if (n >= 1 && d[0] == 'H') {
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGALRM);
+    sigprocmask(SIG_BLOCK, &s, NULL);
+    for (;;) sleep(1);
+  }
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -O1 -fsanitize=fuzzer "$W/blk_alrm.c" -o "$W/blk_alrm"
+printf 'H123' >"$W/blk.in"
+"$W/blk_alrm" -minimize_crash=1 -timeout=1 -runs=5 -exact_artifact_path="$W/blk.min" "$W/blk.in" >/dev/null 2>"$W/blk_min.log"
+[ -f "$W/blk.min" ] || { echo "FAIL P0-3 minimize with SIGALRM blocked did not finish"; cat "$W/blk_min.log"; exit 1; }
+
+# Astra-R1 P1-2: >64KiB input calling _exit(2) in -fork=1 is crash (77), not config error (2)
+mkdir -p "$W/big_ex2_corp" "$W/big_ex2_art"
+python3 - "$W/big_ex2_corp/big" <<'PY'
+import sys
+open(sys.argv[1], "wb").write(b"Q" + b"A" * 66000)
+PY
+set +e
+"$W/exit2_fork" -fork=1 -runs=5 -artifact_prefix="$W/big_ex2_art/" "$W/big_ex2_corp" >/dev/null 2>"$W/big_ex2.log"
+rc_bex2=$?
+set -e
+[ "$rc_bex2" -eq 77 ] || { echo "FAIL P1-2 >64KiB _exit(2) expected rc=77 got $rc_bex2"; cat "$W/big_ex2.log"; exit 1; }
+
 echo "test_fuzzer_reliability.sh: ALL OK"

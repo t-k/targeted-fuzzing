@@ -74,12 +74,15 @@ tf-cc --pgs-cert=build/pgs.cert.json --pgs-strict -O3 -std=c11 \
 | `-max_len=N` | Max input length in bytes (`1..1048576`, default auto `>= 4096` matching largest seed up to `1 MiB`) |
 | `-seed=N` | Deterministic PRNG seed (ASLR-independent relative PC hashing; run under `setarch -R` if the target itself hashes raw pointers) |
 | `-timeout=N` | Per-input timeout in seconds (default `1200`) |
+| `-reload=N` | Reload shared corpus directory every `N` seconds (`0` disable, default `1`) |
 | `-rss_limit_mb=N` | RSS memory limit in MiB (default `2048`) |
+| `-malloc_limit_mb=N` | Single-allocation limit in MiB (`0` disable, default matches `-rss_limit_mb`) |
+| `-create_missing_dirs=0\|1` | Automatically create missing corpus directories (`0` disable, `1` enable) |
 | `-artifact_prefix=PATH` | Output prefix for crash/timeout/leak/oom artifacts (default `./`; explicit path preflight-checked; single/multi-file replay does not write artifacts unless `-artifact_prefix` or `-exact_artifact_path` is explicitly set) |
 | `-exact_artifact_path=PATH` | Exact output path for crash/timeout/leak/oom artifact (never overwrites existing files; warns and falls back to `<prefix><kind>-<hash>`) |
 | `-only_ascii=0\|1` | Restrict generated inputs to printable ASCII |
 | `-use_value_profile=0\|1` | Enable Value Profile feedback (default adaptive: starts off for fast edge exploration and auto-enables after 1024 stalled runs; CMP/Mem-TORC AutoDict I2S is always active) |
-| `-strict_flags=0\|1` | Reject known harmless libFuzzer tuning flags (`-len_control`, `-reduce_inputs`, `-reload`, `-entropic`, `-close_fd_mask`, `-verbosity`, etc.) and uninstrumented `counters=0` builds with exit code `2` instead of warning |
+| `-strict_flags=0\|1` | Reject known harmless libFuzzer tuning flags (`-len_control`, `-reduce_inputs`, `-entropic`, `-close_fd_mask`, `-verbosity`, etc.) and uninstrumented `counters=0` builds with exit code `2` instead of warning |
 | `-detect_leaks=0\|1` | Enable per-input LeakSanitizer checks when LSan is linked (default `1`) |
 | `-dict=PATH` | Load a libFuzzer-format dictionary file (strict line-numbered validation, dynamic capacity) |
 | `-merge=0\|1` | Merge source corpora into the first directory (recursively walks subdirectories without following symlinks) |
