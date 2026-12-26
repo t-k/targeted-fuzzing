@@ -1431,4 +1431,52 @@ rc_hmut=$?
 set -e
 [ "$rc_hmut" -eq 130 ] || { echo "FAIL P2-7 custom mutator SIGINT expected 130 got $rc_hmut"; cat "$W/hmut.log"; exit 1; }
 
+# P2-11: read-only output corpus dir emits warning and counts corpus_save_errors
+mkdir -p "$W/ro_corp"
+printf 'a' >"$W/ro_corp/s0"
+chmod 555 "$W/ro_corp"
+"$W/fork_share" -runs=100 -tf_summary="$W/ro_corp.json" "$W/ro_corp" >/dev/null 2>"$W/ro_corp.log" || true
+chmod 755 "$W/ro_corp"
+grep -q "output corpus directory .* is not writable" "$W/ro_corp.log" || { echo "FAIL P2-11 missing ro corpus warning"; cat "$W/ro_corp.log"; exit 1; }
+
+# P2-12 & P3-12: tf-cc @rspfile rewrites -fsanitize=fuzzer and symlink invocation resolves ROOT
+printf -- '-fsanitize=fuzzer\n' >"$W/flags.rsp"
+ln -s "$ROOT/bin/tf-cc" "$W/tf-cc-link"
+"$W/tf-cc-link" -O1 "@$W/flags.rsp" "$W/fork_share.c" -o "$W/rsp_bin"
+nm -P "$W/rsp_bin" | grep -Eq '^_?__tf_fuzzer_engine_present[[:space:]]+[Tt]([[:space:]]|$)' || { echo "FAIL P2-12 @rspfile did not link libtf_fuzzer"; exit 1; }
+
+# P3-4: dictionary allows spaces around '=' and skips >128B entry with warning
+python3 - "$W/spaced.dict" <<'PY'
+import sys
+with open(sys.argv[1], "w") as f:
+    f.write('kw = "HELLO"\n')
+    f.write('big = "' + 'A' * 140 + '"\n')
+PY
+"$W/simple_ok" -dict="$W/spaced.dict" -runs=1 "$W/dot_corp" >/dev/null 2>"$W/spaced_dict.log"
+grep -q "skipping entry exceeding 128 bytes" "$W/spaced_dict.log" || { echo "FAIL P3-4 missing oversize dict warning"; cat "$W/spaced_dict.log"; exit 1; }
+
+# P3-5: -seed=0 selects a non-zero random seed
+"$W/simple_ok" -seed=0 -runs=1 -tf_summary="$W/seed0.json" "$W/dot_corp" >/dev/null 2>"$W/seed0.log"
+python3 - "$W/seed0.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["seed"] != 0, d
+PY
+
+# P3-6: -create_missing_dirs=1 creates missing corpus directory
+"$W/simple_ok" -create_missing_dirs=1 -runs=1 "$W/auto_created/sub" >/dev/null 2>"$W/cmdir.log"
+[ -d "$W/auto_created/sub" ] || { echo "FAIL P3-6 -create_missing_dirs=1 did not create dir"; cat "$W/cmdir.log"; exit 1; }
+
+# P3-9: merge sanitizes newline in crashing input filename
+mkdir -p "$W/nl_dst" "$W/nl_src"
+python3 - "$W/nl_src" <<'PY'
+import os, sys
+p = os.path.join(sys.argv[1], "bad\nINJECTED")
+with open(p, "wb") as f:
+    f.write(b"EX")
+PY
+"$W/min_exit0" -merge=1 "$W/nl_dst" "$W/nl_src" >/dev/null 2>"$W/nl_merge.log"
+! grep -Fxq "INJECTED" "$W/nl_merge.log" || { echo "FAIL P3-9 unsanitized newline in merge log"; cat "$W/nl_merge.log"; exit 1; }
+grep -q "bad?INJECTED" "$W/nl_merge.log" || { echo "FAIL P3-9 sanitized filename missing"; cat "$W/nl_merge.log"; exit 1; }
+
 echo "test_fuzzer_reliability.sh: ALL OK"

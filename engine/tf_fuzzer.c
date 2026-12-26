@@ -55,9 +55,12 @@
 #include <sys/uio.h>
 #endif
 
+#ifndef TF_MAX_CORPUS
+#define TF_MAX_CORPUS 65536
+#endif
+
 enum {
   TF_MAX_REGIONS = 4096,
-  TF_MAX_CORPUS = 65536,
   TF_MAX_INPUT_LIMIT = 1024 * 1024,
   TF_REPLAY_HARD_LIMIT = 64 * 1024 * 1024,
   TF_DEFAULT_MAX_LEN = 4096,
@@ -1241,6 +1244,7 @@ typedef struct {
   bool use_value_profile;
   bool use_value_profile_set;
   bool strict_flags;
+  bool create_missing_dirs;
   bool detect_leaks;
   bool merge;
   bool minimize_crash;
@@ -1289,12 +1293,14 @@ static size_t g_dict_cap = 0;
 typedef int (*lsan_check_fn)(void);
 typedef void (*lsan_void_fn)(void);
 typedef void (*sanitizer_stack_fn)(void);
+typedef void (*msan_unpoison_fn)(const volatile void *, size_t);
 typedef int (*sanitizer_install_hooks_fn)(void (*)(const volatile void *, size_t),
                                           void (*)(const volatile void *));
 
 static lsan_check_fn g_lsan_check = NULL;
 static lsan_void_fn g_lsan_disable = NULL;
 static sanitizer_stack_fn g_sanitizer_print_stack_trace = NULL;
+static msan_unpoison_fn g_msan_unpoison = NULL;
 static bool g_lsan_hooks_installed = false;
 static _Atomic uint64_t g_target_allocs = 0;
 static _Atomic uint64_t g_target_frees = 0;
@@ -1555,6 +1561,9 @@ static pid_t g_parent_pid = 0;
 static bool g_merge_has_stats = false;
 static bool g_merge_complete = true;
 static uint64_t g_merge_unprocessed = 0;
+static uint64_t g_corpus_save_errors = 0;
+static bool g_corpus_save_warned = false;
+static bool g_corpus_cap_warned = false;
 
 static uint64_t update_rss_kb(void);
 
@@ -1826,6 +1835,8 @@ static bool write_summary_impl(const char *status, int exit_code, int sig, bool 
     ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"merge_unprocessed\":");
     ok = ok && append_u64_checked(buf, &p, sizeof buf, g_merge_unprocessed);
   }
+  ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"corpus_save_errors\":");
+  ok = ok && append_u64_checked(buf, &p, sizeof buf, g_corpus_save_errors);
   ok = ok && append_str_checked(buf, &p, sizeof buf, ",\"artifact_path\":\"");
   ok = ok && append_json_escaped_checked(buf, &p, sizeof buf, g_saved_artifact);
   ok = ok && append_str_checked(buf, &p, sizeof buf, "\"}\n");
@@ -2913,6 +2924,10 @@ static void install_signal_handlers(void) {
   if (stack_sym) {
     memcpy(&g_sanitizer_print_stack_trace, &stack_sym, sizeof g_sanitizer_print_stack_trace);
   }
+  void *msan_sym = dlsym(RTLD_DEFAULT, "__msan_unpoison");
+  if (msan_sym) {
+    memcpy(&g_msan_unpoison, &msan_sym, sizeof g_msan_unpoison);
+  }
 
   void *lsan_dis_sym = dlsym(RTLD_DEFAULT, "__lsan_disable");
   if (lsan_dis_sym) {
@@ -3715,7 +3730,45 @@ static bool corpus_has_input(const uint8_t *data, size_t size) {
 }
 
 static bool corpus_add_mem(const uint8_t *data, size_t size, uint64_t weight) {
-  if (g_corpus_len >= TF_MAX_CORPUS) return false;
+  if (g_corpus_len >= TF_MAX_CORPUS) {
+    if (!g_corpus_cap_warned) {
+      g_corpus_cap_warned = true;
+      fprintf(stderr,
+              "WARNING: libtf_fuzzer: corpus reached TF_MAX_CORPUS limit (%u); evicting low-weight entries\n",
+              (unsigned)TF_MAX_CORPUS);
+    }
+    uint8_t *copy = malloc(size ? size : 1u);
+    if (!copy) return false;
+    if (size) memcpy(copy, data, size);
+    /* Sample up to 32 existing entries and evict the lowest-value / highest-penalty entry. */
+    size_t victim = (size_t)rng_bound(&g_rng, g_corpus_len);
+    uint64_t worst_score = UINT64_MAX;
+    size_t samples = g_corpus_len < 32u ? g_corpus_len : 32u;
+    for (size_t k = 0; k < samples; ++k) {
+      size_t idx = (size_t)rng_bound(&g_rng, g_corpus_len);
+      corpus_entry *cand = &g_corpus[idx];
+      uint64_t sp = cand->slow_penalty ? (uint64_t)cand->slow_penalty : 1u;
+      uint64_t w = cand->weight ? cand->weight : 1u;
+      uint64_t score = w / sp;
+      if (score < worst_score) {
+        worst_score = score;
+        victim = idx;
+      }
+    }
+    free(g_corpus[victim].data);
+    corpus_entry *ce = &g_corpus[victim];
+    ce->data = copy;
+    ce->size = size;
+    ce->hash64 = corpus_hash64(data, size);
+    ce->weight = weight ? weight : 1u;
+    ce->exec_count = 0;
+    ce->num_rare_edges = g_last_rare_count;
+    for (uint8_t i = 0; i < g_last_rare_count; ++i) ce->rare_edges[i] = g_last_rare_edges[i];
+    ce->cached_rarity = compute_entry_rarity(ce);
+    ce->slow_penalty = 1u;
+    token_harvest(data, size);
+    return true;
+  }
   if (g_corpus_len == g_corpus_cap) {
     size_t ncap = g_corpus_cap ? g_corpus_cap * 2u : 64u;
     corpus_entry *grown = realloc(g_corpus, ncap * sizeof *grown);
@@ -3741,36 +3794,59 @@ static bool corpus_add_mem(const uint8_t *data, size_t size, uint64_t weight) {
   return true;
 }
 
+static void record_corpus_save_error(const char *dir, int err) {
+  ++g_corpus_save_errors;
+  if (!g_corpus_save_warned) {
+    g_corpus_save_warned = true;
+    fprintf(stderr, "WARNING: libtf_fuzzer: failed to save new corpus unit in '%s' (errno=%d: %s)\n",
+            dir, err, strerror(err));
+  }
+}
+
 static void corpus_save_new_file(const char *dir, const uint8_t *data, size_t size) {
   if (!dir || !dir[0]) return;
   char hex[17];
   hex16_of_sha256(data, size, hex);
   char path[4096];
   int n = snprintf(path, sizeof path, "%s/%s", dir, hex);
-  if (n <= 0 || (size_t)n >= sizeof path) return;
+  if (n <= 0 || (size_t)n >= sizeof path) {
+    record_corpus_save_error(dir, ENAMETOOLONG);
+    return;
+  }
   /* Write to a hidden dot-temp file (ignored by load_corpus_dir) and publish atomically via link(). */
   char tmp[4096];
   int tn = snprintf(tmp, sizeof tmp, "%s/.tf.tmp.XXXXXX", dir);
-  if (tn <= 0 || (size_t)tn >= sizeof tmp) return;
+  if (tn <= 0 || (size_t)tn >= sizeof tmp) {
+    record_corpus_save_error(dir, ENAMETOOLONG);
+    return;
+  }
   int fd = mkstemp(tmp);
-  if (fd < 0) return;
+  if (fd < 0) {
+    record_corpus_save_error(dir, errno);
+    return;
+  }
   size_t rem = size;
   const uint8_t *src = data;
   bool ok = true;
+  int save_err = 0;
   while (rem > 0) {
     ssize_t w = write(fd, src, rem);
     if (w <= 0) {
       ok = false;
+      save_err = errno;
       break;
     }
     src += (size_t)w;
     rem -= (size_t)w;
   }
   if (ok) (void)fchmod(fd, umask_file_mode());
-  if (close(fd) != 0) ok = false;
+  if (close(fd) != 0) {
+    ok = false;
+    if (!save_err) save_err = errno;
+  }
   if (ok) {
     if (link(tmp, path) != 0 && errno != EEXIST) {
-      int dfd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+      int dfd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, umask_file_mode());
       if (dfd >= 0) {
         size_t r2 = size;
         const uint8_t *s2 = data;
@@ -3779,14 +3855,23 @@ static void corpus_save_new_file(const char *dir, const uint8_t *data, size_t si
           ssize_t w = write(dfd, s2, r2);
           if (w <= 0) {
             ok2 = false;
+            save_err = errno;
             break;
           }
           s2 += (size_t)w;
           r2 -= (size_t)w;
         }
-        if (close(dfd) != 0 || !ok2) unlink(path);
+        if (close(dfd) != 0 || !ok2) {
+          if (!save_err) save_err = errno;
+          unlink(path);
+          record_corpus_save_error(dir, save_err);
+        }
+      } else if (errno != EEXIST) {
+        record_corpus_save_error(dir, errno);
       }
     }
+  } else {
+    record_corpus_save_error(dir, save_err ? save_err : EIO);
   }
   unlink(tmp);
 }
@@ -3952,7 +4037,9 @@ static bool read_fd_with_policy(int fd, int mode, uint8_t **out_data, size_t *ou
 
 static bool read_file_with_policy(const char *path, int mode, uint8_t **out_data, size_t *out_size,
                                   int *out_action) {
-  int fd = open(path, O_RDONLY | O_NONBLOCK);
+  int flags = O_RDONLY | O_NONBLOCK;
+  if (mode == TF_LEN_MODE_MERGE) flags |= O_NOFOLLOW;
+  int fd = open(path, flags);
   if (fd < 0) {
     if (out_action) *out_action = TF_LEN_REJECT;
     return false;
@@ -4008,12 +4095,14 @@ static bool load_dict(const char *path) {
     char *p = line;
     while (*p == ' ' || *p == '\t' || *p == '\r') ++p;
     if (*p == '\0' || *p == '\n' || *p == '#') continue;
-    /* Optional key= prefix before opening quote (non-empty identifier without whitespace) */
+    /* Optional key = prefix before opening quote (non-empty identifier; spaces around '=' allowed) */
     char *q = p;
     if (*q != '"') {
       char *key_start = q;
       while (*q && *q != '=' && *q != '"' && *q != '\n' && *q != '\r' && *q != ' ' && *q != '\t') ++q;
-      if (q == key_start || *q != '=') {
+      char *key_end = q;
+      while (*q == ' ' || *q == '\t') ++q;
+      if (key_end == key_start || *q != '=') {
         fprintf(stderr, "TF_FUZZER: dictionary %s:%zu: expected quoted string or key=\"value\"\n", path, lineno);
         fclose(f);
         return false;
@@ -4030,6 +4119,7 @@ static bool load_dict(const char *path) {
     dict_entry tmp;
     tmp.len = 0;
     bool closed = false;
+    bool entry_oversize = false;
     while (*q && *q != '\n' && *q != '\r') {
       if (*q == '"') {
         closed = true;
@@ -4074,12 +4164,10 @@ static bool load_dict(const char *path) {
         byte_val = (uint8_t)*q++;
       }
       if (tmp.len >= TF_DICT_ENTRY_MAX) {
-        fprintf(stderr, "TF_FUZZER: dictionary %s:%zu: entry exceeds max length (%d bytes)\n",
-                path, lineno, TF_DICT_ENTRY_MAX);
-        fclose(f);
-        return false;
+        entry_oversize = true;
+      } else {
+        tmp.bytes[tmp.len++] = byte_val;
       }
-      tmp.bytes[tmp.len++] = byte_val;
     }
     if (!closed) {
       fprintf(stderr, "TF_FUZZER: dictionary %s:%zu: unterminated quoted string\n", path, lineno);
@@ -4092,6 +4180,11 @@ static bool load_dict(const char *path) {
               path, lineno);
       fclose(f);
       return false;
+    }
+    if (entry_oversize) {
+      fprintf(stderr, "WARNING: dictionary %s:%zu: skipping entry exceeding %d bytes\n",
+              path, lineno, TF_DICT_ENTRY_MAX);
+      continue;
     }
     if (tmp.len == 0) {
       fprintf(stderr, "TF_FUZZER: dictionary %s:%zu: empty dictionary entry\n", path, lineno);
@@ -4160,6 +4253,9 @@ static bool execute_one_ex(const uint8_t *data, size_t size, bool track_cmp, boo
     used_malloc = true;
   }
   if (size) memcpy(exact, data, size);
+  if (g_msan_unpoison && exact) {
+    g_msan_unpoison(exact, size ? size : 1u);
+  }
 
   if (!commit_cov) clear_counters();
   g_trace_cmps = track_cmp;
@@ -4596,7 +4692,8 @@ static bool parse_args(int argc, char **argv) {
           fprintf(stderr, "TF_FUZZER: invalid -seed: %s\n", val);
           return false;
         }
-        g_cfg.seed_set = true;
+        /* libFuzzer contract: -seed=0 means pick a random seed. */
+        g_cfg.seed_set = (g_cfg.seed != 0u);
       } else if (klen == 7 && memcmp(key, "timeout", 7) == 0) {
         uint64_t t = 0;
         if (!parse_u64(val, 86400u, &t)) {
@@ -4654,6 +4751,11 @@ static bool parse_args(int argc, char **argv) {
           return false;
         }
         /* Keep final value from pre-scan so flag ordering never changes strict rejection. */
+      } else if (klen == 19 && memcmp(key, "create_missing_dirs", 19) == 0) {
+        if (!parse_bool_flag(val, &g_cfg.create_missing_dirs)) {
+          fprintf(stderr, "TF_FUZZER: invalid -create_missing_dirs: %s\n", val);
+          return false;
+        }
       } else if (klen == 12 && memcmp(key, "detect_leaks", 12) == 0) {
         if (!parse_bool_flag(val, &g_cfg.detect_leaks)) {
           fprintf(stderr, "TF_FUZZER: invalid -detect_leaks: %s\n", val);
@@ -4716,7 +4818,7 @@ static bool parse_args(int argc, char **argv) {
           static const char *const harmless_lf[] = {
             "len_control", "reduce_inputs", "verbosity", "entropic",
             "close_fd_mask", "shuffle", "print_pcs", "print_coverage",
-            "report_slow_units", "create_missing_dirs",
+            "report_slow_units",
             "entropic_feature_frequency_threshold", "entropic_number_of_rarest_features"
           };
           for (size_t j = 0; j < sizeof harmless_lf / sizeof harmless_lf[0]; ++j) {
@@ -5248,15 +5350,36 @@ static void reload_corpus_dir(const char *dir, uint64_t deadline_ns,
   closedir(dp);
 }
 
-/* Write fully to a temp sibling file and publish atomically via link() without replacing existing path. */
+/* Sanitize a path for stderr logging by replacing control characters / newlines with '?'. */
+static void sanitize_log_path(const char *src, char *dst, size_t dst_cap) {
+  if (!dst || dst_cap == 0) return;
+  if (!src) {
+    dst[0] = '\0';
+    return;
+  }
+  size_t j = 0;
+  for (size_t i = 0; src[i] != '\0' && j + 1u < dst_cap; ++i) {
+    unsigned char c = (unsigned char)src[i];
+    dst[j++] = (c < 0x20u || c == 0x7fu) ? '?' : (char)c;
+  }
+  dst[j] = '\0';
+}
+
+/* Write fully to a hidden dot-temp sibling file and publish atomically via link() without replacing existing path. */
 static bool save_file_excl(const char *path, const uint8_t *data, size_t size, int *out_errno) {
+  const char *slash = strrchr(path, '/');
   size_t plen = strlen(path);
-  char *tmp = malloc(plen + 16u);
+  char *tmp = malloc(plen + 32u);
   if (!tmp) {
     if (out_errno) *out_errno = ENOMEM;
     return false;
   }
-  snprintf(tmp, plen + 16u, "%s.tmp.XXXXXX", path);
+  if (slash) {
+    size_t dlen = (size_t)(slash - path + 1);
+    snprintf(tmp, plen + 32u, "%.*s.tf.tmp.XXXXXX", (int)dlen, path);
+  } else {
+    snprintf(tmp, plen + 32u, ".tf.tmp.XXXXXX");
+  }
   int fd = mkstemp(tmp);
   if (fd < 0) {
     if (out_errno) *out_errno = errno;
@@ -5496,6 +5619,11 @@ static bool run_merge_isolated(const merge_item *items, size_t len, uint8_t *kee
         size_t sz = 0;
         int action = 0;
         if (!read_file_with_policy(items[i].path, TF_LEN_MODE_MERGE, &data, &sz, &action)) {
+          if (action != TF_LEN_SKIP) {
+            char spath[512];
+            sanitize_log_path(items[i].path, spath, sizeof spath);
+            fprintf(stderr, "MERGE: warning: skipping unreadable input: %s\n", spath);
+          }
           continue;
         }
         uint64_t gained = 0;
@@ -5561,7 +5689,9 @@ static bool run_merge_isolated(const merge_item *items, size_t len, uint8_t *kee
     size_t failed_idx = atomic_load_explicit(&hdr->cur_idx, memory_order_acquire);
     if (failed_idx < next_idx) failed_idx = next_idx;
     if (failed_idx < len) {
-      fprintf(stderr, "MERGE: skipping crashing/failing input: %s\n", items[failed_idx].path);
+      char spath[512];
+      sanitize_log_path(items[failed_idx].path, spath, sizeof spath);
+      fprintf(stderr, "MERGE: skipping crashing/failing input: %s\n", spath);
       if (out_skipped_crashes) ++(*out_skipped_crashes);
       next_idx = failed_idx + 1u;
     } else {
@@ -5669,7 +5799,9 @@ static int run_merge_mode(uint64_t deadline_ns) {
     size_t sz = 0;
     int action = 0;
     if (!read_file_with_policy(items[i].path, TF_LEN_MODE_MERGE, &data, &sz, &action)) {
-      fprintf(stderr, "TF_FUZZER: failed to re-read selected merge input: %s\n", items[i].path);
+      char spath[512];
+      sanitize_log_path(items[i].path, spath, sizeof spath);
+      fprintf(stderr, "TF_FUZZER: failed to re-read selected merge input: %s\n", spath);
       save_failed = true;
       break;
     }
@@ -5820,6 +5952,9 @@ static crash_outcome run_child_crash_check(const uint8_t *data, size_t size, uin
       used_malloc = true;
     }
     if (size) memcpy(exact, data, size);
+  if (g_msan_unpoison && exact) {
+    g_msan_unpoison(exact, size ? size : 1u);
+  }
     g_lsan_probe_fd = lpipe[1];
     g_in_target = 1;
     g_in_user_call = 1;
@@ -5974,7 +6109,12 @@ static int run_minimize_mode(uint64_t deadline_ns) {
     return TF_EXIT_INTERRUPT;
   }
   if (!orig_crash.crashed || orig_crash.infra_error) {
-    fprintf(stderr, "TF_FUZZER: input did not crash in -minimize_crash=1: %s\n", g_cfg.positionals[0]);
+    if (orig_crash.infra_error) {
+      fprintf(stderr, "TF_FUZZER: initial reproduction failed in -minimize_crash=1 (deadline or fork/pipe error): %s\n",
+              g_cfg.positionals[0]);
+    } else {
+      fprintf(stderr, "TF_FUZZER: input did not crash in -minimize_crash=1: %s\n", g_cfg.positionals[0]);
+    }
     free(orig);
     write_summary_safe("error", TF_EXIT_CONFIG, 0);
     return TF_EXIT_CONFIG;
@@ -6226,6 +6366,10 @@ static int run_minimize_mode(uint64_t deadline_ns) {
   free(best);
 
   memcpy(g_saved_artifact, out_path, op + 1u);
+  if (tries >= max_runs && !g_interrupted) {
+    fprintf(stderr, "WARNING: CRASH_MIN reached -runs limit (%" PRIu64 "); result may not be fully minimal\n",
+            max_runs);
+  }
   fprintf(stderr, "CRASH_MIN: minimized %zu -> %zu bytes in %" PRIu64 " runs: %s\n",
           orig_len, best_len, g_execs, g_saved_artifact);
   if (!write_summary_safe("ok", TF_EXIT_OK, 0)) {
@@ -6474,6 +6618,56 @@ static void maybe_reexec_without_symbolizer(int argc, char **argv) {
   }
 }
 
+static bool process_has_multiple_threads(void) {
+#if defined(__APPLE__)
+  thread_act_array_t list = NULL;
+  mach_msg_type_number_t count = 0;
+  if (task_threads(mach_task_self(), &list, &count) == KERN_SUCCESS) {
+    if (list) {
+      for (mach_msg_type_number_t i = 0; i < count; ++i) {
+        (void)mach_port_deallocate(mach_task_self(), list[i]);
+      }
+      (void)vm_deallocate(mach_task_self(), (vm_address_t)list, (vm_size_t)count * sizeof(thread_act_t));
+    }
+    return count > 1u;
+  }
+  return false;
+#elif defined(__linux__)
+  FILE *f = fopen("/proc/self/status", "rb");
+  if (!f) return false;
+  char line[256];
+  unsigned threads = 1u;
+  while (fgets(line, sizeof line, f)) {
+    if (strncmp(line, "Threads:", 8) == 0) {
+      unsigned long v = strtoul(line + 8, NULL, 10);
+      if (v > 0) threads = (unsigned)v;
+      break;
+    }
+  }
+  fclose(f);
+  return threads > 1u;
+#else
+  return false;
+#endif
+}
+
+static bool mkdir_p_path(const char *path) {
+  if (!path || !path[0]) return false;
+  char buf[4096];
+  size_t len = strlen(path);
+  if (len >= sizeof buf) return false;
+  memcpy(buf, path, len + 1u);
+  for (size_t i = 1; i < len; ++i) {
+    if (buf[i] == '/') {
+      buf[i] = '\0';
+      if (buf[0] != '\0' && mkdir(buf, 0755) != 0 && errno != EEXIST) return false;
+      buf[i] = '/';
+    }
+  }
+  if (mkdir(buf, 0755) != 0 && errno != EEXIST) return false;
+  return is_dir_path(path);
+}
+
 int main(int argc, char **argv) {
   __tf_fuzzer_engine_present();
   if (argc > 0 && argv && argv[0]) g_orig_argv0 = argv[0];
@@ -6486,12 +6680,13 @@ int main(int argc, char **argv) {
   g_start_ns = monotonic_ns();
   update_rss_kb();
 
-  /* libFuzzer contract: invoke LLVMFuzzerInitialize before flag parsing so targets can consume custom args. */
+  /* libFuzzer contract: invoke LLVMFuzzerInitialize before flag parsing; ignore non-zero return with a warning. */
   int init_argc = argc;
   char **init_argv = argv;
-  if (LLVMFuzzerInitialize(&init_argc, &init_argv) != 0) {
-    fprintf(stderr, "TF_FUZZER: LLVMFuzzerInitialize returned non-zero\n");
-    return TF_EXIT_CONFIG;
+  int init_rc = LLVMFuzzerInitialize(&init_argc, &init_argv);
+  if (init_rc != 0) {
+    fprintf(stderr, "WARNING: libtf_fuzzer: LLVMFuzzerInitialize returned non-zero (%d); continuing per libFuzzer contract\n",
+            init_rc);
   }
   g_init_ns = monotonic_ns() - g_start_ns;
 
@@ -6544,12 +6739,27 @@ int main(int argc, char **argv) {
       if (!out_corpus_dir) out_corpus_dir = g_cfg.positionals[i];
     } else if (is_reg_path(g_cfg.positionals[i])) {
       any_file = true;
+    } else if (g_cfg.create_missing_dirs && !g_cfg.minimize_crash && !g_cfg.cleanse_crash &&
+               mkdir_p_path(g_cfg.positionals[i])) {
+      any_dir = true;
+      if (!out_corpus_dir) out_corpus_dir = g_cfg.positionals[i];
     } else {
       fprintf(stderr, "TF_FUZZER: input path not found: %s\n", g_cfg.positionals[i]);
       write_summary_safe("error", TF_EXIT_CONFIG, 0);
       cleanup_state();
       return TF_EXIT_CONFIG;
     }
+  }
+  if (out_corpus_dir && !g_cfg.merge && !g_cfg.minimize_crash && !g_cfg.cleanse_crash &&
+      access(out_corpus_dir, W_OK) != 0) {
+    fprintf(stderr, "WARNING: libtf_fuzzer: output corpus directory '%s' is not writable (errno=%d: %s); new units cannot be saved\n",
+            out_corpus_dir, errno, strerror(errno));
+  }
+  if ((g_cfg.fork_workers > 0 || g_cfg.merge || g_cfg.minimize_crash || g_cfg.cleanse_crash) &&
+      process_has_multiple_threads()) {
+    fprintf(stderr,
+            "WARNING: libtf_fuzzer: multiple threads detected after LLVMFuzzerInitialize; "
+            "fork-based modes (-fork/-merge/-minimize_crash/-cleanse_crash) may hang if target waits on background threads\n");
   }
 
   /* Auto-expand max_len up to 1 MiB to match largest seed when -max_len is not explicitly set. */

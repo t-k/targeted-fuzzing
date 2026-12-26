@@ -2,7 +2,17 @@
 # Drop-in clang wrapper: rewrites -fsanitize=...fuzzer... to -fsanitize=...fuzzer-no-link...
 # and links libtf_fuzzer.a + -pthread automatically when linking an executable.
 set -eu
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# Resolve symlinked wrapper path portably so ROOT points to the real repository/install prefix.
+SELF_PATH=$0
+while [ -L "$SELF_PATH" ]; do
+  LINK_DIR=$(cd "$(dirname "$SELF_PATH")" && pwd)
+  LINK_TARGET=$(readlink "$SELF_PATH")
+  case "$LINK_TARGET" in
+    /*) SELF_PATH=$LINK_TARGET ;;
+    *) SELF_PATH="$LINK_DIR/$LINK_TARGET" ;;
+  esac
+done
+ROOT=$(cd "$(dirname "$SELF_PATH")/.." && pwd)
 PLAT=$(uname -sm | tr ' ' -)
 if [ -f "$ROOT/lib/libtf_fuzzer.a" ]; then
   LIB="$ROOT/lib/libtf_fuzzer.a"
@@ -24,6 +34,13 @@ has_fuzzer=0
 has_pgs=0
 skip_postcheck=0
 out_path="a.out"
+TMP_RSPS=""
+cleanup_tmp_rsps() {
+  for f in $TMP_RSPS; do
+    [ -n "$f" ] && rm -f "$f"
+  done
+}
+trap cleanup_tmp_rsps EXIT
 n=$#
 i=0
 while [ "$i" -lt "$n" ]; do
@@ -59,7 +76,21 @@ while [ "$i" -lt "$n" ]; do
         set -- "$@" "$arg2"
       fi
       ;;
-    -###|-fsyntax-only|-v|--version|--help|-dumpmachine|-dumpversion|-print-*|-r|-bundle|-Wl,-o,*|@*)
+    @*)
+      rsp_in="${arg#@}"
+      skip_postcheck=1
+      if [ -f "$rsp_in" ] && grep -Eq -- '-fsanitize=([^[:space:]]*,)?fuzzer(,|[[:space:]]|$)' "$rsp_in" 2>/dev/null; then
+        has_fuzzer=1
+        tmp_rsp=$(mktemp "${TMPDIR:-/tmp}/tf-cc-rsp.XXXXXX")
+        TMP_RSPS="${TMP_RSPS:-} $tmp_rsp"
+        # Rewrite -fsanitize=fuzzer or -fsanitize=...,fuzzer,... (not fuzzer-no-link) inside the response file.
+        sed -E 's/(-fsanitize=([^[:space:]]*,)?)fuzzer([,[:space:]]|$)/\1fuzzer-no-link\3/g; s/(-fsanitize=([^[:space:]]*,)?)fuzzer([,[:space:]]|$)/\1fuzzer-no-link\3/g' "$rsp_in" >"$tmp_rsp"
+        set -- "$@" "@$tmp_rsp"
+      else
+        set -- "$@" "$arg"
+      fi
+      ;;
+    -###|-fsyntax-only|-v|--version|--help|-dumpmachine|-dumpversion|-print-*|-r|-bundle|-Wl,-o,*)
       skip_postcheck=1
       set -- "$@" "$arg"
       ;;
@@ -140,6 +171,7 @@ if [ "$has_pgs" -eq 1 ]; then
 fi
 
 # Never build libtf_fuzzer.a with pgs-cc/pgs-cxx (which injects ASan+UBSan by default).
+# Serialize concurrent auto-builds with an atomic mkdir lock to avoid parallel .o/.a clobbering.
 if [ ! -f "$LIB" ] && [ -f "$ROOT/Makefile" ]; then
   ENGINE_CC="${TF_ENGINE_CC:-}"
   if [ -z "$ENGINE_CC" ]; then
@@ -148,7 +180,25 @@ if [ ! -f "$LIB" ] && [ -f "$ROOT/Makefile" ]; then
       *) ENGINE_CC="$TF_REAL_CC" ;;
     esac
   fi
-  make -C "$ROOT" CC="$ENGINE_CC" engine >/dev/null
+  mkdir -p "$ROOT/build"
+  LOCK_DIR="$ROOT/build/.tf-cc-engine.lock"
+  lock_acquired=0
+  lock_tries=0
+  while [ "$lock_tries" -lt 300 ]; do
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+      lock_acquired=1
+      break
+    fi
+    [ -f "$LIB" ] && break
+    sleep 0.1
+    lock_tries=$((lock_tries + 1))
+  done
+  if [ "$lock_acquired" -eq 1 ]; then
+    if [ ! -f "$LIB" ]; then
+      make -C "$ROOT" CC="$ENGINE_CC" engine >/dev/null || { rmdir "$LOCK_DIR" 2>/dev/null || true; exit 1; }
+    fi
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+  fi
 fi
 
 if [ "$has_fuzzer" -eq 1 ] && [ "$compile_only" -eq 0 ] && [ "$is_shared" -eq 0 ]; then
@@ -208,5 +258,10 @@ if [ "$has_fuzzer" -eq 1 ] && [ "$compile_only" -eq 0 ] && [ "$is_shared" -eq 0 
     fi
   fi
 else
+  if [ -n "$TMP_RSPS" ]; then
+    "$REAL_CC" "$@"
+    rc=$?
+    exit "$rc"
+  fi
   exec "$REAL_CC" "$@"
 fi
