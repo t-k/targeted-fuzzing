@@ -812,7 +812,7 @@ grep -Fxq 'stat::number_of_executed_units: 6' "$W/multi.log" || { echo "FAIL exp
 grep -Fxq 'TF_FUZZER: warning: replay stopped early due to -max_total_time' "$W/early.log" || { echo "FAIL missing deadline warning"; cat "$W/early.log"; exit 1; }
 grep -Fxq 'stat::number_of_executed_units: 1' "$W/early.log" || { echo "FAIL deadline count"; cat "$W/early.log"; exit 1; }
 [ "$(grep -c '^Executed ' "$W/early.log")" -eq 1 ] || { echo "FAIL deadline reporting"; cat "$W/early.log"; exit 1; }
-for opt in len_control reduce_inputs reload verbosity entropic close_fd_mask; do
+for opt in len_control reduce_inputs verbosity entropic close_fd_mask; do
   "$W/simple_ok" "-$opt=1" -runs=0 "$W/unit" >/dev/null 2>"$W/opt.log" || { echo "FAIL harmless libFuzzer flag -$opt=1 should be accepted with warning"; cat "$W/opt.log"; exit 1; }
   grep -Fq "WARNING: ignoring libFuzzer compatibility option: -$opt=1" "$W/opt.log" || { echo "FAIL missing warning for -$opt=1"; cat "$W/opt.log"; exit 1; }
   rc=0
@@ -1282,5 +1282,54 @@ rc_me=$?
 set -e
 [ "$rc_me" -eq 2 ] || { echo "FAIL merge missing-arg expected rc=2 got $rc_me"; exit 1; }
 ! grep -q "INFO: libtf_fuzzer" "$W/m_err.log" || { echo "FAIL merge arg error printed after INFO banner"; cat "$W/m_err.log"; exit 1; }
+
+# P1-1: -fork=2 workers share discoveries via local-new corpus + -reload=1
+cat >"$W/fork_share.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+  if (n >= 2 && d[0] == 'F') {
+    if (d[1] == 'Z') {
+      __builtin_trap();
+    }
+  }
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -O1 -fsanitize=fuzzer "$W/fork_share.c" -o "$W/fork_share"
+mkdir -p "$W/fork_share_corp" "$W/fork_share_art"
+printf 'AA' >"$W/fork_share_corp/s0"
+set +e
+"$W/fork_share" -fork=2 -reload=1 -max_len=4 -max_total_time=10 -artifact_prefix="$W/fork_share_art/" "$W/fork_share_corp" >/dev/null 2>"$W/fork_share.log"
+rc_fs=$?
+set -e
+[ "$rc_fs" -eq 77 ] || { echo "FAIL P1-1 fork_share expected rc=77 got $rc_fs"; cat "$W/fork_share.log"; exit 1; }
+
+# P1-2: -malloc_limit_mb detects untouched large malloc (defaults to rss_limit_mb)
+cat >"$W/malloc_lim.c" <<'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+static void *volatile g_sink;
+int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
+  (void)d; (void)n;
+  void *p = malloc((size_t)64u * 1024u * 1024u);
+  g_sink = p;
+  free(p);
+  return 0;
+}
+EOF
+"$ROOT/bin/tf-cc" -O1 -fsanitize=fuzzer,address "$W/malloc_lim.c" -o "$W/malloc_lim"
+mkdir -p "$W/mlim_art" "$W/mlim_corp"
+printf 'x' >"$W/mlim_corp/s0"
+set +e
+"$W/malloc_lim" -rss_limit_mb=32 -runs=1 -artifact_prefix="$W/mlim_art/" -tf_summary="$W/mlim1.json" "$W/mlim_corp" >/dev/null 2>"$W/mlim1.log"
+rc_ml1=$?
+set -e
+[ "$rc_ml1" -eq 77 ] || { echo "FAIL P1-2 malloc_limit default expected rc=77 got $rc_ml1"; cat "$W/mlim1.log"; exit 1; }
+grep -q "TF_FUZZER: oom (malloc_bytes=" "$W/mlim1.log" || { echo "FAIL P1-2 missing malloc oom log"; cat "$W/mlim1.log"; exit 1; }
+"$W/malloc_lim" -rss_limit_mb=32 -malloc_limit_mb=128 -runs=1 -tf_summary="$W/mlim2.json" "$W/mlim_corp" >/dev/null 2>"$W/mlim2.log"
+"$W/malloc_lim" -rss_limit_mb=32 -malloc_limit_mb=0 -runs=1 -tf_summary="$W/mlim3.json" "$W/mlim_corp" >/dev/null 2>"$W/mlim3.log"
 
 echo "test_fuzzer_reliability.sh: ALL OK"

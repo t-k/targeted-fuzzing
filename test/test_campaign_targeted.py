@@ -1732,6 +1732,67 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             self.assertEqual(summary["per_target"][0]["status"], ct.STATUS_KILLED_VERIFIED)
             self.assertTrue((out_dir / "regressions" / "m_so.input").is_file())
 
+    def test_real_engine_infinite_loop_mutant_killed_by_timeout(self) -> None:
+        tf_cc = Path(__file__).resolve().parents[1] / "bin" / "tf-cc"
+        if not tf_cc.is_file():
+            self.skipTest("bin/tf-cc not found")
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            src = base / "hang_target.c"
+            bin_path = base / "hang_target"
+            src.write_text(
+                """#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+static volatile uint64_t g_spin;
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+  (void)data;
+  (void)size;
+  const char *orig = getenv("TF_ORIG_ONLY");
+  if (orig && strcmp(orig, "1") == 0) {
+    return 0;
+  }
+  for (;;) {
+    g_spin++;
+  }
+  return 0;
+}
+""",
+                encoding="utf-8",
+            )
+            cp = ct.subprocess.run(
+                [str(tf_cc), "-std=c11", "-O1", "-g", "-fsanitize=fuzzer", str(src), "-o", str(bin_path)],
+                stdout=ct.subprocess.PIPE,
+                stderr=ct.subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+
+            targets_tsv = base / "targets.tsv"
+            targets_tsv.write_text("m_hang\t1\t0\t0\t0\thang_fn\t0\n", encoding="utf-8")
+            out_dir = base / "out_hang"
+            rc = ct.main(
+                [
+                    "--targets", str(targets_tsv),
+                    "--binary", str(bin_path),
+                    "--out", str(out_dir),
+                    "--total-budget-secs", "15",
+                    "--mode", "baseline",
+                ]
+            )
+            self.assertEqual(rc, ct.EXIT_OK)
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["campaign_status"], "COMPLETE")
+            self.assertEqual(summary["engine_errors"], 0)
+            self.assertEqual(summary["killed_count"], 1)
+            self.assertEqual(summary["per_target"][0]["status"], ct.STATUS_KILLED_VERIFIED)
+            self.assertTrue(summary["per_target"][0]["killed"])
+            self.assertTrue((out_dir / "regressions" / "m_hang.input").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

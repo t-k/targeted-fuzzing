@@ -599,13 +599,14 @@ def _run_target_slice(
                 deadline=deadline,
             )
 
+            engine_timeout = max(1, min(10, int(sl) // 2))
             cmd = [
                 binary,
                 f"-seed={seed_num}",
                 f"-runs={runs}",
                 f"-max_total_time={sl}",
                 f"-max_len={max_len}",
-                "-timeout=10",
+                f"-timeout={engine_timeout}",
                 "-use_value_profile=1",
                 f"-artifact_prefix={art_dir}/",
                 f"-tf_summary={summary_path}",
@@ -621,7 +622,7 @@ def _run_target_slice(
             rem_now = deadline - t0
             if rem_now < 0.25:
                 return False
-            run_timeout = min(float(sl) + 2.0, rem_now)
+            run_timeout = min(float(sl) + float(engine_timeout) + 2.0, rem_now)
             parent_timed_out = False
             try:
                 proc = subprocess.run(
@@ -747,12 +748,13 @@ def _run_target_slice(
                 env_orig = dict(env, TF_ORIG_ONLY="1")
                 orig_summary_name = "repro_orig.json"
                 orig_summary = work / orig_summary_name
+                repro_timeout = max(1, min(engine_timeout, int(max(1.0, rem_orig - 1.0))))
                 try:
                     p_orig = subprocess.run(
                         [
                             binary,
                             f"-max_len={max_len}",
-                            "-timeout=10",
+                            f"-timeout={repro_timeout}",
                             f"-artifact_prefix={repro_art}/",
                             f"-tf_summary={orig_summary}",
                             str(repro_input),
@@ -799,12 +801,13 @@ def _run_target_slice(
 
                 mut_summary_name = "repro_mut.json"
                 mut_summary = work / mut_summary_name
+                mut_repro_timeout = max(1, min(engine_timeout, int(max(1.0, rem_mut - 1.0))))
                 try:
                     p_mut = subprocess.run(
                         [
                             binary,
                             f"-max_len={max_len}",
-                            "-timeout=10",
+                            f"-timeout={mut_repro_timeout}",
                             f"-artifact_prefix={repro_art}/",
                             f"-tf_summary={mut_summary}",
                             str(repro_input),

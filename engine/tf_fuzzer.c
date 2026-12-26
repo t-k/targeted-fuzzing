@@ -266,6 +266,8 @@ static uint64_t g_new_units_added, g_slowest_unit_ns;
 static bool g_track_unit_time = false;
 static uint64_t g_total_edges = 0;
 static uint64_t g_last_rarity_score = 1;
+static uint64_t g_last_shared_gained = 0;
+static bool g_merge_cov_mode = false;
 enum { TF_SEED_RARE_MAX = 16 };
 static uint32_t g_last_rare_edges[TF_SEED_RARE_MAX];
 static uint8_t g_last_rare_count = 0;
@@ -345,23 +347,26 @@ static void vp_mark(uintptr_t pc, uint32_t bucket) {
   vp_mark_norm(vp_normalize_pc(pc), bucket);
 }
 
-static uint64_t vp_commit_pending(void) {
+static uint64_t vp_commit_pending(uint64_t *out_shared_gained) {
   uint64_t gained = 0;
+  uint64_t shared = 0;
   for (size_t i = 0; i < g_vp_pending_len; ++i) {
     uint32_t idx = g_vp_pending[i];
     uint8_t mask = (uint8_t)(1u << (idx & 7u));
     uint8_t *slot = &g_vp_bits[idx >> 3];
     if (!(*slot & mask)) {
       *slot |= mask;
+      ++gained;
       if (g_shared_vp) {
         uint8_t prev = __atomic_fetch_or(&g_shared_vp[idx >> 3], mask, __ATOMIC_RELAXED);
-        if (!(prev & mask)) ++gained;
+        if (!(prev & mask)) ++shared;
       } else {
-        ++gained;
+        ++shared;
       }
     }
   }
   g_vp_pending_len = 0;
+  if (out_shared_gained) *out_shared_gained = shared;
   return gained;
 }
 
@@ -1038,7 +1043,7 @@ static inline uint64_t scan_block_count(const uint8_t *c, size_t n, size_t gbase
 }
 
 static inline void scan_block_merge(uint8_t *c, size_t n, size_t gbase, uint64_t *gained,
-                                    uint64_t *rarity) {
+                                    uint64_t *shared_gained, uint64_t *rarity) {
   for (size_t k = 0; k < n; ++k) {
     uint8_t v = c[k];
     if (v) {
@@ -1047,12 +1052,13 @@ static inline void scan_block_merge(uint8_t *c, size_t n, size_t gbase, uint64_t
       if (!(g_global_cov[gidx] & bit)) {
         if (g_global_cov[gidx] == 0) ++g_total_edges;
         g_global_cov[gidx] |= bit;
-        bool is_new = true;
+        ++(*gained);
+        bool is_shared_new = true;
         if (g_shared_cov && gidx < g_shared_cov_len) {
           uint8_t prev = __atomic_fetch_or(&g_shared_cov[gidx], bit, __ATOMIC_RELAXED);
-          if (prev & bit) is_new = false;
+          if (prev & bit) is_shared_new = false;
         }
-        if (is_new) ++(*gained);
+        if (is_shared_new) ++(*shared_gained);
       }
       if (g_edge_freq[gidx] < UINT16_MAX) ++g_edge_freq[gidx];
       if (g_edge_freq[gidx] <= 16u) {
@@ -1144,7 +1150,8 @@ static uint64_t count_new_coverage(void) {
 /* SIMD (NEON/AVX2 256B+64B) + 64-bit SWAR Zero-on-Scan: merges coverage, tracks rare edge frequency, clears in 1 pass. */
 static uint64_t merge_coverage(void) {
   if (!ensure_global_cov()) return 0;
-  uint64_t gained = vp_commit_pending();
+  uint64_t shared_gained = 0;
+  uint64_t gained = vp_commit_pending(&shared_gained);
   uint64_t rarity = 1;
   g_last_rare_count = 0;
   size_t offset = 0;
@@ -1157,19 +1164,19 @@ static uint64_t merge_coverage(void) {
       uint32_t mask = tf_cov_nonzero_mask_256(c + i);
       if (__builtin_expect(mask != 0u, 0)) {
         if (mask & 1u) {
-          scan_block_merge(c + i, 64u, offset + i, &gained, &rarity);
+          scan_block_merge(c + i, 64u, offset + i, &gained, &shared_gained, &rarity);
           tf_cov_clear_block64(c + i);
         }
         if (mask & 2u) {
-          scan_block_merge(c + i + 64u, 64u, offset + i + 64u, &gained, &rarity);
+          scan_block_merge(c + i + 64u, 64u, offset + i + 64u, &gained, &shared_gained, &rarity);
           tf_cov_clear_block64(c + i + 64u);
         }
         if (mask & 4u) {
-          scan_block_merge(c + i + 128u, 64u, offset + i + 128u, &gained, &rarity);
+          scan_block_merge(c + i + 128u, 64u, offset + i + 128u, &gained, &shared_gained, &rarity);
           tf_cov_clear_block64(c + i + 128u);
         }
         if (mask & 8u) {
-          scan_block_merge(c + i + 192u, 64u, offset + i + 192u, &gained, &rarity);
+          scan_block_merge(c + i + 192u, 64u, offset + i + 192u, &gained, &shared_gained, &rarity);
           tf_cov_clear_block64(c + i + 192u);
         }
       }
@@ -1177,7 +1184,7 @@ static uint64_t merge_coverage(void) {
     }
     while (i + 64u <= len) {
       if (__builtin_expect(tf_cov_has_nonzero_64(c + i) != 0u, 0)) {
-        scan_block_merge(c + i, 64u, offset + i, &gained, &rarity);
+        scan_block_merge(c + i, 64u, offset + i, &gained, &shared_gained, &rarity);
         tf_cov_clear_block64(c + i);
       }
       i += 64u;
@@ -1188,20 +1195,25 @@ static uint64_t merge_coverage(void) {
       memcpy(&w, c + i, 8u);
       if (w != 0) {
         uint64_t zero = 0;
-        scan_block_merge(c + i, 8u, offset + i, &gained, &rarity);
+        scan_block_merge(c + i, 8u, offset + i, &gained, &shared_gained, &rarity);
         memcpy(c + i, &zero, 8u);
       }
       i += 8u;
     }
     for (; i < len; ++i) {
       if (c[i]) {
-        scan_block_merge(c + i, 1u, offset + i, &gained, &rarity);
+        scan_block_merge(c + i, 1u, offset + i, &gained, &shared_gained, &rarity);
         c[i] = 0;
       }
     }
     offset += len;
   }
-  g_total_features += gained;
+  g_total_features += shared_gained;
+  g_last_shared_gained = shared_gained;
+  if (g_merge_cov_mode) {
+    g_last_rarity_score = rarity + shared_gained * 8u;
+    return shared_gained;
+  }
   g_last_rarity_score = rarity + gained * 8u;
   return gained;
 }
@@ -1215,7 +1227,10 @@ typedef struct {
   bool max_len_set;
   uint64_t seed;
   unsigned timeout_sec;
+  unsigned reload_sec;
   uint64_t rss_limit_mb;
+  uint64_t malloc_limit_mb;
+  bool malloc_limit_mb_set;
   bool seed_set;
   bool print_final_stats;
   bool only_ascii;
@@ -1244,6 +1259,7 @@ static fuzzer_config g_cfg;
 typedef struct {
   uint8_t *data;
   size_t size;
+  uint64_t hash64;
   uint64_t weight;
   uint64_t exec_count;
   uint32_t rare_edges[TF_SEED_RARE_MAX];
@@ -1281,15 +1297,22 @@ static _Atomic uint64_t g_target_frees = 0;
 
 static pthread_t g_watchdog_tid;
 static _Atomic bool g_watchdog_ready = false;
+static volatile sig_atomic_t g_in_user_call;
+static void handle_malloc_oom_safe(size_t alloc_size);
 
 static void tf_malloc_hook(const volatile void *ptr, size_t size) {
   (void)ptr;
-  (void)size;
-  if (!atomic_load_explicit(&g_in_target_alloc_track, memory_order_relaxed)) return;
   if (atomic_load_explicit(&g_watchdog_ready, memory_order_acquire) &&
       pthread_equal(pthread_self(), g_watchdog_tid)) {
     return;
   }
+  if (g_cfg.malloc_limit_mb > 0 && g_in_user_call) {
+    uint64_t limit_bytes = g_cfg.malloc_limit_mb * UINT64_C(1048576);
+    if ((uint64_t)size > limit_bytes) {
+      handle_malloc_oom_safe(size);
+    }
+  }
+  if (!atomic_load_explicit(&g_in_target_alloc_track, memory_order_relaxed)) return;
   atomic_fetch_add_explicit(&g_target_allocs, 1u, memory_order_relaxed);
 }
 
@@ -2553,6 +2576,51 @@ static void handle_crash_signal(int sig) {
   _exit(TF_EXIT_CRASH);
 }
 
+static void handle_malloc_oom_safe(size_t alloc_size) {
+  if (g_suppress_child_io) _exit(TF_EXIT_CRASH);
+  if (atomic_exchange_explicit(&g_crash_in_progress, true, memory_order_acq_rel)) {
+    return;
+  }
+  g_crash_handled = 1;
+  g_crash_count = 1;
+  alarm(0);
+  int save_err = 0;
+  char failed_path[512];
+  g_pending_artifact_sig = 0;
+  bool saved = save_artifact_safe_ex("oom", &save_err, failed_path, sizeof failed_path);
+  char msg[512];
+  size_t p = 0;
+  msg[0] = '\0';
+  append_str_checked(msg, &p, sizeof msg, "TF_FUZZER: oom (malloc_bytes=");
+  append_u64_checked(msg, &p, sizeof msg, (uint64_t)alloc_size);
+  append_str_checked(msg, &p, sizeof msg, ", malloc_limit_mb=");
+  append_u64_checked(msg, &p, sizeof msg, g_cfg.malloc_limit_mb);
+  append_str_checked(msg, &p, sizeof msg, ", execs=");
+  append_u64_checked(msg, &p, sizeof msg, g_execs);
+  if (saved) {
+    append_str_checked(msg, &p, sizeof msg, ", artifact=");
+    write_all_fd(STDERR_FILENO, msg, p);
+    write_all_fd(STDERR_FILENO, g_saved_artifact, bounded_strlen(g_saved_artifact, sizeof g_saved_artifact - 1u));
+    write_all_fd(STDERR_FILENO, ")\n", 2u);
+  } else {
+    append_str_checked(msg, &p, sizeof msg, ")\n");
+    write_all_fd(STDERR_FILENO, msg, p);
+    if (save_err != 0) report_artifact_save_error_safe("oom", failed_path, save_err);
+  }
+  if (g_in_target) print_crash_input_dump_safe(g_cur_input, g_cur_size);
+  if (g_shared_stats && !g_shared_stats_flushed) {
+    if (g_worker_slot >= 0 && g_worker_slot < 256) {
+      atomic_store_explicit(&g_shared_stats->worker_flushed[g_worker_slot], 1u, memory_order_release);
+    }
+    atomic_fetch_add_explicit(&g_shared_stats->total_execs, g_execs, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_shared_stats->total_features, g_total_features, memory_order_relaxed);
+    g_shared_stats_flushed = true;
+  }
+  write_summary_safe("oom", TF_EXIT_CRASH, 0);
+  write_final_stats_safe();
+  _exit(TF_EXIT_CRASH);
+}
+
 static void handle_interrupt_signal(int sig) {
   g_interrupt_sig = sig;
   atomic_store_explicit(&g_interrupted, 1, memory_order_release);
@@ -2796,19 +2864,19 @@ static void install_signal_handlers(void) {
     void *lsan_sym = dlsym(RTLD_DEFAULT, "__lsan_do_recoverable_leak_check");
     if (lsan_sym) {
       memcpy(&g_lsan_check, &lsan_sym, sizeof g_lsan_check);
-      if (!g_lsan_hooks_installed) {
-        void *hooks_sym = dlsym(RTLD_DEFAULT, "__sanitizer_install_malloc_and_free_hooks");
-        if (hooks_sym) {
-          sanitizer_install_hooks_fn install_fn;
-          memcpy(&install_fn, &hooks_sym, sizeof install_fn);
-          if (install_fn(tf_malloc_hook, tf_free_hook)) {
-            g_lsan_hooks_installed = true;
-          }
-        }
-      }
     }
   } else if (!g_cfg.detect_leaks && g_lsan_disable) {
     g_lsan_disable();
+  }
+  if (!g_lsan_hooks_installed && (g_lsan_check != NULL || g_cfg.malloc_limit_mb > 0)) {
+    void *hooks_sym = dlsym(RTLD_DEFAULT, "__sanitizer_install_malloc_and_free_hooks");
+    if (hooks_sym) {
+      sanitizer_install_hooks_fn install_fn;
+      memcpy(&install_fn, &hooks_sym, sizeof install_fn);
+      if (install_fn(tf_malloc_hook, tf_free_hook)) {
+        g_lsan_hooks_installed = true;
+      }
+    }
   }
 
   struct sigaction sa;
@@ -3556,6 +3624,26 @@ static uint32_t compute_entry_rarity(const corpus_entry *ce) {
   return w > UINT32_MAX / 16u ? UINT32_MAX : (uint32_t)(w * 16u);
 }
 
+static uint64_t corpus_hash64(const uint8_t *data, size_t size) {
+  uint64_t h = UINT64_C(14695981039346656037);
+  for (size_t i = 0; i < size; ++i) {
+    h ^= (uint64_t)data[i];
+    h *= UINT64_C(1099511628211);
+  }
+  return h;
+}
+
+static bool corpus_has_input(const uint8_t *data, size_t size) {
+  uint64_t h = corpus_hash64(data, size);
+  for (size_t i = 0; i < g_corpus_len; ++i) {
+    if (g_corpus[i].size == size && g_corpus[i].hash64 == h &&
+        (size == 0 || memcmp(g_corpus[i].data, data, size) == 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool corpus_add_mem(const uint8_t *data, size_t size, uint64_t weight) {
   if (g_corpus_len >= TF_MAX_CORPUS) return false;
   if (g_corpus_len == g_corpus_cap) {
@@ -3571,6 +3659,7 @@ static bool corpus_add_mem(const uint8_t *data, size_t size, uint64_t weight) {
   corpus_entry *ce = &g_corpus[g_corpus_len];
   ce->data = copy;
   ce->size = size;
+  ce->hash64 = corpus_hash64(data, size);
   ce->weight = weight ? weight : 1u;
   ce->exec_count = 0;
   ce->num_rare_edges = g_last_rare_count;
@@ -4331,7 +4420,9 @@ static void print_help(const char *prog) {
           "  -max_len=N              Max input length in bytes (1..%d, default auto >= %d)\n"
           "  -seed=N                 PRNG seed (use 'setarch -R' if target hashes raw pointers)\n"
           "  -timeout=N              Per-input timeout in seconds (0=disable, default 1200)\n"
+          "  -reload=N               Reload corpus dir every N seconds (0=disable, default 1)\n"
           "  -rss_limit_mb=N         RSS limit in MiB (0=disable, default 2048)\n"
+          "  -malloc_limit_mb=N      Single allocation limit in MiB (0=disable, default=rss_limit_mb)\n"
           "  -artifact_prefix=PATH   Prefix for crash/timeout/leak files (default ./; replay saves only if explicit)\n"
           "  -exact_artifact_path=P  Exact output path for crash/timeout/leak artifact\n"
           "  -print_final_stats=0|1  Print summary stats on exit\n"
@@ -4358,7 +4449,10 @@ static bool parse_args(int argc, char **argv) {
   g_cfg.max_total_time = 0;
   g_cfg.max_len = TF_DEFAULT_MAX_LEN;
   g_cfg.timeout_sec = 1200;
+  g_cfg.reload_sec = 1;
   g_cfg.rss_limit_mb = 2048;
+  g_cfg.malloc_limit_mb = 2048;
+  g_cfg.malloc_limit_mb_set = false;
   g_cfg.use_value_profile = false;
   g_cfg.use_value_profile_set = false;
   g_cfg.strict_flags = false;
@@ -4439,11 +4533,24 @@ static bool parse_args(int argc, char **argv) {
           return false;
         }
         g_cfg.timeout_sec = (unsigned)t;
+      } else if (klen == 6 && memcmp(key, "reload", 6) == 0) {
+        uint64_t rl = 0;
+        if (!parse_u64(val, 86400u, &rl)) {
+          fprintf(stderr, "TF_FUZZER: invalid -reload: %s (expected integer seconds 0..86400)\n", val);
+          return false;
+        }
+        g_cfg.reload_sec = (unsigned)rl;
       } else if (klen == 12 && memcmp(key, "rss_limit_mb", 12) == 0) {
         if (!parse_u64(val, 1024u * 1024u, &g_cfg.rss_limit_mb)) {
           fprintf(stderr, "TF_FUZZER: invalid -rss_limit_mb: %s\n", val);
           return false;
         }
+      } else if (klen == 15 && memcmp(key, "malloc_limit_mb", 15) == 0) {
+        if (!parse_u64(val, 1024u * 1024u, &g_cfg.malloc_limit_mb)) {
+          fprintf(stderr, "TF_FUZZER: invalid -malloc_limit_mb: %s\n", val);
+          return false;
+        }
+        g_cfg.malloc_limit_mb_set = true;
       } else if (klen == 15 && memcmp(key, "artifact_prefix", 15) == 0) {
         g_cfg.artifact_prefix = val;
         g_cfg.artifact_prefix_set = true;
@@ -4536,9 +4643,9 @@ static bool parse_args(int argc, char **argv) {
           fprintf(stderr, "TF_FUZZER: unsupported option: %s (hint: use -fork=N for parallel fuzzing)\n", arg);
         } else {
           static const char *const harmless_lf[] = {
-            "len_control", "reduce_inputs", "reload", "verbosity", "entropic",
+            "len_control", "reduce_inputs", "verbosity", "entropic",
             "close_fd_mask", "shuffle", "print_pcs", "print_coverage",
-            "report_slow_units", "create_missing_dirs", "malloc_limit_mb",
+            "report_slow_units", "create_missing_dirs",
             "entropic_feature_frequency_threshold", "entropic_number_of_rarest_features"
           };
           for (size_t j = 0; j < sizeof harmless_lf / sizeof harmless_lf[0]; ++j) {
@@ -4580,6 +4687,9 @@ next_arg:;
     } else {
       g_cfg.positionals[g_cfg.num_positionals++] = arg;
     }
+  }
+  if (!g_cfg.malloc_limit_mb_set) {
+    g_cfg.malloc_limit_mb = g_cfg.rss_limit_mb;
   }
   if (ignored_count == 1u) {
     fprintf(stderr, "WARNING: ignoring libFuzzer compatibility option: %s (pass -strict_flags=1 to reject)\n",
@@ -5003,6 +5113,70 @@ static bool load_corpus_dir(const char *dir, uint64_t deadline_ns) {
   return ok;
 }
 
+static void reload_corpus_dir(const char *dir, uint64_t deadline_ns,
+                              time_t *last_mtime_sec, long *last_mtime_nsec, bool *has_mtime) {
+  if (!dir || !dir[0]) return;
+  struct stat dst;
+  if (stat(dir, &dst) != 0 || !S_ISDIR(dst.st_mode)) return;
+#if defined(__APPLE__)
+  time_t cur_sec = dst.st_mtimespec.tv_sec;
+  long cur_nsec = dst.st_mtimespec.tv_nsec;
+#else
+  time_t cur_sec = dst.st_mtim.tv_sec;
+  long cur_nsec = dst.st_mtim.tv_nsec;
+#endif
+  if (*has_mtime && cur_sec == *last_mtime_sec && cur_nsec == *last_mtime_nsec) return;
+  *last_mtime_sec = cur_sec;
+  *last_mtime_nsec = cur_nsec;
+  *has_mtime = true;
+
+  int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd < 0) return;
+  DIR *dp = fdopendir(dfd);
+  if (!dp) {
+    close(dfd);
+    return;
+  }
+  struct dirent *de;
+  while (!g_interrupted && (de = readdir(dp)) != NULL) {
+    if (deadline_ns && monotonic_ns() >= deadline_ns) break;
+    if (de->d_name[0] == '.') continue;
+    int fd = openat(dfd, de->d_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) continue;
+    uint8_t *data = NULL;
+    size_t sz = 0;
+    int action = 0;
+    bool read_ok = read_fd_with_policy(fd, TF_LEN_MODE_CORPUS, &data, &sz, &action);
+    close(fd);
+    if (!read_ok) continue;
+    if (corpus_has_input(data, sz)) {
+      free(data);
+      continue;
+    }
+    uint8_t sh[16];
+    bool track_seed = (g_shared_stats && g_worker_slot >= 0 && g_worker_slot < 256);
+    if (track_seed) {
+      compute_seed_hash16(data, sz, sh);
+      if (is_bad_seed_hash(sh)) {
+        free(data);
+        continue;
+      }
+      memcpy(g_shared_stats->active_seed_hash[g_worker_slot], sh, 16u);
+      atomic_store_explicit(&g_shared_stats->active_seed_valid[g_worker_slot], 1u, memory_order_release);
+    }
+    uint64_t gained = 0;
+    bool ok = execute_one(data, sz, true, &gained);
+    if (track_seed) {
+      atomic_store_explicit(&g_shared_stats->active_seed_valid[g_worker_slot], 0u, memory_order_release);
+    }
+    if (ok && gained > 0) {
+      corpus_add_mem(data, sz, g_last_rarity_score ? g_last_rarity_score : (gained + 1u));
+    }
+    free(data);
+  }
+  closedir(dp);
+}
+
 /* Write fully to a temp sibling file and publish atomically via link() without replacing existing path. */
 static bool save_file_excl(const char *path, const uint8_t *data, size_t size, int *out_errno) {
   size_t plen = strlen(path);
@@ -5285,6 +5459,7 @@ static bool run_merge_isolated(const merge_item *items, size_t len, uint8_t *kee
 }
 
 static int run_merge_mode(uint64_t deadline_ns) {
+  g_merge_cov_mode = true;
   if (g_cfg.num_positionals < 2) {
     fprintf(stderr, "TF_FUZZER: -merge=1 requires at least 2 corpus directories (<dest> <src...>)\n");
     write_summary_safe("error", TF_EXIT_CONFIG, 0);
@@ -6993,10 +7168,22 @@ worker_entry:
   uint64_t fuzz_runs = g_execs;
   uint64_t last_edge_count = count_local_edges();
   uint64_t execs_since_edge = 0;
+  uint64_t last_reload_ns = monotonic_ns();
+  time_t reload_mtime_sec = 0;
+  long reload_mtime_nsec = 0;
+  bool reload_has_mtime = false;
   bool oom_hit = false;
 
   while (can_fuzz && !g_interrupted) {
     if (g_cfg.runs >= 0 && fuzz_runs >= (uint64_t)g_cfg.runs) break;
+    if (g_cfg.reload_sec > 0 && out_corpus_dir && (fuzz_runs & 63u) == 0u) {
+      uint64_t now_rl = monotonic_ns();
+      if (now_rl >= last_reload_ns &&
+          (now_rl - last_reload_ns) >= (uint64_t)g_cfg.reload_sec * UINT64_C(1000000000)) {
+        last_reload_ns = now_rl;
+        reload_corpus_dir(out_corpus_dir, deadline_ns, &reload_mtime_sec, &reload_mtime_nsec, &reload_has_mtime);
+      }
+    }
     if (g_total_counters > 0 && !g_cfg.use_value_profile_set && !g_cfg.use_value_profile && execs_since_edge >= 1024u) {
       g_cfg.use_value_profile = true;
       if (g_shared_stats) {
@@ -7085,11 +7272,14 @@ worker_entry:
     }
 
     if (gained > 0) {
-      if (corpus_add_mem(work, nsz, g_last_rarity_score ? g_last_rarity_score : (gained + 1u))) {
-        ++g_new_units_added;
-        if (g_shared_stats) atomic_fetch_add(&g_shared_stats->new_units_added, 1);
+      bool added_mem = corpus_add_mem(work, nsz, g_last_rarity_score ? g_last_rarity_score : (gained + 1u));
+      if (!g_shared_cov || g_last_shared_gained > 0) {
+        if (added_mem) {
+          ++g_new_units_added;
+          if (g_shared_stats) atomic_fetch_add(&g_shared_stats->new_units_added, 1);
+        }
+        if (out_corpus_dir) corpus_save_new_file(out_corpus_dir, work, nsz);
       }
-      if (out_corpus_dir) corpus_save_new_file(out_corpus_dir, work, nsz);
     }
   }
 
