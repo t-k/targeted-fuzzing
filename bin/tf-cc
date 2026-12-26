@@ -157,6 +157,7 @@ PY
           set -- "$@" "$arg"
         fi
       else
+        skip_next_arg=0
         set -- "$@" "$arg"
       fi
       ;;
@@ -271,14 +272,20 @@ with open(lock_path, "a+") as lf:
                 print(f"tf-cc: error: timed out waiting for engine build lock '{lock_path}'", file=sys.stderr)
                 sys.exit(1)
             time.sleep(0.05)
-    if not os.path.isfile(lib):
-        # Pass the locked FD to make so the lock remains held even if this wrapper is SIGKILLed.
-        subprocess.run(
-            ["make", "-C", root, f"CC={engine_cc}", "engine"],
-            stdout=subprocess.DEVNULL,
-            pass_fds=(fd,),
-            check=True,
-        )
+    try:
+        if not os.path.isfile(lib):
+            # Pass the locked FD to make so the lock remains held even if this wrapper is SIGKILLed.
+            subprocess.run(
+                ["make", "-C", root, f"CC={engine_cc}", "engine"],
+                stdout=subprocess.DEVNULL,
+                pass_fds=(fd,),
+                check=True,
+            )
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
 PY
 fi
 

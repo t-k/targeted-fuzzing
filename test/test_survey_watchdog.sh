@@ -30,12 +30,14 @@ with open(out_p, "wb") as fout, open(err_p, "wb") as ferr:
     try:
         raise SystemExit(proc.wait(timeout=60))
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait()
         raise SystemExit(124)
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
 PY
 [ "$rc" -eq 0 ] || { echo "FAIL: tf_survey exited $rc (124: did not finish in 60 s)"; exit 1; }
 secs=$(( $(date +%s) - start ))

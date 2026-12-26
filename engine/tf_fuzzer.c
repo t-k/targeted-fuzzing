@@ -231,7 +231,7 @@ static uint8_t *g_global_cov = NULL;
 static uint8_t *g_shared_cov = NULL;
 static size_t g_shared_cov_len = 0;
 static uint8_t *g_shared_vp = NULL;
-enum { TF_BAD_SEED_MAX = 4096 };
+enum { TF_BAD_SEED_MAX = 65536 };
 typedef struct {
   _Atomic uint64_t total_execs;
   _Atomic uint64_t new_units_added;
@@ -247,6 +247,7 @@ typedef struct {
   _Atomic uint32_t bad_seed_count;
   uint8_t bad_seed_hashes[TF_BAD_SEED_MAX][16];
   _Atomic uint32_t done_seed_count;
+  _Atomic uint8_t done_seed_ready[TF_BAD_SEED_MAX];
   uint8_t done_seed_hashes[TF_BAD_SEED_MAX][16];
   _Atomic uint32_t saw_leak;
   _Atomic uint32_t deadline_stop;
@@ -1582,6 +1583,18 @@ static _Atomic uintptr_t g_crash_owner_tid = 0;
 static _Atomic bool g_progress_due = false;
 static uint64_t g_watchdog_deadline_ns = 0;
 static pid_t g_parent_pid = 0;
+typedef struct {
+  _Atomic size_t cur_idx;
+  _Atomic size_t processed_count;
+  _Atomic uint64_t execs;
+  _Atomic uint64_t features;
+  _Atomic uint32_t completed;
+  _Atomic uint32_t child_interrupted;
+  _Atomic int child_interrupt_sig;
+  _Atomic uint32_t infra_error;
+} merge_shared_hdr;
+static merge_shared_hdr *g_merge_hdr = NULL;
+
 static bool g_merge_has_stats = false;
 static bool g_merge_complete = true;
 static uint64_t g_merge_unprocessed = 0;
@@ -2573,6 +2586,11 @@ static void handle_crash_signal(int sig) {
       atomic_store_explicit(&g_shared_stats->worker_clean_exit[g_worker_slot], 1u, memory_order_release);
     }
   }
+    if (g_merge_hdr) {
+      atomic_store_explicit(&g_merge_hdr->child_interrupt_sig, g_interrupt_sig ? (int)g_interrupt_sig : SIGINT,
+                            memory_order_relaxed);
+      atomic_store_explicit(&g_merge_hdr->child_interrupted, 1u, memory_order_release);
+    }
     if (!g_suppress_child_io) {
       if (was_deadline) {
         write_summary_safe("ok", TF_EXIT_OK, 0);
@@ -2735,6 +2753,10 @@ static void handle_interrupt_signal(int sig) {
       atomic_store_explicit(&g_shared_stats->worker_in_target[g_worker_slot], 0u, memory_order_release);
       atomic_store_explicit(&g_shared_stats->active_input_valid[g_worker_slot], 0u, memory_order_release);
       atomic_store_explicit(&g_shared_stats->worker_clean_exit[g_worker_slot], 1u, memory_order_release);
+    }
+    if (g_merge_hdr) {
+      atomic_store_explicit(&g_merge_hdr->child_interrupt_sig, sig, memory_order_relaxed);
+      atomic_store_explicit(&g_merge_hdr->child_interrupted, 1u, memory_order_release);
     }
     _exit(TF_EXIT_INTERRUPT);
   }
@@ -4967,7 +4989,10 @@ static bool is_done_seed_hash(const uint8_t h[16]) {
   uint32_t cnt = atomic_load_explicit(&g_shared_stats->done_seed_count, memory_order_acquire);
   if (cnt > TF_BAD_SEED_MAX) cnt = TF_BAD_SEED_MAX;
   for (uint32_t i = 0; i < cnt; ++i) {
-    if (memcmp(g_shared_stats->done_seed_hashes[i], h, 16u) == 0) return true;
+    if (atomic_load_explicit(&g_shared_stats->done_seed_ready[i], memory_order_acquire) != 0u &&
+        memcmp(g_shared_stats->done_seed_hashes[i], h, 16u) == 0) {
+      return true;
+    }
   }
   return false;
 }
@@ -4978,6 +5003,7 @@ static void record_done_seed_hash(const uint8_t h[16]) {
   uint32_t idx = atomic_fetch_add_explicit(&g_shared_stats->done_seed_count, 1u, memory_order_acq_rel);
   if (idx < TF_BAD_SEED_MAX) {
     memcpy(g_shared_stats->done_seed_hashes[idx], h, 16u);
+    atomic_store_explicit(&g_shared_stats->done_seed_ready[idx], 1u, memory_order_release);
   }
 }
 
@@ -5676,16 +5702,6 @@ static bool collect_dir_items(const char *dir, uint64_t deadline_ns, merge_item 
   return ok;
 }
 
-typedef struct {
-  _Atomic size_t cur_idx;
-  _Atomic size_t processed_count;
-  _Atomic uint64_t execs;
-  _Atomic uint64_t features;
-  _Atomic uint32_t completed;
-  _Atomic uint32_t child_interrupted;
-  _Atomic uint32_t infra_error;
-} merge_shared_hdr;
-
 static bool run_merge_isolated(const merge_item *items, size_t len, uint8_t *keep_flags,
                                bool record_keep, uint64_t deadline_ns, size_t *out_skipped_crashes,
                                size_t *out_unprocessed, bool *out_timed_out) {
@@ -5721,6 +5737,7 @@ static bool run_merge_isolated(const merge_item *items, size_t len, uint8_t *kee
     atomic_store_explicit(&hdr->processed_count, 0u, memory_order_release);
     atomic_store_explicit(&hdr->completed, 0u, memory_order_release);
     atomic_store_explicit(&hdr->child_interrupted, 0u, memory_order_release);
+    atomic_store_explicit(&hdr->child_interrupt_sig, 0, memory_order_release);
     atomic_store_explicit(&hdr->infra_error, 0u, memory_order_release);
     fflush(NULL);
     pid_t pid = fork();
@@ -5731,6 +5748,7 @@ static bool run_merge_isolated(const merge_item *items, size_t len, uint8_t *kee
     if (pid == 0) {
       g_is_child = 1;
       g_suppress_child_io = 1;
+      g_merge_hdr = hdr;
       g_cfg.summary_path = NULL;
       g_cfg.exact_artifact_path = NULL;
       clear_counters();
@@ -5764,6 +5782,8 @@ static bool run_merge_isolated(const merge_item *items, size_t len, uint8_t *kee
         free(data);
       }
       if (g_interrupted) {
+        atomic_store_explicit(&hdr->child_interrupt_sig, g_interrupt_sig ? (int)g_interrupt_sig : SIGINT,
+                              memory_order_relaxed);
         atomic_store_explicit(&hdr->child_interrupted, 1u, memory_order_release);
       }
       atomic_store_explicit(&hdr->completed, 1u, memory_order_release);
@@ -5802,17 +5822,20 @@ static bool run_merge_isolated(const merge_item *items, size_t len, uint8_t *kee
       ok = false;
       break;
     }
+    if (atomic_load_explicit(&hdr->child_interrupted, memory_order_acquire) != 0u) {
+      int csig = atomic_load_explicit(&hdr->child_interrupt_sig, memory_order_relaxed);
+      atomic_store_explicit(&g_interrupted, 1, memory_order_release);
+      if (!g_interrupt_sig) g_interrupt_sig = csig ? csig : SIGINT;
+      size_t proc = atomic_load_explicit(&hdr->processed_count, memory_order_acquire);
+      if (out_unprocessed && next_idx + proc < len) *out_unprocessed = len - (next_idx + proc);
+      break;
+    }
     bool child_completed = atomic_load_explicit(&hdr->completed, memory_order_acquire) != 0u;
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && child_completed) {
-      if (atomic_load_explicit(&hdr->child_interrupted, memory_order_acquire) != 0u) {
-        atomic_store_explicit(&g_interrupted, 1, memory_order_release);
-        if (!g_interrupt_sig) g_interrupt_sig = SIGINT;
-      } else {
-        size_t proc = atomic_load_explicit(&hdr->processed_count, memory_order_acquire);
-        if (!g_interrupted && next_idx + proc < len) {
-          if (out_timed_out) *out_timed_out = true;
-          if (out_unprocessed) *out_unprocessed = len - (next_idx + proc);
-        }
+      size_t proc = atomic_load_explicit(&hdr->processed_count, memory_order_acquire);
+      if (!g_interrupted && next_idx + proc < len) {
+        if (out_timed_out) *out_timed_out = true;
+        if (out_unprocessed) *out_unprocessed = len - (next_idx + proc);
       }
       break;
     }

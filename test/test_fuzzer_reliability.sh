@@ -1591,8 +1591,18 @@ inputs = {
     "oom_spike": b"O",
 }
 COLS = ("Mode", "Sanitizer", "InputKind", "MaxLenFlag", "CorpusArg")
+VALID = {
+    "Mode": {"replay", "merge", "fork_ignore", "fuzz"},
+    "Sanitizer": {"none", "asan", "ubsan"},
+    "InputKind": {"normal", "over_max_len", "crash_null", "crash_stack_overflow", "hang", "oom_spike"},
+    "MaxLenFlag": {"default", "explicit_small"},
+    "CorpusArg": {"no_dir", "with_dir"},
+}
 with open(tsv_path, "r", encoding="utf-8", newline="") as f:
-    rows = list(csv.DictReader(f, delimiter="\t"))
+    reader = csv.DictReader(f, delimiter="\t")
+    assert tuple(reader.fieldnames or ()) == COLS, f"unexpected columns: {reader.fieldnames}"
+    rows = list(reader)
+assert len(rows) >= 60, f"expected >= 60 PICT rows, got {len(rows)}"
 with open(seed_path, "r", encoding="utf-8", newline="") as f:
     seed_rows = list(csv.DictReader(f, delimiter="\t"))
 row_tuples = {tuple(r[c].strip() for c in COLS) for r in rows}
@@ -1600,14 +1610,21 @@ for sr in seed_rows:
     st = tuple(sr[c].strip() for c in COLS)
     assert st in row_tuples, f"required seed row missing from fuzzer_reliability.tsv: {st}"
 
-crash_kinds = {"crash_null", "crash_stack_overflow", "hang", "oom_spike"}
+expected_status = {
+    "crash_null": "crash",
+    "crash_stack_overflow": "crash",
+    "hang": "timeout",
+    "oom_spike": "oom",
+}
 for idx, row in enumerate(rows, start=1):
+    for col, allowed in VALID.items():
+        assert row[col].strip() in allowed, (idx, col, row[col])
     mode = row["Mode"].strip()
     san = row["Sanitizer"].strip()
     kind = row["InputKind"].strip()
     ml = row["MaxLenFlag"].strip()
     carg = row["CorpusArg"].strip()
-    is_crash = kind in crash_kinds
+    is_crash = kind in expected_status
     with tempfile.TemporaryDirectory(dir=work, prefix=f"p{idx}_") as td:
         art = os.path.join(td, "art")
         os.mkdir(art)
@@ -1620,7 +1637,8 @@ for idx, row in enumerate(rows, start=1):
             env["TF_PICT_KIND"] = kind
         else:
             env.pop("TF_PICT_KIND", None)
-        cmd = [bins[san], f"-artifact_prefix={art}/", f"-tf_summary={sjson}", "-timeout=1", "-rss_limit_mb=32"]
+        rss_arg = "-rss_limit_mb=32" if kind == "oom_spike" else "-rss_limit_mb=512"
+        cmd = [bins[san], f"-artifact_prefix={art}/", f"-tf_summary={sjson}", "-timeout=1", rss_arg]
         if ml == "explicit_small":
             cmd.append("-max_len=16")
         if mode == "replay":
@@ -1630,7 +1648,7 @@ for idx, row in enumerate(rows, start=1):
             if not is_crash:
                 assert p.returncode == 0 and sd["status"] == "ok", (idx, row, p.returncode, sd)
             else:
-                assert p.returncode == 77 and sd["status"] in ("crash", "timeout", "oom"), (idx, row, p.returncode, sd)
+                assert p.returncode == 77 and sd["status"] == expected_status[kind], (idx, row, p.returncode, sd)
         elif mode == "merge":
             dst = os.path.join(td, "dst")
             src = os.path.join(td, "src")
@@ -1670,12 +1688,12 @@ for idx, row in enumerate(rows, start=1):
             if not is_crash:
                 assert p.returncode == 0 and sd["status"] == "ok", (idx, row, p.returncode, sd)
             else:
-                assert p.returncode == 77 and sd["status"] in ("crash", "timeout", "oom"), (idx, row, p.returncode, sd)
+                assert p.returncode == 77 and sd["status"] == expected_status[kind], (idx, row, p.returncode, sd)
 PY
 
 # Astra-R4 P2-2: consecutive @a.rsp @b.rsp where a.rsp ends with -I
 printf -- '-I\n' >"$W/a_inc.rsp"
-printf -- '%s\n-fsanitize=fuzzer\n' "$W" >"$W/b_inc.rsp"
+printf -- '"%s"\n-fsanitize=fuzzer\n' "$W" >"$W/b_inc.rsp"
 "$ROOT/bin/tf-cc" -O1 "@$W/a_inc.rsp" "@$W/b_inc.rsp" "$W/fork_share.c" -o "$W/ab_rsp_bin"
 nm -P "$W/ab_rsp_bin" | grep -Eq '^_?__tf_fuzzer_engine_present[[:space:]]+[Tt]([[:space:]]|$)' || { echo "FAIL P2-2 consecutive rsp did not link libtf_fuzzer"; exit 1; }
 
