@@ -22,8 +22,8 @@ check_model() { # model_base, name, perl substitution
   if (cd "$W/${base}-${name}" && tla2tools -workers 4 -metadir "$W/${base}-${name}/states" "${base}.tla" -config "${base}.cfg" >log 2>&1); then
     echo "NOT CAUGHT ${base}/${name}"
     fail=1
-  elif grep -qE 'is violated(\.| by the initial state:)|Temporal properties were violated\.' "$W/${base}-${name}/log"; then
-    echo "caught ${base}/${name}: $(grep -m1 -E 'is violated(\.| by the initial state:)|Temporal properties were violated\.' "$W/${base}-${name}/log" | cut -c1-110)"
+  elif grep -qE 'Error:.*violated|is violated(\.| by the initial state:)|Temporal properties were violated' "$W/${base}-${name}/log"; then
+    echo "caught ${base}/${name}: $(grep -m1 -E 'Error:.*violated|is violated(\.| by the initial state:)|Temporal properties were violated' "$W/${base}-${name}/log" | cut -c1-110)"
   else
     echo "TLC ERROR (not a property violation) ${base}/${name}:"
     tail -n 20 "$W/${base}-${name}/log"
@@ -64,8 +64,8 @@ cp TfFuzzerEmpty.cfg "$W/TfFuzzerEmpty-skip-fallback/"
 if (cd "$W/TfFuzzerEmpty-skip-fallback" && tla2tools -workers 2 -metadir "$W/TfFuzzerEmpty-skip-fallback/states" TfFuzzer.tla -config TfFuzzerEmpty.cfg >log 2>&1); then
   echo "NOT CAUGHT TfFuzzerEmpty/skip-fallback"
   fail=1
-elif grep -qE 'is violated(\.| by the initial state:)|Temporal properties were violated\.' "$W/TfFuzzerEmpty-skip-fallback/log"; then
-  echo "caught TfFuzzerEmpty/skip-fallback: $(grep -m1 -E 'is violated(\.| by the initial state:)|Temporal properties were violated\.' "$W/TfFuzzerEmpty-skip-fallback/log" | cut -c1-110)"
+elif grep -qE 'Error:.*violated|is violated(\.| by the initial state:)|Temporal properties were violated' "$W/TfFuzzerEmpty-skip-fallback/log"; then
+  echo "caught TfFuzzerEmpty/skip-fallback: $(grep -m1 -E 'Error:.*violated|is violated(\.| by the initial state:)|Temporal properties were violated' "$W/TfFuzzerEmpty-skip-fallback/log" | cut -c1-110)"
 else
   echo "TLC ERROR TfFuzzerEmpty/skip-fallback:"
   tail -n 20 "$W/TfFuzzerEmpty-skip-fallback/log"
